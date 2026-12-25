@@ -52,6 +52,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -1128,15 +1129,18 @@ fun SharedListPane(
 
     val editingTask = editingTaskId?.let { tid -> snapshot?.tasks?.firstOrNull { it.id == tid } }
     if (editingTask != null && snapshot != null) {
-        SharedTaskDetailSheet(
-            listId = listId,
-            task = editingTask,
-            snapshot = snapshot,
-            sharedState = sharedState,
-            repository = repository,
-            availableTags = currentListTags.map { it.first },
-            onDismiss = { editingTaskId = null },
-        )
+        key(listId, editingTask.id, sharedState.activeUid, sharedState.activeSessionId) {
+            SharedTaskDetailSheet(
+                listId = listId,
+                task = editingTask,
+                snapshot = snapshot,
+                sharedState = sharedState,
+                repository = repository,
+                availableTags = currentListTags.map { it.first },
+                saveScope = scope,
+                onDismiss = { editingTaskId = null },
+            )
+        }
     }
 
     if (showManageDialog && snapshot != null) {

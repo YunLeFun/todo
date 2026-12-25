@@ -89,6 +89,8 @@ public sealed partial class MainWindow : Window
     private string? _pendingViewModesJson;
     private readonly Lock _uiSyncLock = new();
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer? _searchDebounceTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer? _personalDraftAutoSaveTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer? _sharedDraftAutoSaveTimer;
     private readonly WindowsDesktopShellService? _desktopShell;
     private readonly DesktopWidgetPreferencesStore _widgetPrefsStore = new();
     private readonly StartupViewPreferencesStore _startupViewPrefsStore = new();
@@ -156,13 +158,64 @@ public sealed partial class MainWindow : Window
     private string? _sharedListsStructureSignature;
     private string? _inspectorLoadedTaskId;
     private bool _inspectorHasUnsavedEdits;
+    private long _personalDraftRevision;
+    private bool _personalHasSavedOnce;
     private readonly record struct SharedMutationResult(bool Saved, int? SavedVersion, bool VersionConflict);
+    private sealed record RecoverablePersonalDraft(
+        string Scope,
+        string TaskId,
+        string Title,
+        string Note,
+        string TagsText);
+    private sealed record RecoverableSharedDraft(
+        string DeploymentKey,
+        string Subject,
+        string ListId,
+        string MembershipInstanceId,
+        string TaskId,
+        int ExpectedVersion,
+        SharedTaskValue Payload,
+        bool StatusDirty,
+        bool ImportanceDirty,
+        bool IsConflict,
+        string? ConflictMessage);
+    private sealed class QueuedSharedDraftSave
+    {
+        public required string ListId { get; init; }
+        public required string MembershipInstanceId { get; init; }
+        public required long NavGeneration { get; init; }
+        public required string DeploymentKey { get; init; }
+        public required string Subject { get; init; }
+        public required string TaskId { get; init; }
+        public required int ExpectedVersion { get; set; }
+        public required bool HasExplicitVersionOverride { get; set; }
+        public required bool StatusDirty { get; set; }
+        public required bool ImportanceDirty { get; set; }
+        public required SharedTaskValue Payload { get; set; }
+        public required long Revision { get; set; }
+        public List<TaskCompletionSource<bool>> Waiters { get; } = [];
+    }
 
     private string? _sharedInspectorLoadedTaskId;
     private bool _sharedInspectorHasUnsavedEdits;
     private int? _sharedDraftBaseVersion;
+    private bool _sharedDraftCompleted;
+    private bool _sharedDraftStatusDirty;
+    private bool _sharedDraftImportant;
+    private bool _sharedDraftImportanceDirty;
+    private bool _sharedHasSavedOnce;
+    private Task<bool>? _activePersonalFlushTask;
+    private Task? _activeSharedSaveLoopTask;
+    private QueuedSharedDraftSave? _activeSharedSaveEntry;
+    private bool _isFinalExitFlushInProgress;
+    private bool _exitFlushCompleted;
+    private readonly List<QueuedSharedDraftSave> _pendingSharedSaves = [];
+    private readonly Dictionary<string, int> _lastSavedSharedVersionByTaskKey = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, RecoverablePersonalDraft> _failedPersonalDraftsByKey = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, RecoverableSharedDraft> _failedSharedDraftsByKey = new(StringComparer.Ordinal);
     private readonly ObservableCollection<TodoChecklistItem> _sharedChecklistItems = [];
     private long _sharedDraftRevision;
+    private long _sharedActiveDraftRevision;
 
     private UiRefreshScope _pendingScopes;
     private bool _pendingViewTransition;
@@ -244,14 +297,112 @@ public sealed partial class MainWindow : Window
         _searchDebounceTimer.IsRepeating = false;
         _searchDebounceTimer.Tick += (_, _) => ApplyPendingSearchQuery();
 
+        _personalDraftAutoSaveTimer = DispatcherQueue.CreateTimer();
+        _personalDraftAutoSaveTimer.Interval = TimeSpan.FromMilliseconds(500);
+        _personalDraftAutoSaveTimer.IsRepeating = false;
+        _personalDraftAutoSaveTimer.Tick += (_, _) => _ = FlushPersonalTextDraftAsync(revertEmptyTitle: false);
+
+        _sharedDraftAutoSaveTimer = DispatcherQueue.CreateTimer();
+        _sharedDraftAutoSaveTimer.Interval = TimeSpan.FromMilliseconds(600);
+        _sharedDraftAutoSaveTimer.IsRepeating = false;
+        _sharedDraftAutoSaveTimer.Tick += (_, _) => _ = FlushSharedAutoSaveAsync();
+
         InspectorTitleBox.TextChanged += (_, _) => MarkPersonalInspectorDraftDirty();
         InspectorNoteBox.TextChanged += (_, _) => MarkPersonalInspectorDraftDirty();
         InspectorTagsBox.TextChanged += (_, _) => MarkPersonalInspectorDraftDirty();
-        SharedInspectorTitleBox.TextChanged += (_, _) => MarkSharedInspectorDraftDirty();
-        SharedNoteBox.TextChanged += (_, _) => MarkSharedInspectorDraftDirty();
-        SharedTagsBox.TextChanged += (_, _) => MarkSharedInspectorDraftDirty();
-        SharedDuePicker.DateChanged += (_, _) => MarkSharedInspectorDraftDirty();
-        SharedAssigneeCombo.SelectionChanged += (_, _) => MarkSharedInspectorDraftDirty();
+        InspectorTitleBox.LostFocus += (_, _) => _ = FlushPersonalTextDraftAsync(revertEmptyTitle: true);
+        InspectorNoteBox.LostFocus += (_, _) => _ = FlushPersonalTextDraftAsync(revertEmptyTitle: true);
+        InspectorTagsBox.LostFocus += (_, _) => _ = FlushPersonalTextDraftAsync(revertEmptyTitle: true);
+        InspectorTitleBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Enter)
+            {
+                e.Handled = true;
+                _ = FlushPersonalTextDraftAsync(revertEmptyTitle: true);
+            }
+        };
+        InspectorTagsBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Enter)
+            {
+                e.Handled = true;
+                _ = FlushPersonalTextDraftAsync(revertEmptyTitle: true);
+            }
+        };
+
+        SharedInspectorTitleBox.TextChanged += (_, _) =>
+        {
+            if (!_suppressInspectorEvents && _selectedSharedTask is not null)
+            {
+                MarkSharedInspectorDraftDirty();
+                RequestSharedAutoSave(immediate: false);
+            }
+        };
+        SharedNoteBox.TextChanged += (_, _) =>
+        {
+            if (!_suppressInspectorEvents && _selectedSharedTask is not null)
+            {
+                MarkSharedInspectorDraftDirty();
+                RequestSharedAutoSave(immediate: false);
+            }
+        };
+        SharedTagsBox.TextChanged += (_, _) =>
+        {
+            if (!_suppressInspectorEvents && _selectedSharedTask is not null)
+            {
+                MarkSharedInspectorDraftDirty();
+                RequestSharedAutoSave(immediate: false);
+            }
+        };
+        SharedInspectorTitleBox.LostFocus += (_, _) =>
+        {
+            if (_sharedInspectorHasUnsavedEdits)
+                _ = FlushSharedAutoSaveAsync();
+        };
+        SharedNoteBox.LostFocus += (_, _) =>
+        {
+            if (_sharedInspectorHasUnsavedEdits)
+                _ = FlushSharedAutoSaveAsync();
+        };
+        SharedTagsBox.LostFocus += (_, _) =>
+        {
+            if (_sharedInspectorHasUnsavedEdits)
+                _ = FlushSharedAutoSaveAsync();
+        };
+        SharedInspectorTitleBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Enter)
+            {
+                e.Handled = true;
+                if (_sharedInspectorHasUnsavedEdits)
+                    _ = FlushSharedAutoSaveAsync();
+            }
+        };
+        SharedTagsBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Enter)
+            {
+                e.Handled = true;
+                if (_sharedInspectorHasUnsavedEdits)
+                    _ = FlushSharedAutoSaveAsync();
+            }
+        };
+        SharedDuePicker.DateChanged += (_, _) =>
+        {
+            if (!_suppressInspectorEvents && _selectedSharedTask is not null)
+            {
+                MarkSharedInspectorDraftDirty();
+                RequestSharedAutoSave(immediate: true);
+            }
+        };
+        SharedAssigneeCombo.SelectionChanged += (_, _) =>
+        {
+            if (!_suppressInspectorEvents && _selectedSharedTask is not null)
+            {
+                MarkSharedInspectorDraftDirty();
+                RequestSharedAutoSave(immediate: true);
+            }
+        };
 
         try
         {
@@ -421,18 +572,73 @@ public sealed partial class MainWindow : Window
     {
         if (!_allowExit && _desktopShell?.IsTrayRegistered == true)
         {
+            if (_inspectorHasUnsavedEdits)
+                _ = FlushPersonalTextDraftAsync(revertEmptyTitle: true);
+            if (_sharedInspectorHasUnsavedEdits)
+                _ = FlushSharedAutoSaveAsync();
+
             args.Handled = true;
             _desktopShell.HideToTray();
+            return;
+        }
+
+        var hasPendingFlush = _inspectorHasUnsavedEdits
+            || _sharedInspectorHasUnsavedEdits
+            || _activePersonalFlushTask is { IsCompleted: false }
+            || _activeSharedSaveLoopTask is { IsCompleted: false }
+            || _pendingSharedSaves.Count > 0;
+        if (!_exitFlushCompleted && hasPendingFlush)
+        {
+            args.Handled = true;
+            if (!_isFinalExitFlushInProgress)
+            {
+                _isFinalExitFlushInProgress = true;
+                _ = FlushPendingSavesAndFinishCloseAsync();
+            }
             return;
         }
 
         _isDetached = true;
         _updates.Stop();
         _searchDebounceTimer?.Stop();
+        _personalDraftAutoSaveTimer?.Stop();
+        _sharedDraftAutoSaveTimer?.Stop();
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         ViewModel.SnapshotReloaded -= OnViewModelSnapshotReloaded;
         ViewModel.Notices.CollectionChanged -= OnNoticesCollectionChanged;
         _desktopShell?.Dispose();
+    }
+
+    private async Task FlushPendingSavesAndFinishCloseAsync()
+    {
+        try
+        {
+            var tasks = new List<Task>(2);
+            if (_inspectorHasUnsavedEdits)
+                tasks.Add(FlushPersonalTextDraftAsync(revertEmptyTitle: true));
+            else if (_activePersonalFlushTask is { IsCompleted: false } activePersonal)
+                tasks.Add(activePersonal);
+
+            if (_sharedInspectorHasUnsavedEdits)
+                tasks.Add(FlushSharedAutoSaveAsync());
+            else if (_activeSharedSaveLoopTask is { IsCompleted: false } activeShared)
+                tasks.Add(activeShared);
+
+            if (tasks.Count > 0)
+            {
+                await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(TimeSpan.FromSeconds(5)));
+            }
+        }
+        catch
+        {
+            // Continue shutdown even if a network save fails during app exit.
+        }
+        finally
+        {
+            _exitFlushCompleted = true;
+            _isFinalExitFlushInProgress = false;
+            DispatcherQueue.TryEnqueue(Close);
+        }
     }
 
     private void ExitApplication()
@@ -1957,6 +2163,12 @@ public sealed partial class MainWindow : Window
     private bool ExitSharedMode()
     {
         var wasShared = _isSharedMode;
+        if (wasShared)
+            PreserveConflictedSharedDraftIfVisible();
+        if (wasShared && _sharedInspectorHasUnsavedEdits)
+            _ = FlushSharedAutoSaveAsync();
+        _sharedDraftAutoSaveTimer?.Stop();
+        SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
         _sharedNavGeneration++;
         _isSharedMode = false;
         _isSharedListLoading = false;
@@ -1970,6 +2182,9 @@ public sealed partial class MainWindow : Window
         _sharedTagFilter = TodoTagFilter.All;
         _sharedInspectorLoadedTaskId = null;
         _sharedInspectorHasUnsavedEdits = false;
+        _sharedDraftStatusDirty = false;
+        _sharedDraftImportanceDirty = false;
+        _sharedHasSavedOnce = false;
         if (wasShared)
         {
             var currentQuery = SidebarSearchBox.Text ?? "";
@@ -2008,6 +2223,14 @@ public sealed partial class MainWindow : Window
         _inspectorHasUnsavedEdits = false;
         _sharedInspectorLoadedTaskId = null;
         _sharedInspectorHasUnsavedEdits = false;
+        _sharedDraftStatusDirty = false;
+        _sharedDraftImportanceDirty = false;
+        CancelAllPendingSharedSaves();
+        _lastSavedSharedVersionByTaskKey.Clear();
+        _failedPersonalDraftsByKey.Clear();
+        _failedSharedDraftsByKey.Clear();
+        InspectorRetryBtn.Visibility = Visibility.Collapsed;
+        SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
         _draggingTaskId = null;
         _draggingListId = null;
         _draggingGroupId = null;
@@ -2188,7 +2411,14 @@ public sealed partial class MainWindow : Window
     private void MarkPersonalInspectorDraftDirty()
     {
         if (!_suppressInspectorEvents && ViewModel.SelectedTask is not null)
+        {
+            _personalDraftRevision++;
             _inspectorHasUnsavedEdits = true;
+            InspectorRetryBtn.Visibility = Visibility.Collapsed;
+            InspectorAutoSaveStatusText.Text = "等待自动保存…";
+            _personalDraftAutoSaveTimer?.Stop();
+            _personalDraftAutoSaveTimer?.Start();
+        }
     }
 
     private void MarkSharedInspectorDraftDirty()
@@ -2196,8 +2426,23 @@ public sealed partial class MainWindow : Window
         if (!_suppressInspectorEvents && _selectedSharedTask is not null)
         {
             _sharedDraftRevision++;
+            _sharedActiveDraftRevision = _sharedDraftRevision;
             _sharedInspectorHasUnsavedEdits = true;
+            SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
+            if (SharedInspectorConflictBanner.Visibility != Visibility.Visible)
+                SharedInspectorAutoSaveStatusText.Text = "等待自动保存…";
         }
+    }
+
+    private void RequestSharedAutoSave(bool immediate)
+    {
+        if (_selectedSharedTask is null || SharedInspectorConflictBanner.Visibility == Visibility.Visible)
+            return;
+        _sharedDraftAutoSaveTimer?.Stop();
+        if (immediate)
+            _ = FlushSharedAutoSaveAsync();
+        else
+            _sharedDraftAutoSaveTimer?.Start();
     }
 
     private void CollapseInspector()
@@ -2248,12 +2493,25 @@ public sealed partial class MainWindow : Window
         }
 
         var isSameTask = string.Equals(_inspectorLoadedTaskId, task.Id, StringComparison.OrdinalIgnoreCase);
+        RecoverablePersonalDraft? recoveredPersonal = null;
         if (!isSameTask)
         {
+            _personalDraftAutoSaveTimer?.Stop();
             _inspectorLoadedTaskId = task.Id;
-            _inspectorHasUnsavedEdits = false;
+            _personalHasSavedOnce = false;
+            if (_failedPersonalDraftsByKey.TryGetValue(RecoverablePersonalDraftKey(TagColorScope, task.Id), out var failed))
+            {
+                recoveredPersonal = failed;
+                _personalDraftRevision++;
+                _inspectorHasUnsavedEdits = true;
+            }
+            else
+            {
+                _inspectorHasUnsavedEdits = false;
+            }
         }
-        var shouldResetDraftFields = !isSameTask || !_inspectorHasUnsavedEdits;
+        var hasPersonalRetryError = isSameTask && InspectorRetryBtn.Visibility == Visibility.Visible;
+        var shouldResetDraftFields = !isSameTask || (!_inspectorHasUnsavedEdits && !hasPersonalRetryError);
 
         SharedInspectorScroll.Visibility = Visibility.Collapsed;
         SharedInspectorFooterPanel.Visibility = Visibility.Collapsed;
@@ -2263,6 +2521,18 @@ public sealed partial class MainWindow : Window
         InspectorHeaderTitle.Text = "待办详情";
         InspectorContentScroll.Visibility = Visibility.Visible;
         InspectorFooterPanel.Visibility = Visibility.Visible;
+        if (recoveredPersonal is not null)
+        {
+            InspectorRetryBtn.Visibility = Visibility.Visible;
+            InspectorAutoSaveStatusText.Text = "上次保存失败，已恢复草稿";
+        }
+        else if (!hasPersonalRetryError)
+        {
+            InspectorRetryBtn.Visibility = Visibility.Collapsed;
+            InspectorAutoSaveStatusText.Text = _inspectorHasUnsavedEdits
+                ? "等待自动保存…"
+                : (_personalHasSavedOnce ? "已自动保存" : "修改自动保存");
+        }
 
         var isDark = IsDarkTheme;
         _suppressInspectorEvents = true;
@@ -2270,9 +2540,15 @@ public sealed partial class MainWindow : Window
         {
             if (shouldResetDraftFields)
             {
-                InspectorTitleBox.Text = ViewModel.DraftTitle;
-                InspectorNoteBox.Text = ViewModel.DraftNote;
-                InspectorTagsBox.Text = ViewModel.DraftTagsText;
+                var nextTitle = recoveredPersonal?.Title ?? ViewModel.DraftTitle;
+                var nextNote = recoveredPersonal?.Note ?? ViewModel.DraftNote;
+                var nextTags = recoveredPersonal?.TagsText ?? ViewModel.DraftTagsText;
+                if (!string.Equals(InspectorTitleBox.Text, nextTitle, StringComparison.Ordinal))
+                    InspectorTitleBox.Text = nextTitle;
+                if (!string.Equals(InspectorNoteBox.Text, nextNote, StringComparison.Ordinal))
+                    InspectorNoteBox.Text = nextNote;
+                if (!string.Equals(InspectorTagsBox.Text, nextTags, StringComparison.Ordinal))
+                    InspectorTagsBox.Text = nextTags;
             }
             InspectorDuePicker.Date = ViewModel.DraftDueDate;
 
@@ -2344,72 +2620,139 @@ public sealed partial class MainWindow : Window
             _sharedDraftBaseVersion = null;
             _sharedChecklistItems.Clear();
             SharedInspectorConflictBanner.Visibility = Visibility.Collapsed;
+            SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
             SetInspectorOpen(false);
             return;
         }
 
+        var snapshot = _activeSharedSnapshot!;
+        var deploymentKey = _app.Deployment.DeploymentKey;
+        var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject ?? "";
+        var listId = snapshot.List.Id;
+        var membershipInstanceId = snapshot.List.MembershipInstanceId;
         var isSameSharedTask = string.Equals(_sharedInspectorLoadedTaskId, task.Id, StringComparison.Ordinal);
+        QueuedSharedDraftSave? inFlightDraft = null;
+        RecoverableSharedDraft? recoveredDraft = null;
         if (!isSameSharedTask)
         {
+            _sharedDraftAutoSaveTimer?.Stop();
             _sharedInspectorLoadedTaskId = task.Id;
-            _sharedInspectorHasUnsavedEdits = false;
-            _sharedDraftBaseVersion = task.Version;
+            _sharedHasSavedOnce = false;
             SharedNewStepBox.Text = "";
             SharedInspectorConflictBanner.Visibility = Visibility.Collapsed;
+            SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
+
+            inFlightDraft = FindLatestInFlightOrQueuedSharedSave(deploymentKey, subject, listId, membershipInstanceId, task.Id);
+            if (inFlightDraft is not null)
+            {
+                _sharedDraftBaseVersion = inFlightDraft.ExpectedVersion;
+                _sharedActiveDraftRevision = inFlightDraft.Revision;
+                _sharedInspectorHasUnsavedEdits = true;
+                _sharedDraftCompleted = inFlightDraft.Payload.IsCompleted;
+                _sharedDraftStatusDirty = inFlightDraft.StatusDirty;
+                _sharedDraftImportant = inFlightDraft.Payload.IsImportant;
+                _sharedDraftImportanceDirty = inFlightDraft.ImportanceDirty;
+            }
+            else if (TryGetRecoverableSharedDraft(deploymentKey, subject, listId, membershipInstanceId, task.Id) is { } recovered)
+            {
+                recoveredDraft = recovered;
+                _sharedDraftBaseVersion = recovered.ExpectedVersion;
+                _sharedDraftRevision++;
+                _sharedActiveDraftRevision = _sharedDraftRevision;
+                _sharedInspectorHasUnsavedEdits = true;
+                _sharedDraftCompleted = recovered.Payload.IsCompleted;
+                _sharedDraftStatusDirty = recovered.StatusDirty;
+                _sharedDraftImportant = recovered.Payload.IsImportant;
+                _sharedDraftImportanceDirty = recovered.ImportanceDirty;
+                if (recovered.IsConflict)
+                {
+                    SharedInspectorConflictText.Text = string.IsNullOrWhiteSpace(recovered.ConflictMessage)
+                        ? "协作者刚刚修改了这条待办，可采用最新版本或覆盖保存当前修改："
+                        : recovered.ConflictMessage;
+                    SharedInspectorConflictBanner.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    SharedInspectorRetryBtn.Visibility = Visibility.Visible;
+                }
+            }
+            else
+            {
+                _sharedInspectorHasUnsavedEdits = false;
+                _sharedDraftBaseVersion = task.Version;
+                _sharedDraftCompleted = task.IsCompleted;
+                _sharedDraftStatusDirty = false;
+                _sharedDraftImportant = task.IsImportant;
+                _sharedDraftImportanceDirty = false;
+                _sharedDraftRevision++;
+                _sharedActiveDraftRevision = _sharedDraftRevision;
+            }
         }
-        var shouldResetSharedDrafts = !isSameSharedTask || !_sharedInspectorHasUnsavedEdits;
+        var isTaskSaveActive = IsSharedTaskSaveActive(listId, task.Id);
+        var hasRetryBanner = SharedInspectorRetryBtn.Visibility == Visibility.Visible;
+        var hasConflictBanner = SharedInspectorConflictBanner.Visibility == Visibility.Visible;
+        var shouldResetSharedDrafts = !isSameSharedTask
+            || (!_sharedInspectorHasUnsavedEdits && !isTaskSaveActive && !hasConflictBanner && !hasRetryBanner);
 
         InspectorContentScroll.Visibility = Visibility.Collapsed;
         InspectorFooterPanel.Visibility = Visibility.Collapsed;
         SetInspectorOpen(true);
         InspectorHeaderIcon.Glyph = "\uE716";
         InspectorHeaderIcon.Foreground = _currentTheme.AccentBrush;
-        var snapshot = _activeSharedSnapshot!;
         InspectorHeaderTitle.Text = "共享待办详情";
         SharedInspectorScroll.Visibility = Visibility.Visible;
         SharedInspectorFooterPanel.Visibility = Visibility.Visible;
+        if (hasConflictBanner)
+            SharedInspectorAutoSaveStatusText.Text = "存在协作冲突";
+        else if (isTaskSaveActive)
+            SharedInspectorAutoSaveStatusText.Text = "正在保存…";
+        else if (recoveredDraft is not null)
+            SharedInspectorAutoSaveStatusText.Text = "保存失败，已恢复草稿";
+        else if (hasRetryBanner)
+            SharedInspectorAutoSaveStatusText.Text = "保存失败，请重试";
+        else if (_sharedInspectorHasUnsavedEdits)
+            SharedInspectorAutoSaveStatusText.Text = "等待自动保存…";
+        else
+            SharedInspectorAutoSaveStatusText.Text = _sharedHasSavedOnce ? "已自动保存" : "修改自动保存";
 
         var isDark = IsDarkTheme;
+        var restorePayload = inFlightDraft?.Payload ?? recoveredDraft?.Payload;
         _suppressInspectorEvents = true;
         try
         {
             if (shouldResetSharedDrafts)
             {
-                _sharedDraftBaseVersion = task.Version;
-                SharedInspectorTitleBox.Text = task.Value?.Title ?? "";
-                SharedNoteBox.Text = task.Value?.Body?.Content ?? "";
-                SharedTagsBox.Text = task.Value?.Tags is { Count: > 0 } t ? string.Join(", ", t) : "";
-                SharedDuePicker.Date = task.Value?.DueDate is { } due
-                    ? new DateTimeOffset(due.ToDateTime(TimeOnly.MinValue))
-                    : null;
-                SyncInspectorOptions(SharedAssigneeCombo, _inspectorAssignees, "未分配负责人", task.Value?.AssigneeUid,
-                    snapshot.Members.Select(m => (m.Uid, string.IsNullOrWhiteSpace(m.DisplayName) ? m.Uid : m.DisplayName)),
-                    StringComparison.Ordinal);
-                _sharedChecklistItems.Clear();
-                if (task.Value?.ChecklistItems is { Count: > 0 } sharedSteps)
+                if (restorePayload is null)
                 {
-                    foreach (var step in sharedSteps)
-                        _sharedChecklistItems.Add(step);
+                    _sharedDraftBaseVersion = task.Version;
+                    _sharedDraftCompleted = task.IsCompleted;
+                    _sharedDraftStatusDirty = false;
+                    _sharedDraftImportant = task.IsImportant;
+                    _sharedDraftImportanceDirty = false;
                 }
+                PopulateSharedInspectorFields(restorePayload ?? task.Value, snapshot, isDark);
             }
 
-            SharedCompleteCircle.Background = task.IsCompleted ? _currentTheme.AccentBrush : TodoViewTheme.TransparentBrush;
-            SharedCompleteCircle.BorderBrush = task.IsCompleted
+            var displayCompleted = restorePayload is not null
+                ? restorePayload.IsCompleted
+                : (shouldResetSharedDrafts ? task.IsCompleted : _sharedDraftCompleted);
+            var displayImportant = restorePayload is not null
+                ? restorePayload.IsImportant
+                : (shouldResetSharedDrafts ? task.IsImportant : _sharedDraftImportant);
+            SharedCompleteCircle.Background = displayCompleted ? _currentTheme.AccentBrush : TodoViewTheme.TransparentBrush;
+            SharedCompleteCircle.BorderBrush = displayCompleted
                 ? _currentTheme.AccentBrush
-                : (task.IsImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.CheckCircleBorderIdleBrush(isDark));
-            SharedCompleteGlyph.Visibility = task.IsCompleted ? Visibility.Visible : Visibility.Collapsed;
+                : (displayImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.CheckCircleBorderIdleBrush(isDark));
+            SharedCompleteGlyph.Visibility = displayCompleted ? Visibility.Visible : Visibility.Collapsed;
 
-            SharedImportantIcon.Glyph = task.IsImportant ? "\uE735" : "\uE734";
-            SharedImportantIcon.Foreground = task.IsImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.MutedBrush(isDark);
-            if (shouldResetSharedDrafts)
-                RebuildInspectorTagsPreview(SharedTagsPreviewPanel, SharedTagsBox.Text, isDark);
+            SharedImportantIcon.Glyph = displayImportant ? "\uE735" : "\uE734";
+            SharedImportantIcon.Foreground = displayImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.MutedBrush(isDark);
         }
         finally
         {
             _suppressInspectorEvents = false;
         }
 
-        var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
         var canDelete = snapshot.List.CanDeleteTask(task, subject);
         SharedInspectorDeleteBtn.IsEnabled = canDelete;
         ToolTipService.SetToolTip(
@@ -2947,6 +3290,9 @@ public sealed partial class MainWindow : Window
 
         if (_isSharedMode)
         {
+            PreserveConflictedSharedDraftIfVisible();
+            if (_sharedInspectorHasUnsavedEdits)
+                _ = FlushSharedAutoSaveAsync();
             _selectedSharedTask = null;
             _selectedSharedRow?.SetSelected(false, _currentTheme.AccentBrush, isDark);
             _selectedSharedRow = null;
@@ -2965,6 +3311,8 @@ public sealed partial class MainWindow : Window
         }
         else
         {
+            if (_inspectorHasUnsavedEdits)
+                _ = FlushPersonalTextDraftAsync(revertEmptyTitle: true);
             _selectedPersonalRow?.SetSelected(false, _currentTheme.AccentBrush, isDark);
             _selectedPersonalRow = null;
             _suppressTaskSelectionEvents = true;
@@ -3824,12 +4172,13 @@ public sealed partial class MainWindow : Window
         {
             if (_isSharedMode && _sharedInspectorHasUnsavedEdits)
             {
-                if (!await SaveSharedInspectorAsync())
+                if (!await FlushSharedAutoSaveAsync())
                     return false;
             }
             else if (!_isSharedMode && _inspectorHasUnsavedEdits && taskId is not null)
             {
-                await SaveInspectorDraftFieldsAsync();
+                if (!await FlushPersonalTextDraftAsync(revertEmptyTitle: true, throwOnError: true))
+                    return false;
             }
             return generation == _sharedNavGeneration
                 && subject == _app.Coordinator.AuthClient.CurrentSnapshot.Subject
@@ -5181,6 +5530,12 @@ public sealed partial class MainWindow : Window
                 _selectedPersonalRow = rowVm;
             }
 
+            if (_inspectorHasUnsavedEdits
+                && _inspectorLoadedTaskId is not null
+                && !string.Equals(_inspectorLoadedTaskId, selected.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                _ = FlushPersonalTextDraftAsync(revertEmptyTitle: true);
+            }
             RunBatchedUiAction(() => ViewModel.SelectTask(selected), UiRefreshScope.Inspector);
         }
     }
@@ -5410,6 +5765,7 @@ public sealed partial class MainWindow : Window
             IsChecked = false,
         });
         MarkSharedInspectorDraftDirty();
+        RequestSharedAutoSave(immediate: true);
     }
 
     private void OnToggleSharedChecklistStepClick(object sender, RoutedEventArgs e)
@@ -5422,6 +5778,7 @@ public sealed partial class MainWindow : Window
             IsChecked = !_sharedChecklistItems[idx].IsChecked,
         };
         MarkSharedInspectorDraftDirty();
+        RequestSharedAutoSave(immediate: true);
     }
 
     private void OnRemoveSharedChecklistStepClick(object sender, RoutedEventArgs e)
@@ -5431,6 +5788,7 @@ public sealed partial class MainWindow : Window
             return;
         _sharedChecklistItems.RemoveAt(idx);
         MarkSharedInspectorDraftDirty();
+        RequestSharedAutoSave(immediate: true);
     }
 
     private void OnMoveSharedChecklistStepUpClick(object sender, RoutedEventArgs e)
@@ -5442,6 +5800,7 @@ public sealed partial class MainWindow : Window
         _sharedChecklistItems.RemoveAt(idx);
         _sharedChecklistItems.Insert(idx - 1, moved);
         MarkSharedInspectorDraftDirty();
+        RequestSharedAutoSave(immediate: true);
     }
 
     private void OnMoveSharedChecklistStepDownClick(object sender, RoutedEventArgs e)
@@ -5453,6 +5812,7 @@ public sealed partial class MainWindow : Window
         _sharedChecklistItems.RemoveAt(idx);
         _sharedChecklistItems.Insert(idx + 1, moved);
         MarkSharedInspectorDraftDirty();
+        RequestSharedAutoSave(immediate: true);
     }
 
     private void OnSharedChecklistDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
@@ -5460,7 +5820,10 @@ public sealed partial class MainWindow : Window
         if (args.DropResult == DataPackageOperation.None)
             return;
         if (SharedChecklistHelper.HasOrderOrContentChanged(_selectedSharedTask?.Value?.ChecklistItems, _sharedChecklistItems))
+        {
             MarkSharedInspectorDraftDirty();
+            RequestSharedAutoSave(immediate: true);
+        }
     }
 
     private async void OnUploadAttachmentClick(object sender, RoutedEventArgs e)
@@ -5580,20 +5943,281 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnSaveInspectorClick(object sender, RoutedEventArgs e) =>
-        await SaveInspectorDraftFieldsAsync();
+    private static string RecoverablePersonalDraftKey(string scope, string taskId) =>
+        $"{scope}\0{taskId.ToLowerInvariant()}";
+
+    private static string RecoverableSharedDraftKey(
+        string deploymentKey,
+        string subject,
+        string listId,
+        string membershipInstanceId,
+        string taskId) =>
+        $"{deploymentKey}\0{subject}\0{listId}\0{membershipInstanceId}\0{taskId}";
+
+    private void ClearRecoverableSharedDraftsForList(string deploymentKey, string subject, string listId)
+    {
+        var prefix = $"{deploymentKey}\0{subject}\0{listId}\0";
+        foreach (var key in _failedSharedDraftsByKey.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+            _failedSharedDraftsByKey.Remove(key);
+    }
+
+    private RecoverableSharedDraft? TryGetRecoverableSharedDraft(
+        string deploymentKey,
+        string subject,
+        string listId,
+        string membershipInstanceId,
+        string taskId)
+    {
+        var key = RecoverableSharedDraftKey(deploymentKey, subject, listId, membershipInstanceId, taskId);
+        if (!_failedSharedDraftsByKey.TryGetValue(key, out var draft))
+            return null;
+        if (!string.Equals(draft.MembershipInstanceId, membershipInstanceId, StringComparison.Ordinal))
+        {
+            _failedSharedDraftsByKey.Remove(key);
+            return null;
+        }
+        return draft;
+    }
+
+    private QueuedSharedDraftSave? FindLatestInFlightOrQueuedSharedSave(
+        string deploymentKey,
+        string subject,
+        string listId,
+        string membershipInstanceId,
+        string taskId)
+    {
+        var pending = _pendingSharedSaves.LastOrDefault(item =>
+            string.Equals(item.DeploymentKey, deploymentKey, StringComparison.Ordinal)
+            && string.Equals(item.Subject, subject, StringComparison.Ordinal)
+            && string.Equals(item.ListId, listId, StringComparison.Ordinal)
+            && string.Equals(item.MembershipInstanceId, membershipInstanceId, StringComparison.Ordinal)
+            && string.Equals(item.TaskId, taskId, StringComparison.Ordinal));
+        if (pending is not null)
+            return pending;
+        if (_activeSharedSaveEntry is { } active
+            && string.Equals(active.DeploymentKey, deploymentKey, StringComparison.Ordinal)
+            && string.Equals(active.Subject, subject, StringComparison.Ordinal)
+            && string.Equals(active.ListId, listId, StringComparison.Ordinal)
+            && string.Equals(active.MembershipInstanceId, membershipInstanceId, StringComparison.Ordinal)
+            && string.Equals(active.TaskId, taskId, StringComparison.Ordinal))
+        {
+            return active;
+        }
+        return null;
+    }
+
+    private void PopulateSharedInspectorFields(SharedTaskValue? value, SharedListSnapshot snapshot, bool isDark)
+    {
+        var nextTitle = value?.Title ?? "";
+        if (!string.Equals(SharedInspectorTitleBox.Text, nextTitle, StringComparison.Ordinal))
+            SharedInspectorTitleBox.Text = nextTitle;
+        var nextNote = value?.Body?.Content ?? "";
+        if (!string.Equals(SharedNoteBox.Text, nextNote, StringComparison.Ordinal))
+            SharedNoteBox.Text = nextNote;
+        var nextTags = value?.Tags is { Count: > 0 } t ? string.Join(", ", t) : "";
+        if (!string.Equals(SharedTagsBox.Text, nextTags, StringComparison.Ordinal))
+            SharedTagsBox.Text = nextTags;
+        SharedDuePicker.Date = value?.DueDate is { } due
+            ? new DateTimeOffset(due.ToDateTime(TimeOnly.MinValue))
+            : null;
+        SyncInspectorOptions(SharedAssigneeCombo, _inspectorAssignees, "未分配负责人", value?.AssigneeUid,
+            snapshot.Members.Select(m => (m.Uid, string.IsNullOrWhiteSpace(m.DisplayName) ? m.Uid : m.DisplayName)),
+            StringComparison.Ordinal);
+        _sharedChecklistItems.Clear();
+        if (value?.ChecklistItems is { Count: > 0 } sharedSteps)
+        {
+            foreach (var step in sharedSteps)
+                _sharedChecklistItems.Add(step);
+        }
+        RebuildInspectorTagsPreview(SharedTagsPreviewPanel, SharedTagsBox.Text, isDark);
+    }
+
+    private void PreserveConflictedSharedDraftIfVisible()
+    {
+        if (SharedInspectorConflictBanner.Visibility != Visibility.Visible
+            || !HasMatchingSharedSnapshot()
+            || _selectedSharedTask?.Value is not { } current
+            || _app.Coordinator.AuthClient.CurrentSnapshot.Subject is not { } subject)
+        {
+            return;
+        }
+        var built = BuildSharedDraftValue(current);
+        if (built is null)
+            return;
+        var listId = _activeSharedSnapshot!.List.Id;
+        var membershipInstanceId = _activeSharedSnapshot.List.MembershipInstanceId;
+        var deploymentKey = _app.Deployment.DeploymentKey;
+        var taskId = _selectedSharedTask.Id;
+        var expectedVersion = _sharedDraftBaseVersion ?? _selectedSharedTask.Version;
+        var key = RecoverableSharedDraftKey(deploymentKey, subject, listId, membershipInstanceId, taskId);
+        _failedSharedDraftsByKey[key] = new RecoverableSharedDraft(
+            deploymentKey,
+            subject,
+            listId,
+            membershipInstanceId,
+            taskId,
+            expectedVersion,
+            built,
+            _sharedDraftStatusDirty,
+            _sharedDraftImportanceDirty,
+            IsConflict: true,
+            ConflictMessage: SharedInspectorConflictText.Text);
+    }
+
+    private Task<bool> FlushPersonalTextDraftAsync(bool revertEmptyTitle, bool throwOnError = false)
+    {
+        _personalDraftAutoSaveTimer?.Stop();
+        var taskId = _inspectorLoadedTaskId;
+        if (string.IsNullOrWhiteSpace(taskId) || !_inspectorHasUnsavedEdits)
+            return _activePersonalFlushTask ?? Task.FromResult(true);
+
+        var scope = TagColorScope;
+        var expectedPartition = ViewModel.ActivePartition;
+        var revision = _personalDraftRevision;
+        var rawTitle = InspectorTitleBox.Text;
+        var noteText = InspectorNoteBox.Text;
+        var tagsText = InspectorTagsBox.Text;
+        string? titleToSave = string.IsNullOrWhiteSpace(rawTitle) ? null : rawTitle.Trim();
+
+        if (titleToSave is null && revertEmptyTitle && ViewModel.SelectedTask is { } selected
+            && string.Equals(selected.Id, taskId, StringComparison.OrdinalIgnoreCase))
+        {
+            _suppressInspectorEvents = true;
+            try
+            {
+                InspectorTitleBox.Text = selected.Title;
+            }
+            finally
+            {
+                _suppressInspectorEvents = false;
+            }
+        }
+
+        if (string.Equals(_inspectorLoadedTaskId, taskId, StringComparison.OrdinalIgnoreCase))
+        {
+            InspectorRetryBtn.Visibility = Visibility.Collapsed;
+            InspectorAutoSaveStatusText.Text = "正在保存…";
+        }
+
+        var previous = _activePersonalFlushTask;
+        async Task<bool> RunAsync()
+        {
+            if (previous is not null)
+            {
+                try
+                {
+                    await previous;
+                }
+                catch
+                {
+                    // Ignore previous flush error so newer edits still attempt to save.
+                }
+            }
+            if (_isDetached
+                || !string.Equals(TagColorScope, scope, StringComparison.Ordinal)
+                || ViewModel.ActivePartition != expectedPartition)
+            {
+                return false;
+            }
+
+            try
+            {
+                var saved = await ViewModel.SaveTaskTextDraftAsync(
+                    taskId,
+                    title: titleToSave,
+                    note: noteText,
+                    tagsText: tagsText,
+                    expectedPartition: expectedPartition);
+                if (!saved
+                    || _isDetached
+                    || !string.Equals(TagColorScope, scope, StringComparison.Ordinal)
+                    || ViewModel.ActivePartition != expectedPartition)
+                {
+                    return false;
+                }
+
+                _failedPersonalDraftsByKey.Remove(RecoverablePersonalDraftKey(scope, taskId));
+                if (string.Equals(_inspectorLoadedTaskId, taskId, StringComparison.OrdinalIgnoreCase)
+                    && _personalDraftRevision == revision)
+                {
+                    _inspectorHasUnsavedEdits = false;
+                    _personalHasSavedOnce = true;
+                    InspectorRetryBtn.Visibility = Visibility.Collapsed;
+                    InspectorAutoSaveStatusText.Text = "已自动保存";
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (!_isDetached
+                    && string.Equals(TagColorScope, scope, StringComparison.Ordinal)
+                    && ViewModel.ActivePartition == expectedPartition)
+                {
+                    _failedPersonalDraftsByKey[RecoverablePersonalDraftKey(scope, taskId)] = new RecoverablePersonalDraft(
+                        scope,
+                        taskId,
+                        rawTitle,
+                        noteText,
+                        tagsText);
+                    if (string.Equals(_inspectorLoadedTaskId, taskId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _inspectorHasUnsavedEdits = true;
+                        InspectorRetryBtn.Visibility = Visibility.Visible;
+                        InspectorAutoSaveStatusText.Text = "保存失败，请重试";
+                    }
+                    ViewModel.StatusBannerMessage = $"保存待办失败：{ex.Message}";
+                }
+                if (throwOnError)
+                    throw;
+                return false;
+            }
+        }
+
+        var nextTask = RunAsync();
+        _activePersonalFlushTask = nextTask;
+        return nextTask;
+    }
+
+    private void OnRetryPersonalInspectorSaveClick(object sender, RoutedEventArgs e)
+    {
+        InspectorRetryBtn.Visibility = Visibility.Collapsed;
+        _ = FlushPersonalTextDraftAsync(revertEmptyTitle: true);
+    }
+
+    private void OnRetrySharedInspectorSaveClick(object sender, RoutedEventArgs e)
+    {
+        SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
+        _ = FlushSharedAutoSaveAsync();
+    }
 
     private async Task SaveInspectorDraftFieldsAsync()
     {
+        _personalDraftAutoSaveTimer?.Stop();
+        var scope = TagColorScope;
+        var taskId = ViewModel.SelectedTask?.Id;
         ViewModel.DraftTitle = InspectorTitleBox.Text;
         ViewModel.DraftNote = InspectorNoteBox.Text;
         ViewModel.DraftTagsText = InspectorTagsBox.Text;
-        _inspectorHasUnsavedEdits = false;
+        var revision = _personalDraftRevision;
         await ViewModel.SaveSelectedTaskDraftAsync();
+        if (!_isDetached && taskId is not null && string.Equals(TagColorScope, scope, StringComparison.Ordinal))
+            _failedPersonalDraftsByKey.Remove(RecoverablePersonalDraftKey(scope, taskId));
+        if (!_isDetached && _personalDraftRevision == revision)
+        {
+            _inspectorHasUnsavedEdits = false;
+            _personalHasSavedOnce = true;
+            InspectorRetryBtn.Visibility = Visibility.Collapsed;
+            InspectorAutoSaveStatusText.Text = "已自动保存";
+        }
     }
 
-    private async void OnDeleteInspectorClick(object sender, RoutedEventArgs e) =>
+    private async void OnDeleteInspectorClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel.SelectedTask?.Id is { } taskId)
+            _failedPersonalDraftsByKey.Remove(RecoverablePersonalDraftKey(TagColorScope, taskId));
+        InspectorRetryBtn.Visibility = Visibility.Collapsed;
         await ViewModel.DeleteSelectedTaskAsync();
+    }
 
     private void OnDismissNoticeClick(InfoBar sender, object args)
     {
@@ -6097,6 +6721,7 @@ public sealed partial class MainWindow : Window
 
         if (isActiveAccount)
         {
+            ClearRecoverableSharedDraftsForList(deploymentKey, subject, listId);
             for (var i = _sharedLists.Count - 1; i >= 0; i--)
             {
                 if (string.Equals(_sharedLists[i].Id, listId, StringComparison.Ordinal))
@@ -6796,6 +7421,13 @@ public sealed partial class MainWindow : Window
                 _selectedSharedRow = rowVm;
             }
 
+            if (_sharedInspectorLoadedTaskId is not null
+                && !string.Equals(_sharedInspectorLoadedTaskId, selected.Id, StringComparison.Ordinal))
+            {
+                PreserveConflictedSharedDraftIfVisible();
+                if (_sharedInspectorHasUnsavedEdits)
+                    _ = FlushSharedAutoSaveAsync();
+            }
             _selectedSharedTask = selected;
             FlushScopeImmediate(UiRefreshScope.Inspector);
         }
@@ -6831,44 +7463,33 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnSharedInspectorCompleteClick(object sender, RoutedEventArgs e)
+    private void OnSharedInspectorCompleteClick(object sender, RoutedEventArgs e)
     {
-        if (HasMatchingSharedSnapshot()
-            && _selectedSharedTask?.Value is { } val
-            && _app.Coordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
-        {
-            var submittedTaskId = _selectedSharedTask.Id;
-            var preVersion = _selectedSharedTask.Version;
-            var next = val with { Status = val.IsCompleted ? TodoStatus.NotStarted : TodoStatus.Completed };
-            var res = await ExecuteSharedMutationAsync(submittedTaskId, preVersion, next, subject);
-            if (res.Saved
-                && string.Equals(_selectedSharedTask?.Id, submittedTaskId, StringComparison.Ordinal)
-                && _sharedDraftBaseVersion == preVersion
-                && res.SavedVersion is { } nextVer)
-            {
-                _sharedDraftBaseVersion = nextVer;
-            }
-        }
+        if (!HasMatchingSharedSnapshot() || _selectedSharedTask?.Value is null)
+            return;
+        _sharedDraftCompleted = !_sharedDraftCompleted;
+        _sharedDraftStatusDirty = true;
+        var isDark = IsDarkTheme;
+        SharedCompleteCircle.Background = _sharedDraftCompleted ? _currentTheme.AccentBrush : TodoViewTheme.TransparentBrush;
+        SharedCompleteCircle.BorderBrush = _sharedDraftCompleted
+            ? _currentTheme.AccentBrush
+            : (_sharedDraftImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.CheckCircleBorderIdleBrush(isDark));
+        SharedCompleteGlyph.Visibility = _sharedDraftCompleted ? Visibility.Visible : Visibility.Collapsed;
+        MarkSharedInspectorDraftDirty();
+        RequestSharedAutoSave(immediate: true);
     }
 
-    private async void OnSharedInspectorImportantClick(object sender, RoutedEventArgs e)
+    private void OnSharedInspectorImportantClick(object sender, RoutedEventArgs e)
     {
-        if (HasMatchingSharedSnapshot()
-            && _selectedSharedTask?.Value is { } val
-            && _app.Coordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
-        {
-            var submittedTaskId = _selectedSharedTask.Id;
-            var preVersion = _selectedSharedTask.Version;
-            var next = val with { Importance = val.IsImportant ? TodoImportance.Normal : TodoImportance.High };
-            var res = await ExecuteSharedMutationAsync(submittedTaskId, preVersion, next, subject);
-            if (res.Saved
-                && string.Equals(_selectedSharedTask?.Id, submittedTaskId, StringComparison.Ordinal)
-                && _sharedDraftBaseVersion == preVersion
-                && res.SavedVersion is { } nextVer)
-            {
-                _sharedDraftBaseVersion = nextVer;
-            }
-        }
+        if (!HasMatchingSharedSnapshot() || _selectedSharedTask?.Value is null)
+            return;
+        _sharedDraftImportant = !_sharedDraftImportant;
+        _sharedDraftImportanceDirty = true;
+        var isDark = IsDarkTheme;
+        SharedImportantIcon.Glyph = _sharedDraftImportant ? "\uE735" : "\uE734";
+        SharedImportantIcon.Foreground = _sharedDraftImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.MutedBrush(isDark);
+        MarkSharedInspectorDraftDirty();
+        RequestSharedAutoSave(immediate: true);
     }
 
     private void OnSharedDueTodayClick(object sender, RoutedEventArgs e) =>
@@ -6880,34 +7501,41 @@ public sealed partial class MainWindow : Window
     private void OnSharedDueClearClick(object sender, RoutedEventArgs e) =>
         SharedDuePicker.Date = null;
 
-    private async void OnSaveSharedInspectorClick(object sender, RoutedEventArgs e) =>
-        await SaveSharedInspectorAsync();
-
     private void OnSharedConflictUseLatestClick(object sender, RoutedEventArgs e)
     {
+        _sharedDraftAutoSaveTimer?.Stop();
         SharedInspectorConflictBanner.Visibility = Visibility.Collapsed;
+        SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
+        if (_activeSharedSnapshot is { } snap
+            && _selectedSharedTask is { } selected
+            && _app.Coordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
+        {
+            _failedSharedDraftsByKey.Remove(RecoverableSharedDraftKey(
+                _app.Deployment.DeploymentKey,
+                subject,
+                snap.List.Id,
+                snap.List.MembershipInstanceId,
+                selected.Id));
+        }
         _sharedInspectorHasUnsavedEdits = false;
+        _sharedDraftStatusDirty = false;
+        _sharedDraftImportanceDirty = false;
+        CancelPendingSharedSavesForTask(_activeSharedSnapshot?.List.Id, _selectedSharedTask?.Id);
         _sharedDraftBaseVersion = _selectedSharedTask?.Version;
         SyncSharedInspectorFromSelection();
     }
 
     private async void OnSharedConflictOverwriteClick(object sender, RoutedEventArgs e)
     {
+        _sharedDraftAutoSaveTimer?.Stop();
         SharedInspectorConflictBanner.Visibility = Visibility.Collapsed;
         var latestVersion = _selectedSharedTask?.Version;
         _sharedDraftBaseVersion = latestVersion;
-        await SaveSharedInspectorAsync(latestVersion);
+        await FlushSharedAutoSaveAsync(expectedVersionOverride: latestVersion);
     }
 
-    private async Task<bool> SaveSharedInspectorAsync(int? expectedVersionOverride = null)
+    private SharedTaskValue? BuildSharedDraftValue(SharedTaskValue current)
     {
-        if (!HasMatchingSharedSnapshot()
-            || _selectedSharedTask?.Value is not { } current
-            || _app.Coordinator.AuthClient.CurrentSnapshot.Subject is not { } subject)
-        {
-            return false;
-        }
-
         var nextTitle = string.IsNullOrWhiteSpace(SharedInspectorTitleBox.Text)
             ? current.Title
             : SharedInspectorTitleBox.Text.Trim();
@@ -6923,36 +7551,311 @@ public sealed partial class MainWindow : Window
         var nextTags = TodoRepository.NormalizeTags(
             SharedTagsBox.Text.Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries));
 
-        var next = current with
+        return current with
         {
             Title = nextTitle,
+            Status = _sharedDraftStatusDirty
+                ? (_sharedDraftCompleted ? TodoStatus.Completed : TodoStatus.NotStarted)
+                : current.Status,
+            Importance = _sharedDraftImportanceDirty
+                ? (_sharedDraftImportant ? TodoImportance.High : TodoImportance.Normal)
+                : current.Importance,
             Body = nextNote,
             DueDateTime = nextDue,
             AssigneeUid = nextAssignee,
             ChecklistItems = _sharedChecklistItems.Count > 0 ? _sharedChecklistItems.ToList() : null,
             Tags = nextTags.Count > 0 ? nextTags : null,
         };
-        var taskId = _selectedSharedTask.Id;
-        var expectedVersion = expectedVersionOverride ?? _sharedDraftBaseVersion ?? _selectedSharedTask.Version;
-        var revision = _sharedDraftRevision;
-        var res = await ExecuteSharedMutationAsync(taskId, expectedVersion, next, subject);
-        if (string.Equals(_selectedSharedTask?.Id, taskId, StringComparison.Ordinal))
+    }
+
+    private static string SharedTaskSaveKey(string listId, string taskId) => $"{listId}::{taskId}";
+
+    private bool IsSharedTaskSaveActive(string? listId, string? taskId)
+    {
+        if (string.IsNullOrWhiteSpace(listId) || string.IsNullOrWhiteSpace(taskId))
+            return false;
+        var key = SharedTaskSaveKey(listId, taskId);
+        if (_activeSharedSaveEntry is { } active
+            && string.Equals(SharedTaskSaveKey(active.ListId, active.TaskId), key, StringComparison.Ordinal))
         {
-            if (res.Saved)
+            return true;
+        }
+        return _pendingSharedSaves.Any(item =>
+            string.Equals(SharedTaskSaveKey(item.ListId, item.TaskId), key, StringComparison.Ordinal));
+    }
+
+    private void CancelPendingSharedSavesForTask(string? listId, string? taskId)
+    {
+        if (string.IsNullOrWhiteSpace(listId) || string.IsNullOrWhiteSpace(taskId))
+            return;
+        for (var i = _pendingSharedSaves.Count - 1; i >= 0; i--)
+        {
+            var entry = _pendingSharedSaves[i];
+            if (string.Equals(entry.ListId, listId, StringComparison.Ordinal)
+                && string.Equals(entry.TaskId, taskId, StringComparison.Ordinal))
             {
-                SharedInspectorConflictBanner.Visibility = Visibility.Collapsed;
-                if (res.SavedVersion is { } savedVer)
-                    _sharedDraftBaseVersion = savedVer;
-                if (revision == _sharedDraftRevision)
-                    _sharedInspectorHasUnsavedEdits = false;
-            }
-            else if (res.VersionConflict)
-            {
-                SharedInspectorConflictText.Text = "协作者刚刚修改了这条待办，可采用最新版本或覆盖保存当前修改：";
-                SharedInspectorConflictBanner.Visibility = Visibility.Visible;
+                _pendingSharedSaves.RemoveAt(i);
+                foreach (var waiter in entry.Waiters)
+                    waiter.TrySetResult(false);
             }
         }
-        return res.Saved;
+    }
+
+    private void CancelAllPendingSharedSaves()
+    {
+        foreach (var entry in _pendingSharedSaves)
+        {
+            foreach (var waiter in entry.Waiters)
+                waiter.TrySetResult(false);
+        }
+        _pendingSharedSaves.Clear();
+    }
+
+    private Task<bool> FlushSharedAutoSaveAsync(int? expectedVersionOverride = null)
+    {
+        _sharedDraftAutoSaveTimer?.Stop();
+        if (!expectedVersionOverride.HasValue && !_sharedInspectorHasUnsavedEdits)
+            return Task.FromResult(false);
+
+        if (!HasMatchingSharedSnapshot()
+            || _selectedSharedTask?.Value is not { } current
+            || _app.Coordinator.AuthClient.CurrentSnapshot.Subject is not { } subject)
+        {
+            return Task.FromResult(false);
+        }
+
+        if (SharedInspectorConflictBanner.Visibility == Visibility.Visible && !expectedVersionOverride.HasValue)
+            return Task.FromResult(false);
+
+        var built = BuildSharedDraftValue(current);
+        if (built is null)
+            return Task.FromResult(false);
+
+        var listId = _activeSharedSnapshot!.List.Id;
+        var membershipInstanceId = _activeSharedSnapshot.List.MembershipInstanceId;
+        var navGeneration = _sharedNavGeneration;
+        var deploymentKey = _app.Deployment.DeploymentKey;
+        var taskId = _selectedSharedTask.Id;
+        var expectedVersion = expectedVersionOverride ?? _sharedDraftBaseVersion ?? _selectedSharedTask.Version;
+        var revision = _sharedActiveDraftRevision;
+        SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
+        var waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var existing = _pendingSharedSaves.FirstOrDefault(item =>
+            string.Equals(item.DeploymentKey, deploymentKey, StringComparison.Ordinal)
+            && string.Equals(item.ListId, listId, StringComparison.Ordinal)
+            && string.Equals(item.TaskId, taskId, StringComparison.Ordinal)
+            && string.Equals(item.Subject, subject, StringComparison.Ordinal));
+        if (existing is not null)
+        {
+            existing.Payload = built;
+            existing.Revision = revision;
+            existing.StatusDirty = _sharedDraftStatusDirty;
+            existing.ImportanceDirty = _sharedDraftImportanceDirty;
+            if (expectedVersionOverride.HasValue)
+            {
+                existing.ExpectedVersion = expectedVersionOverride.Value;
+                existing.HasExplicitVersionOverride = true;
+            }
+            existing.Waiters.Add(waiter);
+        }
+        else if (!expectedVersionOverride.HasValue
+            && _activeSharedSaveEntry is { } active
+            && string.Equals(active.DeploymentKey, deploymentKey, StringComparison.Ordinal)
+            && string.Equals(active.Subject, subject, StringComparison.Ordinal)
+            && string.Equals(active.ListId, listId, StringComparison.Ordinal)
+            && string.Equals(active.MembershipInstanceId, membershipInstanceId, StringComparison.Ordinal)
+            && string.Equals(active.TaskId, taskId, StringComparison.Ordinal)
+            && active.Revision == revision)
+        {
+            active.Waiters.Add(waiter);
+            return waiter.Task;
+        }
+        else
+        {
+            var entry = new QueuedSharedDraftSave
+            {
+                ListId = listId,
+                MembershipInstanceId = membershipInstanceId,
+                NavGeneration = navGeneration,
+                DeploymentKey = deploymentKey,
+                Subject = subject,
+                TaskId = taskId,
+                ExpectedVersion = expectedVersion,
+                HasExplicitVersionOverride = expectedVersionOverride.HasValue,
+                StatusDirty = _sharedDraftStatusDirty,
+                ImportanceDirty = _sharedDraftImportanceDirty,
+                Payload = built,
+                Revision = revision,
+            };
+            entry.Waiters.Add(waiter);
+            _pendingSharedSaves.Add(entry);
+        }
+
+        if (_activeSharedSaveLoopTask is null || _activeSharedSaveLoopTask.IsCompleted)
+            _activeSharedSaveLoopTask = DrainSharedSaveQueueAsync();
+
+        return waiter.Task;
+    }
+
+    private async Task DrainSharedSaveQueueAsync()
+    {
+        try
+        {
+            while (_pendingSharedSaves.Count > 0)
+            {
+                var item = _pendingSharedSaves[0];
+                _pendingSharedSaves.RemoveAt(0);
+                var taskKey = SharedTaskSaveKey(item.ListId, item.TaskId);
+                _activeSharedSaveEntry = item;
+
+                var isStillSameAccount = string.Equals(_app.Deployment.DeploymentKey, item.DeploymentKey, StringComparison.Ordinal)
+                    && string.Equals(_app.Coordinator.AuthClient.CurrentSnapshot.Subject, item.Subject, StringComparison.Ordinal);
+                if (!isStillSameAccount)
+                {
+                    _activeSharedSaveEntry = null;
+                    foreach (var w in item.Waiters)
+                        w.TrySetResult(false);
+                    continue;
+                }
+
+                var versionToUse = item.ExpectedVersion;
+                if (!item.HasExplicitVersionOverride
+                    && _lastSavedSharedVersionByTaskKey.TryGetValue(taskKey, out var knownSavedVersion)
+                    && knownSavedVersion > versionToUse)
+                {
+                    versionToUse = knownSavedVersion;
+                }
+
+                if (string.Equals(_selectedSharedTask?.Id, item.TaskId, StringComparison.Ordinal)
+                    && string.Equals(_activeSharedSnapshot?.List.Id, item.ListId, StringComparison.Ordinal))
+                {
+                    SharedInspectorAutoSaveStatusText.Text = "正在保存…";
+                }
+
+                var res = await ExecuteSharedMutationForEntryAsync(
+                    listId: item.ListId,
+                    membershipInstanceId: item.MembershipInstanceId,
+                    generation: item.NavGeneration,
+                    deploymentKey: item.DeploymentKey,
+                    taskId: item.TaskId,
+                    expectedVersion: versionToUse,
+                    value: item.Payload,
+                    subject: item.Subject);
+                _activeSharedSaveEntry = null;
+
+                var isSameSelectedTask = string.Equals(_selectedSharedTask?.Id, item.TaskId, StringComparison.Ordinal)
+                    && string.Equals(_activeSharedSnapshot?.List.Id, item.ListId, StringComparison.Ordinal);
+                var hasNewerQueuedForTask = _pendingSharedSaves.Any(next =>
+                    string.Equals(next.DeploymentKey, item.DeploymentKey, StringComparison.Ordinal)
+                    && string.Equals(next.ListId, item.ListId, StringComparison.Ordinal)
+                    && string.Equals(next.TaskId, item.TaskId, StringComparison.Ordinal)
+                    && string.Equals(next.Subject, item.Subject, StringComparison.Ordinal));
+                var recoverableKey = RecoverableSharedDraftKey(
+                    item.DeploymentKey,
+                    item.Subject,
+                    item.ListId,
+                    item.MembershipInstanceId,
+                    item.TaskId);
+                var isSameAccountAfter = string.Equals(_app.Deployment.DeploymentKey, item.DeploymentKey, StringComparison.Ordinal)
+                    && string.Equals(_app.Coordinator.AuthClient.CurrentSnapshot.Subject, item.Subject, StringComparison.Ordinal);
+
+                if (res.Saved)
+                {
+                    _failedSharedDraftsByKey.Remove(recoverableKey);
+                    if (res.SavedVersion is { } savedVer)
+                    {
+                        _lastSavedSharedVersionByTaskKey[taskKey] = savedVer;
+                        if (isSameSelectedTask)
+                            _sharedDraftBaseVersion = savedVer;
+                    }
+                    if (isSameSelectedTask)
+                    {
+                        SharedInspectorConflictBanner.Visibility = Visibility.Collapsed;
+                        SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
+                        if (item.Revision == _sharedActiveDraftRevision && !hasNewerQueuedForTask)
+                        {
+                            _sharedInspectorHasUnsavedEdits = false;
+                            _sharedDraftStatusDirty = false;
+                            _sharedDraftImportanceDirty = false;
+                            _sharedHasSavedOnce = true;
+                            SharedInspectorAutoSaveStatusText.Text = "已自动保存";
+                        }
+                    }
+                    foreach (var w in item.Waiters)
+                        w.TrySetResult(true);
+                }
+                else if (res.VersionConflict)
+                {
+                    const string conflictMsg = "协作者刚刚修改了这条待办，可采用最新版本或覆盖保存当前修改：";
+                    if (!hasNewerQueuedForTask && isSameAccountAfter)
+                    {
+                        _failedSharedDraftsByKey[recoverableKey] = new RecoverableSharedDraft(
+                            item.DeploymentKey,
+                            item.Subject,
+                            item.ListId,
+                            item.MembershipInstanceId,
+                            item.TaskId,
+                            versionToUse,
+                            item.Payload,
+                            item.StatusDirty,
+                            item.ImportanceDirty,
+                            IsConflict: true,
+                            ConflictMessage: conflictMsg);
+                    }
+                    if (isSameSelectedTask)
+                    {
+                        SharedInspectorConflictText.Text = conflictMsg;
+                        SharedInspectorConflictBanner.Visibility = Visibility.Visible;
+                        SharedInspectorRetryBtn.Visibility = Visibility.Collapsed;
+                        SharedInspectorAutoSaveStatusText.Text = "存在协作冲突";
+                    }
+                    else if (isSameAccountAfter)
+                    {
+                        ViewModel.StatusBannerMessage = $"共享待办「{item.Payload.Title}」保存发生版本冲突，请重新打开核对";
+                    }
+                    foreach (var w in item.Waiters)
+                        w.TrySetResult(false);
+                }
+                else
+                {
+                    var cacheBlocked = _sharedCacheOrder.IsCacheReadBlocked($"{item.DeploymentKey}::{item.Subject}::{item.ListId}");
+                    if (!hasNewerQueuedForTask && isSameAccountAfter && !cacheBlocked)
+                    {
+                        _failedSharedDraftsByKey[recoverableKey] = new RecoverableSharedDraft(
+                            item.DeploymentKey,
+                            item.Subject,
+                            item.ListId,
+                            item.MembershipInstanceId,
+                            item.TaskId,
+                            versionToUse,
+                            item.Payload,
+                            item.StatusDirty,
+                            item.ImportanceDirty,
+                            IsConflict: false,
+                            ConflictMessage: null);
+                    }
+                    if (isSameSelectedTask)
+                    {
+                        SharedInspectorRetryBtn.Visibility = Visibility.Visible;
+                        SharedInspectorAutoSaveStatusText.Text = "保存失败，请重试";
+                    }
+                    else if (isSameAccountAfter)
+                    {
+                        ViewModel.StatusBannerMessage = $"共享待办「{item.Payload.Title}」保存失败，请稍后重试";
+                    }
+                    foreach (var w in item.Waiters)
+                        w.TrySetResult(false);
+                }
+            }
+        }
+        finally
+        {
+            _activeSharedSaveEntry = null;
+            _activeSharedSaveLoopTask = null;
+            if (_pendingSharedSaves.Count > 0)
+                _activeSharedSaveLoopTask = DrainSharedSaveQueueAsync();
+        }
     }
 
     private async void OnDeleteSharedInspectorClick(object sender, RoutedEventArgs e)
@@ -7217,24 +8120,51 @@ public sealed partial class MainWindow : Window
         }
         if (result == ContentDialogResult.Primary && IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
         {
+            CancelPendingSharedSavesForTask(listId, task.Id);
+            _failedSharedDraftsByKey.Remove(RecoverableSharedDraftKey(
+                deploymentKey,
+                subject,
+                listId,
+                snapshot.List.MembershipInstanceId,
+                task.Id));
             if (_selectedSharedTask is not null && string.Equals(_selectedSharedTask.Id, task.Id, StringComparison.Ordinal))
                 _selectedSharedTask = null;
             await ExecuteSharedMutationAsync(task.Id, task.Version, value: null, subject);
         }
     }
 
-    private async Task<SharedMutationResult> ExecuteSharedMutationAsync(string taskId, int expectedVersion, SharedTaskValue? value, string subject)
+    private Task<SharedMutationResult> ExecuteSharedMutationAsync(string taskId, int expectedVersion, SharedTaskValue? value, string subject)
     {
         if (!HasMatchingSharedSnapshot())
-            return new SharedMutationResult(false, null, false);
+            return Task.FromResult(new SharedMutationResult(false, null, false));
 
         var snapshot = _activeSharedSnapshot!;
-        var listId = snapshot.List.Id;
-        var membershipInstanceId = snapshot.List.MembershipInstanceId;
-        var generation = _sharedNavGeneration;
-        var deploymentKey = _app.Deployment.DeploymentKey;
-        if (!string.Equals(_app.Coordinator.AuthClient.CurrentSnapshot.Subject, subject, StringComparison.Ordinal))
+        return ExecuteSharedMutationForEntryAsync(
+            listId: snapshot.List.Id,
+            membershipInstanceId: snapshot.List.MembershipInstanceId,
+            generation: _sharedNavGeneration,
+            deploymentKey: _app.Deployment.DeploymentKey,
+            taskId: taskId,
+            expectedVersion: expectedVersion,
+            value: value,
+            subject: subject);
+    }
+
+    private async Task<SharedMutationResult> ExecuteSharedMutationForEntryAsync(
+        string listId,
+        string membershipInstanceId,
+        long generation,
+        string deploymentKey,
+        string taskId,
+        int expectedVersion,
+        SharedTaskValue? value,
+        string subject)
+    {
+        if (!string.Equals(_app.Deployment.DeploymentKey, deploymentKey, StringComparison.Ordinal)
+            || !string.Equals(_app.Coordinator.AuthClient.CurrentSnapshot.Subject, subject, StringComparison.Ordinal))
+        {
             return new SharedMutationResult(false, null, false);
+        }
 
         var seq = _sharedCacheOrder.NextSequence();
         var originStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);

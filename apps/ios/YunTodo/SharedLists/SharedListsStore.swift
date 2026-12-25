@@ -1,6 +1,19 @@
 import Foundation
 import Observation
 
+struct RecoverableSharedDraft: Equatable, Sendable {
+    let listId: String
+    let taskId: String
+    let membershipInstanceId: String
+    let expectedVersion: Int
+    let value: SharedTaskValue
+    let originalStatus: String
+    let didEditStatus: Bool
+    let originalDueDateTime: SharedTaskDueDate?
+    let didEditDueDate: Bool
+    let isConflict: Bool
+}
+
 @MainActor
 @Observable
 final class SharedListsStore {
@@ -19,6 +32,7 @@ final class SharedListsStore {
     private(set) var loadingInviteIds: Set<String> = []
     private(set) var conflictState: SharedConflictState?
     private(set) var lastErrorMessage: String?
+    private(set) var recoverableDrafts: [String: RecoverableSharedDraft] = [:]
 
     /// Incremented whenever the active session resets or a list is removed/membership changes.
     private(set) var removedListNotice: String?
@@ -74,6 +88,7 @@ final class SharedListsStore {
         loadingInviteIds = []
         conflictState = nil
         lastErrorMessage = nil
+        recoverableDrafts = [:]
         removedListNotice = nil
         snapshotRevisionByListId = [:]
         appliedMutationRevisionByListId = [:]
@@ -91,6 +106,66 @@ final class SharedListsStore {
 
     func clearRemovedListNotice() {
         removedListNotice = nil
+    }
+
+    func recoverableDraft(listId: String, taskId: String) -> RecoverableSharedDraft? {
+        let key = "\(listId)::\(taskId)"
+        guard let entry = recoverableDrafts[key] else { return nil }
+        guard !entry.membershipInstanceId.isEmpty,
+              let currentMembership = currentMembershipInstanceId(for: listId),
+              entry.membershipInstanceId == currentMembership
+        else {
+            recoverableDrafts.removeValue(forKey: key)
+            return nil
+        }
+        return entry
+    }
+
+    func clearRecoverableDraft(listId: String, taskId: String) {
+        recoverableDrafts.removeValue(forKey: "\(listId)::\(taskId)")
+    }
+
+    private func clearRecoverableDrafts(forListId listId: String) {
+        let prefix = "\(listId)::"
+        recoverableDrafts = recoverableDrafts.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    func reportBackgroundSaveFailure(
+        listId: String,
+        taskId: String,
+        draft: SharedTaskValue,
+        expectedVersion: Int,
+        membershipInstanceId: String?,
+        originalStatus: String,
+        didEditStatus: Bool,
+        originalDueDateTime: SharedTaskDueDate?,
+        didEditDueDate: Bool,
+        isConflict: Bool = false,
+        message: String?,
+        expectedUid: String?,
+        expectedSessionId: String?
+    ) {
+        guard activeUid == expectedUid, activeSessionId == expectedSessionId else { return }
+        guard let currentMembership = currentMembershipInstanceId(for: listId),
+              !currentMembership.isEmpty
+        else { return }
+        let resolvedMembership = membershipInstanceId ?? currentMembership
+        guard resolvedMembership == currentMembership else { return }
+        recoverableDrafts["\(listId)::\(taskId)"] = RecoverableSharedDraft(
+            listId: listId,
+            taskId: taskId,
+            membershipInstanceId: resolvedMembership,
+            expectedVersion: expectedVersion,
+            value: draft,
+            originalStatus: originalStatus,
+            didEditStatus: didEditStatus,
+            originalDueDateTime: originalDueDateTime,
+            didEditDueDate: didEditDueDate,
+            isConflict: isConflict
+        )
+        if let message, !message.isEmpty {
+            lastErrorMessage = message
+        }
     }
 
     func syncProfileIfNeeded(displayName: String?, avatarUrl: String?) async {
@@ -161,6 +236,10 @@ final class SharedListsStore {
                     invitesByListId.removeValue(forKey: knownId)
                     snapshotRevisionByListId.removeValue(forKey: knownId)
                     appliedMutationRevisionByListId.removeValue(forKey: knownId)
+                    clearRecoverableDrafts(forListId: knownId)
+                    if conflictState?.listId == knownId {
+                        conflictState = nil
+                    }
                 }
             }
 
@@ -213,8 +292,15 @@ final class SharedListsStore {
                     snapshotRevisionByListId[listId] = etag
                 }
             case .updated(let snapshot, let etag):
-                if let appliedRev = appliedMutationRevisionByListId[listId],
-                   compareRevisions(snapshot.list.listRevision, appliedRev) < 0
+                let membershipChanged = startMembershipId != nil && startMembershipId != snapshot.list.membershipInstanceId
+                if membershipChanged {
+                    appliedMutationRevisionByListId.removeValue(forKey: listId)
+                    clearRecoverableDrafts(forListId: listId)
+                    if conflictState?.listId == listId {
+                        conflictState = nil
+                    }
+                } else if let appliedRev = appliedMutationRevisionByListId[listId],
+                          compareRevisions(snapshot.list.listRevision, appliedRev) < 0
                 {
                     // Stale 200 snapshot older than an already-applied mutation must not roll back UI.
                     return
@@ -736,6 +822,7 @@ final class SharedListsStore {
         invitesByListId.removeValue(forKey: listId)
         snapshotRevisionByListId.removeValue(forKey: listId)
         appliedMutationRevisionByListId.removeValue(forKey: listId)
+        clearRecoverableDrafts(forListId: listId)
         loadingSnapshotIds.remove(listId)
         loadingInviteIds.remove(listId)
         if conflictState?.listId == listId {
@@ -754,6 +841,10 @@ final class SharedListsStore {
                 snapshotsByListId.removeValue(forKey: summary.id)
                 snapshotRevisionByListId.removeValue(forKey: summary.id)
                 appliedMutationRevisionByListId.removeValue(forKey: summary.id)
+                clearRecoverableDrafts(forListId: summary.id)
+                if conflictState?.listId == summary.id {
+                    conflictState = nil
+                }
             }
             lists[idx] = summary
         } else {
@@ -814,6 +905,9 @@ final class SharedListsStore {
 
         snap.list.listRevision = outcome.listRevision
         appliedMutationRevisionByListId[listId] = outcome.listRevision
+        if outcome.task == nil || outcome.task?.deletedAt != nil || outcome.task?.value == nil {
+            recoverableDrafts.removeValue(forKey: "\(listId)::\(taskId)")
+        }
         snapshotsByListId[listId] = snap
         reconcileSummaryWithSnapshot(snap)
     }

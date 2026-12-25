@@ -47,6 +47,119 @@ const saving = shallowRef(false)
 const deleting = shallowRef(false)
 let saveQueue: Promise<unknown> = Promise.resolve()
 let inFlightSaves = 0
+const selfSavedVersionEdges = new Map<string, Map<number, number>>()
+
+function recordSelfSavedVersionEdge(taskKey: string, fromVersion: number, toVersion: number) {
+  if (toVersion <= fromVersion)
+    return
+  let edges = selfSavedVersionEdges.get(taskKey)
+  if (!edges) {
+    edges = new Map<number, number>()
+    selfSavedVersionEdges.set(taskKey, edges)
+  }
+  edges.set(fromVersion, toVersion)
+}
+
+function resolveContinuousDraftVersion(taskKey: string, baseVersion: number, latestVersion: number): number {
+  const edges = selfSavedVersionEdges.get(taskKey)
+  if (!edges)
+    return baseVersion
+  let current = baseVersion
+  const visited = new Set<number>([current])
+  while (edges.has(current)) {
+    const next = edges.get(current)!
+    if (visited.has(next))
+      break
+    visited.add(next)
+    current = next
+    if (current === latestVersion)
+      return latestVersion
+  }
+  return current
+}
+
+function captureOriginScope(targetListId: string) {
+  const scope = sharedStore.currentSessionScope()
+  const sessionScope = scope
+    ? { uid: scope.uid, sessionId: scope.sessionId }
+    : undefined
+  const membershipInstanceId = sharedStore.snapshotsByListId.get(targetListId)?.list.membershipInstanceId
+    ?? sharedStore.lists.find(l => l.id === targetListId)?.membershipInstanceId
+  return { sessionScope, membershipInstanceId }
+}
+
+function flushDirtyTextDraftsFor(
+  targetListId: string | null,
+  targetTaskId: string | null,
+  baseVersion: number | null,
+  rawTitle: string,
+  rawNote: string,
+  wasTitleDirty: boolean,
+  wasNoteDirty: boolean,
+) {
+  if (!targetListId || !targetTaskId || (!wasTitleDirty && !wasNoteDirty))
+    return
+  const origin = captureOriginScope(targetListId)
+  const taskKey = `${targetListId}::${origin.membershipInstanceId ?? ''}::${targetTaskId}`
+  const run = async (): Promise<SharedTaskRecord | null> => {
+    if (
+      sharedStore.conflictState?.listId === targetListId
+      && sharedStore.conflictState?.taskId === targetTaskId
+    ) {
+      return null
+    }
+    const latestTask = sharedStore.snapshotsByListId.get(targetListId)?.tasks.find(t => t.id === targetTaskId && !t.deletedAt)
+    if (!latestTask?.value)
+      return null
+    const trimmedTitle = rawTitle.trim()
+    const titleChanged = wasTitleDirty && Boolean(trimmedTitle) && trimmedTitle !== latestTask.value.title
+    const noteChanged = wasNoteDirty && rawNote !== (latestTask.value.body?.content ?? '')
+    if (!titleChanged && !noteChanged)
+      return null
+    const expectedVersion = baseVersion !== null
+      ? resolveContinuousDraftVersion(taskKey, baseVersion, latestTask.version)
+      : latestTask.version
+    const latestTags = readTaskValueTags(latestTask.value as { tags?: unknown, categories?: unknown })
+    const overrides: Partial<SharedTaskValue> = {
+      tags: latestTags.length ? latestTags : undefined,
+    }
+    if (titleChanged)
+      overrides.title = trimmedTitle
+    if (noteChanged) {
+      overrides.body = rawNote.trim()
+        ? { content: rawNote, contentType: 'text' }
+        : undefined
+    }
+    const value = buildCleanValueFrom(latestTask.value, overrides)
+    const saved = await sharedStore.mutateTask(targetListId, {
+      taskId: targetTaskId,
+      expectedVersion,
+      value,
+      membershipInstanceId: origin.membershipInstanceId,
+      sessionScope: origin.sessionScope,
+    })
+    if (saved)
+      recordSelfSavedVersionEdge(taskKey, expectedVersion, saved.version)
+    return saved
+  }
+  const queued = saveQueue.then(run, run)
+  saveQueue = queued.catch(() => null)
+}
+
+function handleClose() {
+  flushDirtyTextDraftsFor(
+    listId.value,
+    editingTaskId.value,
+    draftBaseVersion.value,
+    titleDraft.value,
+    noteDraft.value,
+    titleDirty.value,
+    noteDirty.value,
+  )
+  titleDirty.value = false
+  noteDirty.value = false
+  sharedStore.selectedTaskId = null
+}
 
 watch(
   task,
@@ -63,6 +176,17 @@ watch(
       return
     }
     if (next.id !== editingTaskId.value) {
+      if (editingTaskId.value) {
+        flushDirtyTextDraftsFor(
+          listId.value,
+          editingTaskId.value,
+          draftBaseVersion.value,
+          titleDraft.value,
+          noteDraft.value,
+          titleDirty.value,
+          noteDirty.value,
+        )
+      }
       editingTaskId.value = next.id
       draftBaseVersion.value = next.version
       titleDirty.value = false
@@ -177,13 +301,23 @@ function buildCleanValueFrom(base: SharedTaskValue, overrides: Partial<SharedTas
 async function saveMutation(
   buildOrValue: SharedTaskValue | null | ((latest: SharedTaskRecord) => SharedTaskValue | null),
   versionOverride?: number,
+  options?: { resolvingConflict?: boolean },
 ): Promise<SharedTaskRecord | null> {
   const targetListId = listId.value
   const targetTaskId = task.value?.id
   if (!targetListId || !targetTaskId)
     return null
+  const origin = captureOriginScope(targetListId)
+  const taskKey = `${targetListId}::${origin.membershipInstanceId ?? ''}::${targetTaskId}`
   const run = async (): Promise<SharedTaskRecord | null> => {
-    const latest = sharedStore.activeSnapshot?.tasks.find(t => t.id === targetTaskId && !t.deletedAt)
+    if (
+      !options?.resolvingConflict
+      && sharedStore.conflictState?.listId === targetListId
+      && sharedStore.conflictState?.taskId === targetTaskId
+    ) {
+      return null
+    }
+    const latest = sharedStore.snapshotsByListId.get(targetListId)?.tasks.find(t => t.id === targetTaskId && !t.deletedAt)
     if (!latest?.value)
       return null
     const value = typeof buildOrValue === 'function'
@@ -191,15 +325,25 @@ async function saveMutation(
       : buildOrValue
     if (!value)
       return null
-    const expectedVersion = versionOverride ?? latest.version
+    const expectedVersion = options?.resolvingConflict && versionOverride !== undefined
+      ? versionOverride
+      : (versionOverride !== undefined
+          ? resolveContinuousDraftVersion(taskKey, versionOverride, latest.version)
+          : latest.version)
     inFlightSaves += 1
     saving.value = true
     try {
-      return await sharedStore.mutateTask(targetListId, {
+      const saved = await sharedStore.mutateTask(targetListId, {
         taskId: targetTaskId,
         expectedVersion,
         value,
+        membershipInstanceId: origin.membershipInstanceId,
+        sessionScope: origin.sessionScope,
+        resolvingConflict: options?.resolvingConflict,
       })
+      if (saved)
+        recordSelfSavedVersionEdge(taskKey, expectedVersion, saved.version)
+      return saved
     }
     finally {
       inFlightSaves -= 1
@@ -586,7 +730,7 @@ async function handleOverwriteFromConflict() {
   const c = activeConflict.value
   if (!c || c.isDeletedOnServer || !c.serverTask)
     return
-  const saved = await saveMutation(c.draftValue, c.serverTask.version)
+  const saved = await saveMutation(c.draftValue, c.serverTask.version, { resolvingConflict: true })
   if (saved?.value) {
     sharedStore.dismissConflict()
     titleDirty.value = false
@@ -610,7 +754,7 @@ async function handleOverwriteFromConflict() {
         type="button"
         aria-label="关闭详情"
         class="text-fg-muted rounded-ylf-2xs grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
-        @click="sharedStore.selectedTaskId = null"
+        @click="handleClose"
       >
         <span class="i-lucide-x size-4" />
       </button>

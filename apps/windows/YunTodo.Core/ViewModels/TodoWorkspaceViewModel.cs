@@ -961,6 +961,38 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         await ReloadSnapshotAsync(cancellationToken);
     }
 
+    public async Task<bool> SaveTaskTextDraftAsync(
+        string taskId,
+        string? title = null,
+        string? note = null,
+        string? tagsText = null,
+        TodoPartitionKey? expectedPartition = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(taskId))
+            return false;
+        if (expectedPartition is { } expected && _repository.ActivePartition != expected)
+            return false;
+
+        string[]? parsedTags = tagsText is null
+            ? null
+            : tagsText.Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries);
+
+        await _repository.UpdateTaskDetailsAsync(
+            taskId,
+            title: title,
+            note: note,
+            tags: parsedTags,
+            today: _todayProvider(),
+            cancellationToken: cancellationToken);
+
+        if (expectedPartition is { } expectedAfter && _repository.ActivePartition != expectedAfter)
+            return false;
+
+        await ReloadSnapshotAsync(cancellationToken);
+        return true;
+    }
+
     public async Task AddTaskToMyDayAsync(string taskId, CancellationToken cancellationToken = default)
     {
         var existing = _allTasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));

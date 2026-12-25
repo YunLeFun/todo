@@ -35,10 +35,24 @@ struct MacTodoInspectorView: View {
 
     @Environment(\.openURL) private var openURL
 
+    private enum FocusField: Hashable {
+        case title
+        case note
+    }
+
+    @FocusState private var focusedField: FocusField?
+
+    @State private var loadedTaskId: String = ""
+    @State private var loadedUid: String = ""
     @State private var titleDraft: String = ""
+    @State private var lastSyncedTitle: String = ""
     @State private var titleDirty: Bool = false
     @State private var noteDraft: String = ""
+    @State private var lastSyncedNote: String = ""
     @State private var noteDirty: Bool = false
+    @State private var isSyncingFromTask: Bool = false
+    @State private var textSaveTask: Task<Void, Never>?
+    @State private var didDelete: Bool = false
     @State private var newStepTitle: String = ""
     @State private var dropTargetStepIndex: Int?
     @State private var newTagText: String = ""
@@ -88,11 +102,16 @@ struct MacTodoInspectorView: View {
                     }
 
                     MacInspectorTitleField(text: $titleDraft)
+                        .focused($focusedField, equals: .title)
                         .onChange(of: titleDraft) { _, newValue in
-                            titleDirty = newValue != task.value.title
+                            guard !isSyncingFromTask else { return }
+                            if newValue != lastSyncedTitle {
+                                titleDirty = true
+                                scheduleTextAutoSave()
+                            }
                         }
                         .onSubmit {
-                            commitTitle()
+                            flushTitle(revertIfEmpty: true)
                         }
 
                     Button {
@@ -104,17 +123,6 @@ struct MacTodoInspectorView: View {
                     }
                     .buttonStyle(.borderless)
                     .help(task.value.isImportant ? "取消重要" : "标为重要")
-                }
-
-                if titleDraft.trimmingCharacters(in: .whitespacesAndNewlines) != task.value.title {
-                    HStack {
-                        Spacer()
-                        Button("保存标题") {
-                            commitTitle()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
                 }
             }
 
@@ -531,25 +539,14 @@ struct MacTodoInspectorView: View {
 
             Section("备注") {
                 MacInspectorNoteEditor(text: $noteDraft)
+                    .focused($focusedField, equals: .note)
                     .onChange(of: noteDraft) { _, newValue in
-                        noteDirty = newValue != TodoJson.extractPlainTextNote(task.value.body)
-                    }
-
-                if noteDraft != TodoJson.extractPlainTextNote(task.value.body) {
-                    HStack {
-                        Spacer()
-                        Button("保存备注") {
-                            let trimmed = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            _ = repo.updateTask(
-                                taskId: task.id,
-                                noteText: .set(trimmed.isEmpty ? nil : noteDraft)
-                            )
-                            noteDirty = false
+                        guard !isSyncingFromTask else { return }
+                        if newValue != lastSyncedNote {
+                            noteDirty = true
+                            scheduleTextAutoSave()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
                     }
-                }
             }
 
             Section("图片附件（\(task.value.attachments.count)/20）") {
@@ -624,6 +621,7 @@ struct MacTodoInspectorView: View {
                             Text("更新于 \(updatedLabel)")
                                 .accessibilityIdentifier("mac_inspector_updated_at")
                         }
+                        Text("修改将自动保存")
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -633,11 +631,40 @@ struct MacTodoInspectorView: View {
             }
         }
         .macTaskInspectorForm()
-        .onAppear { syncDraftsFromTask(force: true) }
-        .onChange(of: task.id) { _, _ in syncDraftsFromTask(force: true) }
+        .onAppear {
+            loadedTaskId = task.id
+            loadedUid = repo.activeUid
+            didDelete = false
+            syncDraftsFromTask(force: true)
+        }
+        .onChange(of: focusedField) { previous, current in
+            if previous == .title && current != .title {
+                flushTitle(revertIfEmpty: true)
+            } else if previous == .note && current != .note {
+                flushNote()
+            }
+        }
+        .onChange(of: task.id) { _, nextId in
+            textSaveTask?.cancel()
+            if !loadedTaskId.isEmpty && loadedTaskId != nextId && !didDelete {
+                flushTextDraftsFor(taskId: loadedTaskId, expectedUid: loadedUid, revertEmptyTitle: true)
+            }
+            loadedTaskId = nextId
+            loadedUid = repo.activeUid
+            didDelete = false
+            syncDraftsFromTask(force: true)
+        }
         .onChange(of: task.updatedAt) { _, _ in syncDraftsFromTask(force: false) }
+        .onDisappear {
+            textSaveTask?.cancel()
+            if !loadedTaskId.isEmpty && !didDelete {
+                flushTextDraftsFor(taskId: loadedTaskId, expectedUid: loadedUid, revertEmptyTitle: true)
+            }
+        }
         .confirmationDialog("删除这条待办？", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
             Button("删除", role: .destructive) {
+                textSaveTask?.cancel()
+                didDelete = true
                 onDeleted(task)
             }
             Button("取消", role: .cancel) {}
@@ -707,6 +734,8 @@ struct MacTodoInspectorView: View {
     }
 
     private func syncDraftsFromTask(force: Bool = false) {
+        isSyncingFromTask = true
+        defer { isSyncingFromTask = false }
         if force {
             dropTargetStepIndex = nil
             titleDirty = false
@@ -717,14 +746,31 @@ struct MacTodoInspectorView: View {
             tagErrorMessage = nil
             notificationDeniedHint = nil
         }
-        if force || !titleDirty {
-            titleDraft = task.value.title
+        let serverTitle = task.value.title
+        let preserveFocusedTrailingSpace =
+            !force &&
+            focusedField == .title &&
+            !titleDirty &&
+            titleDraft.trimmingCharacters(in: .whitespacesAndNewlines) == serverTitle.trimmingCharacters(in: .whitespacesAndNewlines) &&
+            titleDraft != serverTitle
+        if force || (!titleDirty && !preserveFocusedTrailingSpace) {
+            titleDraft = serverTitle
             titleDirty = false
         }
-        if force || !noteDirty {
-            noteDraft = TodoJson.extractPlainTextNote(task.value.body)
+        lastSyncedTitle = serverTitle
+
+        let serverNote = TodoJson.extractPlainTextNote(task.value.body)
+        let preserveFocusedNoteWhitespace =
+            !force &&
+            focusedField == .note &&
+            !noteDirty &&
+            noteDraft.trimmingCharacters(in: .whitespacesAndNewlines) == serverNote.trimmingCharacters(in: .whitespacesAndNewlines) &&
+            noteDraft != serverNote
+        if force || (!noteDirty && !preserveFocusedNoteWhitespace) {
+            noteDraft = serverNote
             noteDirty = false
         }
+        lastSyncedNote = serverNote
         reminderDateDraft = TodoDateUtils.parseLocalDateTime(task.value.reminderDateTime)
             ?? Calendar.current.date(byAdding: .hour, value: 1, to: Date())
             ?? Date()
@@ -774,15 +820,83 @@ struct MacTodoInspectorView: View {
         }
     }
 
-    private func commitTitle() {
+    private func scheduleTextAutoSave() {
+        textSaveTask?.cancel()
+        textSaveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            flushTitle(revertIfEmpty: false)
+            flushNote()
+        }
+    }
+
+    private func flushTitle(revertIfEmpty: Bool) {
+        guard !didDelete, !loadedTaskId.isEmpty, repo.activeUid == loadedUid, titleDirty else { return }
         let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != task.value.title else {
-            titleDraft = task.value.title
+        let serverTitle = lastSyncedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if revertIfEmpty {
+                isSyncingFromTask = true
+                titleDraft = lastSyncedTitle
+                isSyncingFromTask = false
+                titleDirty = false
+            }
+            return
+        }
+        if trimmed == serverTitle {
+            if revertIfEmpty && titleDraft != trimmed {
+                isSyncingFromTask = true
+                titleDraft = trimmed
+                isSyncingFromTask = false
+            }
             titleDirty = false
             return
         }
-        _ = repo.updateTask(taskId: task.id, title: trimmed)
-        titleDirty = false
+        if repo.updateTask(taskId: loadedTaskId, title: trimmed) != nil {
+            lastSyncedTitle = trimmed
+            if revertIfEmpty && titleDraft != trimmed {
+                isSyncingFromTask = true
+                titleDraft = trimmed
+                isSyncingFromTask = false
+            }
+            titleDirty = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines) != trimmed
+        }
+    }
+
+    private func flushNote() {
+        guard !didDelete, !loadedTaskId.isEmpty, repo.activeUid == loadedUid, noteDirty else { return }
+        if noteDraft == lastSyncedNote {
+            noteDirty = false
+            return
+        }
+        let submitted = noteDraft
+        let trimmed = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
+        if repo.updateTask(taskId: loadedTaskId, noteText: .set(trimmed.isEmpty ? nil : submitted)) != nil {
+            lastSyncedNote = trimmed.isEmpty ? "" : submitted
+            noteDirty = noteDraft != submitted
+        }
+    }
+
+    private func flushTextDraftsFor(taskId: String, expectedUid: String, revertEmptyTitle: Bool) {
+        guard repo.activeUid == expectedUid else { return }
+        if titleDirty {
+            let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != lastSyncedTitle.trimmingCharacters(in: .whitespacesAndNewlines) {
+                _ = repo.updateTask(taskId: taskId, title: trimmed)
+            } else if revertEmptyTitle {
+                isSyncingFromTask = true
+                titleDraft = lastSyncedTitle
+                isSyncingFromTask = false
+            }
+            titleDirty = false
+        }
+        if noteDirty {
+            if noteDraft != lastSyncedNote {
+                let trimmed = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                _ = repo.updateTask(taskId: taskId, noteText: .set(trimmed.isEmpty ? nil : noteDraft))
+            }
+            noteDirty = false
+        }
     }
 
     private func addChecklistStep() {

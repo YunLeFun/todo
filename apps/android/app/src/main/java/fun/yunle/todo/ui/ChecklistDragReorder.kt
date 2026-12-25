@@ -138,6 +138,7 @@ internal fun Modifier.checklistLongPressReorder(
     rowKey: String,
     currentKeys: () -> List<String>,
     onSwap: (String, Int) -> Boolean,
+    onDragEnd: () -> Unit = {},
 ): Modifier {
     if (!enabled) return this
     return this.pointerInput(state, rowKey) {
@@ -150,8 +151,14 @@ internal fun Modifier.checklistLongPressReorder(
                 change.consume()
                 state.drag(rowKey, dragAmount.y, currentKeys, onSwap)
             },
-            onDragEnd = { state.end() },
-            onDragCancel = { state.end() },
+            onDragEnd = {
+                state.end()
+                onDragEnd()
+            },
+            onDragCancel = {
+                state.end()
+                onDragEnd()
+            },
         )
     }
 }
@@ -162,6 +169,7 @@ internal fun Modifier.checklistHandleReorder(
     rowKey: String,
     currentKeys: () -> List<String>,
     onSwap: (String, Int) -> Boolean,
+    onDragEnd: () -> Unit = {},
 ): Modifier {
     if (!enabled) return this
     return this.pointerInput(state, rowKey) {
@@ -174,8 +182,14 @@ internal fun Modifier.checklistHandleReorder(
                 change.consume()
                 state.drag(rowKey, dragAmount.y, currentKeys, onSwap)
             },
-            onDragEnd = { state.end() },
-            onDragCancel = { state.end() },
+            onDragEnd = {
+                state.end()
+                onDragEnd()
+            },
+            onDragCancel = {
+                state.end()
+                onDragEnd()
+            },
         )
     }
 }

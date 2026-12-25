@@ -7,6 +7,7 @@ import { createApp, h, nextTick, ref } from 'vue'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
 import { createMemoryGroupStorage } from '@/features/todos/group-storage'
 import { useTodoStore } from '@/features/todos/store'
+import { SharedApiError } from '../api-client'
 import { buildSharedCopyTitle, codePointLength } from '../copy-projection'
 import CreateSharedListDialog from '../CreateSharedListDialog.vue'
 import MemberAvatar from '../MemberAvatar.vue'
@@ -1807,5 +1808,610 @@ describe('shared project list UI components', () => {
       },
       { expectedUid: 'editor-uid', expectedSessionId: 'sess-editor' },
     )
+  })
+
+  it('SharedTaskDetailDrawer flushes dirty title and note drafts on close button and task switch', async () => {
+    const taskId1 = '77777777-7777-4777-8777-777777777777'
+    const taskId2 = '88888888-8888-4888-8888-888888888888'
+    const task1: SharedTaskRecord = {
+      id: taskId1,
+      version: 1,
+      value: {
+        title: 'Task One',
+        status: 'notStarted',
+        body: { content: 'Note One', contentType: 'text' },
+      },
+      createdByUid: 'owner-uid',
+      updatedByUid: 'owner-uid',
+      completedByUid: null,
+      completedAt: null,
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:00.000Z',
+      deletedAt: null,
+    }
+    const task2: SharedTaskRecord = {
+      id: taskId2,
+      version: 1,
+      value: {
+        title: 'Task Two',
+        status: 'notStarted',
+        body: { content: 'Note Two', contentType: 'text' },
+      },
+      createdByUid: 'owner-uid',
+      updatedByUid: 'owner-uid',
+      completedByUid: null,
+      completedAt: null,
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:00.000Z',
+      deletedAt: null,
+    }
+    const snap: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'Flush Test',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId,
+        listRevision: '1',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [],
+      tasks: [task1, task2],
+    }
+
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>(async (_listId, payload) => ({
+      task: {
+        ...(payload.taskId === taskId1
+          ? task1
+          : task2),
+        version: payload.expectedVersion + 1,
+        value: payload.value,
+      },
+      listRevision: '2',
+    }))
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn(async () => []),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn(async () => ({ status: 'ok' as const, snapshot: snap })),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-flush',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    sharedStore.selectedTaskId = taskId1
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedTaskDetailDrawer)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    // Edit task 1 title & note without blurring, then switch to task 2
+    const [titleBox1, noteBox1] = el.querySelectorAll('textarea')
+    titleBox1!.value = 'Task One Edited'
+    titleBox1!.dispatchEvent(new Event('input'))
+    noteBox1!.value = 'Note One Edited'
+    noteBox1!.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    sharedStore.selectedTaskId = taskId2
+    await flushUi()
+
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+    expect(mutateTask.mock.calls[0]![1].taskId).toBe(taskId1)
+    expect(mutateTask.mock.calls[0]![1].value?.title).toBe('Task One Edited')
+    expect(mutateTask.mock.calls[0]![1].value?.body?.content).toBe('Note One Edited')
+
+    // Edit task 2 title & note without blurring, then click close button
+    const [titleBox2, noteBox2] = el.querySelectorAll('textarea')
+    titleBox2!.value = 'Task Two Edited'
+    titleBox2!.dispatchEvent(new Event('input'))
+    noteBox2!.value = 'Note Two Edited'
+    noteBox2!.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    el.querySelector<HTMLButtonElement>('button[aria-label="关闭详情"]')!.click()
+    await flushUi()
+
+    expect(mutateTask).toHaveBeenCalledTimes(2)
+    expect(mutateTask.mock.calls[1]![1].taskId).toBe(taskId2)
+    expect(mutateTask.mock.calls[1]![1].value?.title).toBe('Task Two Edited')
+    expect(mutateTask.mock.calls[1]![1].value?.body?.content).toBe('Note Two Edited')
+    expect(sharedStore.selectedTaskId).toBeNull()
+  })
+
+  it('SharedTaskDetailDrawer deduplicates blur-before-close saves and rebases sequential text saves', async () => {
+    const taskId = '99999999-9999-4999-8999-999999999999'
+    const baseTask: SharedTaskRecord = {
+      id: taskId,
+      version: 1,
+      value: {
+        title: 'Original Title',
+        status: 'notStarted',
+        body: { content: 'Original Note', contentType: 'text' },
+        tags: ['工作'],
+      },
+      createdByUid: 'owner-uid',
+      updatedByUid: 'owner-uid',
+      completedByUid: null,
+      completedAt: null,
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:00.000Z',
+      deletedAt: null,
+    }
+    const snap: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'Dedup Test',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId,
+        listRevision: '1',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [],
+      tasks: [baseTask],
+    }
+
+    let releaseFirst!: () => void
+    const firstPending = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let callCount = 0
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>(async (_listId, payload) => {
+      callCount += 1
+      if (callCount === 1)
+        await firstPending
+      return {
+        task: {
+          ...baseTask,
+          version: payload.expectedVersion + 1,
+          value: payload.value,
+        },
+        listRevision: String(payload.expectedVersion + 1),
+      }
+    })
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn(async () => []),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn(async () => ({ status: 'ok' as const, snapshot: snap })),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-dedup',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    sharedStore.selectedTaskId = taskId
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedTaskDetailDrawer)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    const [titleBox, noteBox] = el.querySelectorAll('textarea')
+    // Edit note & title, blur note (starts in-flight mutation v1), then immediately click close
+    noteBox!.value = 'Updated Note'
+    noteBox!.dispatchEvent(new Event('input'))
+    titleBox!.value = 'Updated Title'
+    titleBox!.dispatchEvent(new Event('input'))
+    await nextTick()
+    noteBox!.dispatchEvent(new Event('blur'))
+    await nextTick()
+    el.querySelector<HTMLButtonElement>('button[aria-label="关闭详情"]')!.click()
+    await flushUi()
+
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+    releaseFirst()
+    await flushUi()
+    await flushUi()
+
+    // Second queued save must rebase onto version 2 and preserve both updated fields + tags (no duplicate v1 request)
+    expect(mutateTask).toHaveBeenCalledTimes(2)
+    expect(mutateTask.mock.calls[0]![1].expectedVersion).toBe(1)
+    expect(mutateTask.mock.calls[1]![1].expectedVersion).toBe(2)
+    expect(mutateTask.mock.calls[1]![1].value?.title).toBe('Updated Title')
+    expect(mutateTask.mock.calls[1]![1].value?.body?.content).toBe('Updated Note')
+    expect(mutateTask.mock.calls[1]![1].value?.tags).toEqual(['工作'])
+    expect(mutateTask.mock.calls[0]![2]).toEqual({ expectedUid: 'owner-uid', expectedSessionId: 'sess-1' })
+    expect(mutateTask.mock.calls[1]![2]).toEqual({ expectedUid: 'owner-uid', expectedSessionId: 'sess-1' })
+  })
+
+  it('SharedTaskDetailDrawer rejects queued close flush if session changes before queue drains', async () => {
+    const taskId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const baseTask: SharedTaskRecord = {
+      id: taskId,
+      version: 1,
+      value: {
+        title: 'Session Guard Task',
+        status: 'notStarted',
+      },
+      createdByUid: 'owner-uid',
+      updatedByUid: 'owner-uid',
+      completedByUid: null,
+      completedAt: null,
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:00.000Z',
+      deletedAt: null,
+    }
+    const snap: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'Session Guard List',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId,
+        listRevision: '1',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [],
+      tasks: [baseTask],
+    }
+
+    let releaseFirst!: () => void
+    const firstPending = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>(async (_listId, payload) => {
+      await firstPending
+      return {
+        task: {
+          ...baseTask,
+          version: payload.expectedVersion + 1,
+          value: payload.value,
+        },
+        listRevision: '2',
+      }
+    })
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn(async () => []),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn(async () => ({ status: 'ok' as const, snapshot: snap })),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-sess-guard',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    sharedStore.selectedTaskId = taskId
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedTaskDetailDrawer)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    const [titleBox, noteBox] = el.querySelectorAll('textarea')
+    // Start in-flight blur save under sess-1
+    titleBox!.value = 'First Edit'
+    titleBox!.dispatchEvent(new Event('input'))
+    await nextTick()
+    titleBox!.dispatchEvent(new Event('blur'))
+    await nextTick()
+
+    // Queue a second close flush while sess-1 is active (simulating originating session capture)
+    noteBox!.value = 'Stale Note'
+    noteBox!.dispatchEvent(new Event('input'))
+    await nextTick()
+    // Ensure originScope is captured when queuing with real auth token state? (Mocked authState is used by store)
+    const prevAuth = authState
+    el.querySelector<HTMLButtonElement>('button[aria-label="关闭详情"]')!.click()
+    await nextTick()
+
+    // Switch session before first mutation finishes
+    authState = {
+      status: 'authenticated',
+      uid: 'owner-uid',
+      sessionId: 'sess-2',
+      profile: null,
+      profileScopeGranted: true,
+    } as typeof authState
+    releaseFirst()
+    await flushUi()
+    await flushUi()
+
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+    expect(mutateTask.mock.calls[0]![1].value?.title).toBe('First Edit')
+    authState = prevAuth
+  })
+
+  it('SharedTaskDetailDrawer preserves unresolved conflict across unrelated toggle and close flush', async () => {
+    const taskId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const baseTask: SharedTaskRecord = {
+      id: taskId,
+      version: 1,
+      value: {
+        title: 'Original Title',
+        status: 'notStarted',
+        importance: 'normal',
+      },
+      createdByUid: 'owner-uid',
+      updatedByUid: 'owner-uid',
+      completedByUid: null,
+      completedAt: null,
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:00.000Z',
+      deletedAt: null,
+    }
+    const serverV2: SharedTaskRecord = {
+      ...baseTask,
+      version: 2,
+      value: {
+        title: 'Collaborator Title',
+        status: 'notStarted',
+        importance: 'normal',
+      },
+    }
+    const snap: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'Conflict Guard List',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId,
+        listRevision: '1',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [],
+      tasks: [baseTask],
+    }
+
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>()
+      .mockRejectedValueOnce(new SharedApiError(409, 'version_conflict', 'Version conflict', { task: serverV2, listRevision: '2' }))
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn(async () => []),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn(async () => ({ status: 'ok' as const, snapshot: snap })),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-conflict-guard',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    sharedStore.selectedTaskId = taskId
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedTaskDetailDrawer)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    const titleBox = el.querySelectorAll('textarea')[0]!
+    titleBox.value = 'My Conflicting Title'
+    titleBox.dispatchEvent(new Event('input'))
+    await nextTick()
+    titleBox.dispatchEvent(new Event('blur'))
+    await flushUi()
+
+    expect(sharedStore.conflictState?.taskId).toBe(taskId)
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+
+    // Clicking importance toggle while conflict is unresolved must not send a mutation or clear conflict
+    const toggleButtons = Array.from(el.querySelectorAll('button'))
+    const importantBtn = toggleButtons.find(b => b.textContent?.trim() === '普通' || b.textContent?.trim() === '重要')
+    expect(importantBtn).toBeTruthy()
+    importantBtn!.click()
+    await flushUi()
+    expect(sharedStore.conflictState?.taskId).toBe(taskId)
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+
+    // Closing drawer must not submit rejected local title at a newer version
+    el.querySelector<HTMLButtonElement>('button[aria-label="关闭详情"]')!.click()
+    await flushUi()
+    expect(sharedStore.conflictState?.taskId).toBe(taskId)
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+  })
+
+  it('SharedTaskDetailDrawer does not rebase dirty title across unrelated save after remote update', async () => {
+    const taskId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const baseTask: SharedTaskRecord = {
+      id: taskId,
+      version: 1,
+      value: {
+        title: 'Initial Title',
+        status: 'notStarted',
+        importance: 'normal',
+      },
+      createdByUid: 'owner-uid',
+      updatedByUid: 'owner-uid',
+      completedByUid: null,
+      completedAt: null,
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:00.000Z',
+      deletedAt: null,
+    }
+    const remoteV2: SharedTaskRecord = {
+      ...baseTask,
+      version: 2,
+      value: {
+        title: 'Remote Title',
+        status: 'notStarted',
+        importance: 'normal',
+      },
+    }
+    const snap: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'Baseline Chain List',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId,
+        listRevision: '1',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [],
+      tasks: [baseTask],
+    }
+
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>()
+      .mockResolvedValueOnce({
+        task: {
+          ...remoteV2,
+          version: 3,
+          value: {
+            ...remoteV2.value!,
+            importance: 'high',
+          },
+        },
+        listRevision: '3',
+      })
+      .mockRejectedValueOnce(new SharedApiError(409, 'version_conflict', 'Version conflict', { task: remoteV2, listRevision: '3' }))
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn(async () => []),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn(async () => ({ status: 'ok' as const, snapshot: snap })),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-baseline-chain',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    sharedStore.selectedTaskId = taskId
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedTaskDetailDrawer)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    // User edits title at v1 (no blur yet)
+    const titleBox = el.querySelectorAll('textarea')[0]!
+    titleBox.value = 'Local Draft At V1'
+    titleBox.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    // Remote snapshot advances task to v2
+    const nextSnaps = new Map(sharedStore.snapshotsByListId)
+    nextSnaps.set(listId, {
+      ...snap,
+      list: { ...snap.list, listRevision: '2' },
+      tasks: [remoteV2],
+    })
+    sharedStore.snapshotsByListId = nextSnaps
+    await flushUi()
+
+    // User clicks importance toggle -> saves v2 -> v3
+    const toggleButtons = Array.from(el.querySelectorAll('button'))
+    const importantBtn = toggleButtons.find(b => b.textContent?.trim() === '普通' || b.textContent?.trim() === '重要')
+    expect(importantBtn).toBeTruthy()
+    importantBtn!.click()
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+    expect(mutateTask.mock.calls[0]![1].expectedVersion).toBe(2)
+
+    // Closing drawer must submit dirty title against original baseline v1, NOT v3
+    el.querySelector<HTMLButtonElement>('button[aria-label="关闭详情"]')!.click()
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(2)
+    expect(mutateTask.mock.calls[1]![1].expectedVersion).toBe(1)
+    expect(mutateTask.mock.calls[1]![1].value?.title).toBe('Local Draft At V1')
   })
 })

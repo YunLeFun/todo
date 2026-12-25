@@ -1370,43 +1370,50 @@ fun TodoHomeScreen(
 
         val editingTask = editingTaskId?.let { id -> snapshot.tasks.firstOrNull { it.id == id } }
         if (editingTask != null) {
-            val activeAuthUid = authSnapshot.uid
-            val activeAuthSessionId = authSnapshot.sessionId
-            val canUploadAttachments = attachmentManager != null &&
-                authSnapshot.status == AuthStatus.AUTHENTICATED &&
-                !activeAuthUid.isNullOrBlank() &&
-                snapshot.activeUid == activeAuthUid
-            TaskDetailSheet(
+            val sheetUid = snapshot.activeUid
+            key(editingTask.id, sheetUid) {
+                val activeAuthUid = authSnapshot.uid
+                val activeAuthSessionId = authSnapshot.sessionId
+                val canUploadAttachments = attachmentManager != null &&
+                    authSnapshot.status == AuthStatus.AUTHENTICATED &&
+                    !activeAuthUid.isNullOrBlank() &&
+                    snapshot.activeUid == activeAuthUid
+                TaskDetailSheet(
                 task = editingTask,
                 lists = snapshot.lists,
                 availableTags = availableTags,
                 onDismiss = { editingTaskId = null },
                 onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, tags, noteText, checklistItems, checklistChanges ->
-                    val saved = repository.updateTask(
-                        taskId = editingTask.id,
-                        title = title,
-                        completed = completed,
-                        important = important,
-                        listId = listId,
-                        dueDateKey = dueDateKey,
-                        reminderDateTime = reminderDateTime,
-                        isReminderOn = isReminderOn,
-                        recurrence = recurrence,
-                        myDayDate = myDayDate,
-                        tags = tags,
-                        noteText = noteText,
-                        checklistItems = checklistItems,
-                        checklistChanges = checklistChanges,
-                    )
-                    if (saved != null) {
-                        editingTaskId = null
-                        null
+                    if (repository.activeUid != sheetUid) {
+                        "账号会话已切换，已取消保存"
                     } else {
-                        "保存失败：待办内容超出 64 KB 限制或已被删除，请精简后重试"
+                        val saved = repository.updateTask(
+                            taskId = editingTask.id,
+                            title = title,
+                            completed = completed,
+                            important = important,
+                            listId = listId,
+                            dueDateKey = dueDateKey,
+                            reminderDateTime = reminderDateTime,
+                            isReminderOn = isReminderOn,
+                            recurrence = recurrence,
+                            myDayDate = myDayDate,
+                            tags = tags,
+                            noteText = noteText,
+                            checklistItems = checklistItems,
+                            checklistChanges = checklistChanges,
+                        )
+                        if (saved != null) {
+                            null
+                        } else {
+                            "保存失败：待办内容超出 64 KB 限制或已被删除，请精简后重试"
+                        }
                     }
                 },
                 onDelete = {
-                    repository.deleteTask(editingTask.id)
+                    if (repository.activeUid == sheetUid) {
+                        repository.deleteTask(editingTask.id)
+                    }
                     editingTaskId = null
                 },
                 attachmentManager = attachmentManager,
@@ -1518,7 +1525,8 @@ fun TodoHomeScreen(
                 } else {
                     null
                 },
-            )
+                )
+            }
         }
 
         if (showMyDaySuggestions) {

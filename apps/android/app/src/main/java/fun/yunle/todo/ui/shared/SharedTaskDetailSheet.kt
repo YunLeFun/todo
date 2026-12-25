@@ -58,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -70,6 +71,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.data.model.TodoTagHelper
+import `fun`.yunle.todo.data.shared.SharedApiException
 import `fun`.yunle.todo.data.shared.SharedChecklistItem
 import `fun`.yunle.todo.data.shared.SharedCopyProjection
 import `fun`.yunle.todo.data.shared.SharedLinkedResource
@@ -83,23 +85,28 @@ import `fun`.yunle.todo.data.shared.SharedTaskDueDate
 import `fun`.yunle.todo.data.shared.SharedTaskRecord
 import `fun`.yunle.todo.data.shared.SharedTaskValue
 import `fun`.yunle.todo.data.shared.safeSharedHttpUrl
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.ZoneId
 import java.util.UUID
 
-private data class SharedTaskDraftValues(
-    val title: String,
-    val completed: Boolean,
-    val importance: String,
-    val dueDateKey: String,
-    val assigneeUid: String,
-    val noteText: String,
-    val checklistItems: List<SharedChecklistItem>,
-    val linkedResources: List<SharedLinkedResource>,
-    val tags: List<String>,
-    val newTagText: String,
-    val tagsDirty: Boolean,
+private data class SharedTaskPayloadBuild(
+    val value: SharedTaskValue?,
+    val validationError: String? = null,
+    val hardError: Boolean = false,
 )
+
+private data class PendingFinalSharedSnapshot(
+    val value: SharedTaskValue,
+    val revision: Int,
+)
+
+private enum class FailedSharedOperation {
+    SAVE,
+    DELETE,
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -110,11 +117,13 @@ fun SharedTaskDetailSheet(
     sharedState: SharedListsUiState,
     repository: SharedListsRepository,
     availableTags: List<String> = emptyList(),
+    saveScope: CoroutineScope = rememberCoroutineScope(),
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val capturedUid = remember(task.id) { sharedState.activeUid }
+    val capturedSessionId = remember(task.id) { sharedState.activeSessionId }
 
     val initialVal = task.value
     var title by remember(task.id) { mutableStateOf(initialVal?.title.orEmpty()) }
@@ -135,7 +144,11 @@ fun SharedTaskDetailSheet(
     var tagsDirty by remember(task.id) { mutableStateOf(false) }
 
     var draftBaseVersion by remember(task.id) { mutableIntStateOf(task.version) }
+    var draftRevision by remember(task.id) { mutableIntStateOf(0) }
     var isDirty by remember(task.id) { mutableStateOf(false) }
+    var didSaveOnce by remember(task.id) { mutableStateOf(false) }
+    var didDelete by remember(task.id) { mutableStateOf(false) }
+    var isDraggingChecklist by remember(task.id) { mutableStateOf(false) }
 
     var newTagText by remember(task.id) { mutableStateOf("") }
     var newChecklistTitle by remember { mutableStateOf("") }
@@ -146,21 +159,30 @@ fun SharedTaskDetailSheet(
     var isSaving by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    fun currentDraft() = SharedTaskDraftValues(
-        title = title,
-        completed = completed,
-        importance = importance,
-        dueDateKey = dueDateKey,
-        assigneeUid = assigneeUid,
-        noteText = noteText,
-        checklistItems = checklistItems,
-        linkedResources = linkedResources,
-        tags = tags,
-        newTagText = newTagText,
-        tagsDirty = tagsDirty,
-    )
+    var hadTitleFocus by remember(task.id) { mutableStateOf(false) }
+    var hadDueFocus by remember(task.id) { mutableStateOf(false) }
+    var hadNoteFocus by remember(task.id) { mutableStateOf(false) }
+    var debounceJob by remember(task.id) { mutableStateOf<Job?>(null) }
+    var saveLoopJob by remember(task.id) { mutableStateOf<Job?>(null) }
+    var pendingLoopRerun by remember(task.id) { mutableStateOf(false) }
+    var pendingShowValidationError by remember(task.id) { mutableStateOf(false) }
+    var pendingIgnoreConflict by remember(task.id) { mutableStateOf(false) }
+    var pendingVersionOverride by remember(task.id) { mutableStateOf<Int?>(null) }
+    var pendingFinalSnapshot by remember(task.id) { mutableStateOf<PendingFinalSharedSnapshot?>(null) }
+    var failedOperation by remember(task.id) { mutableStateOf(FailedSharedOperation.SAVE) }
+    var isClosing by remember(task.id) { mutableStateOf(false) }
+
+    fun clearPendingSaveState() {
+        pendingFinalSnapshot = null
+        pendingLoopRerun = false
+        pendingShowValidationError = false
+        pendingIgnoreConflict = false
+        pendingVersionOverride = null
+    }
 
     fun syncFromServerTask(server: SharedTaskRecord) {
+        clearPendingSaveState()
+        failedOperation = FailedSharedOperation.SAVE
         val v = server.value
         title = v?.title.orEmpty()
         completed = v?.isCompleted == true
@@ -179,47 +201,43 @@ fun SharedTaskDetailSheet(
         newTagText = ""
         draftBaseVersion = server.version
         isDirty = false
+        errorMessage = null
     }
 
     LaunchedEffect(task) {
-        if (!isDirty) {
+        if (!isDirty && !isSaving && !isDraggingChecklist) {
             syncFromServerTask(task)
         }
     }
 
     val activeMembers = remember(snapshot.members) { snapshot.members.filter { it.active } }
     val conflict = sharedState.conflictState?.takeIf { it.listId == listId && it.taskId == task.id }
+    val latestConflict by rememberUpdatedState(conflict)
     val canDelete = snapshot.list.canDeleteTask(task, sharedState.activeUid)
 
-    fun submitSave() {
+    fun buildPayload(includePendingTag: Boolean): SharedTaskPayloadBuild {
         val trimmedTitle = title.trim()
         if (trimmedTitle.isEmpty()) {
-            errorMessage = "待办标题不能为空"
-            return
+            return SharedTaskPayloadBuild(null, validationError = "待办标题不能为空", hardError = false)
         }
         if (trimmedTitle.contains('\u0000') || noteText.contains('\u0000')) {
-            errorMessage = "内容包含非法空字符"
-            return
+            return SharedTaskPayloadBuild(null, validationError = "内容包含非法空字符", hardError = true)
         }
         val trimmedDue = dueDateKey.trim()
         if (trimmedDue.isNotEmpty() && !Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(trimmedDue)) {
-            errorMessage = "截止日期请使用 YYYY-MM-DD 格式"
-            return
+            return SharedTaskPayloadBuild(null, validationError = "截止日期请使用 YYYY-MM-DD 格式", hardError = false)
         }
 
-        val submittedSnapshot = currentDraft()
-        val pendingTagRaw = newTagText.trim()
+        val pendingTagRaw = if (includePendingTag) newTagText.trim() else ""
         val effectiveTags: List<String>
         val effectiveTagsDirty: Boolean
         if (pendingTagRaw.isNotEmpty()) {
             if (pendingTagRaw.contains('\u0000') || TodoTagHelper.hasUnpairedSurrogate(pendingTagRaw)) {
-                errorMessage = "标签包含无效字符"
-                return
+                return SharedTaskPayloadBuild(null, validationError = "标签包含无效字符", hardError = true)
             }
             val merged = TodoTagHelper.mergeNewTag(tags, pendingTagRaw)
             if (merged.error != null) {
-                errorMessage = merged.error
-                return
+                return SharedTaskPayloadBuild(null, validationError = merged.error, hardError = true)
             }
             effectiveTags = merged.next
             effectiveTagsDirty = tagsDirty || effectiveTags != tags
@@ -276,42 +294,252 @@ fun SharedTaskDetailSheet(
         )
 
         if (SharedCopyProjection.exceedsPayloadLimit(value)) {
-            errorMessage = "待办内容超过 32 KB 单条限制，请精简备注或子步骤"
-            return
+            return SharedTaskPayloadBuild(null, validationError = "待办内容超过 32 KB 单条限制，请精简备注或子步骤", hardError = true)
         }
+        return SharedTaskPayloadBuild(value)
+    }
 
-        scope.launch {
+    val latestBuildPayload by rememberUpdatedState { buildPayload(includePendingTag = false) }
+    val latestApplyBaseline by rememberUpdatedState { saved: SharedTaskRecord ->
+        val v = saved.value
+        originalStatus = v?.status ?: "notStarted"
+        didEditStatus = false
+        originalDueDateTime = v?.dueDateTime
+        didEditDueDate = false
+    }
+
+    fun startSaveLoop(
+        showValidationError: Boolean,
+        ignoreConflict: Boolean = false,
+        expectedVersionOverride: Int? = null,
+    ): Job? {
+        if (didDelete || (!ignoreConflict && latestConflict != null)) return null
+        if (saveLoopJob?.isActive == true) {
+            pendingLoopRerun = true
+            pendingShowValidationError = pendingShowValidationError || showValidationError
+            pendingIgnoreConflict = pendingIgnoreConflict || ignoreConflict
+            if (expectedVersionOverride != null) {
+                pendingVersionOverride = expectedVersionOverride
+            }
+            return saveLoopJob
+        }
+        val launched = saveScope.launch {
             isSaving = true
-            errorMessage = null
+            var bypassConflictOnce = ignoreConflict
+            var versionOverride = expectedVersionOverride
+            var showValidation = showValidationError
             try {
-                val outcome = repository.mutateTask(
+                while (true) {
+                    val finalSnap = pendingFinalSnapshot
+                    pendingFinalSnapshot = null
+                    pendingLoopRerun = false
+                    if (didDelete || (!bypassConflictOnce && latestConflict != null)) break
+                    bypassConflictOnce = false
+
+                    val valueToSave: SharedTaskValue
+                    val submittedRevision: Int
+                    if (finalSnap != null) {
+                        valueToSave = finalSnap.value
+                        submittedRevision = finalSnap.revision
+                    } else {
+                        val built = latestBuildPayload()
+                        if (built.validationError != null) {
+                            if (built.hardError || showValidation) {
+                                clearPendingSaveState()
+                                failedOperation = FailedSharedOperation.SAVE
+                                errorMessage = built.validationError
+                            }
+                            break
+                        }
+                        valueToSave = built.value ?: break
+                        submittedRevision = draftRevision
+                    }
+
+                    val expectedVer = versionOverride ?: draftBaseVersion
+                    versionOverride = null
+                    errorMessage = null
+                    try {
+                        val outcome = repository.mutateTask(
+                            listId = listId,
+                            taskId = task.id,
+                            expectedVersion = expectedVer,
+                            value = valueToSave,
+                            expectedUid = capturedUid,
+                            expectedSessionId = capturedSessionId,
+                        )
+                        val saved = outcome.task
+                        if (saved != null) {
+                            draftBaseVersion = saved.version
+                            didSaveOnce = true
+                            if (draftRevision == submittedRevision && !pendingLoopRerun) {
+                                latestApplyBaseline(saved)
+                                if (finalSnap != null && newTagText.isNotBlank()) {
+                                    tags = TodoTagHelper.readTaskTags(saved.value?.tags.orEmpty())
+                                    tagsDirty = false
+                                    newTagText = ""
+                                }
+                            }
+                        }
+                        if (pendingFinalSnapshot == null && !pendingLoopRerun && draftRevision == submittedRevision) {
+                            isDirty = false
+                            break
+                        }
+                        if (draftRevision != submittedRevision && !pendingLoopRerun) {
+                            debounceJob?.cancel()
+                        }
+                        if (pendingLoopRerun) {
+                            bypassConflictOnce = pendingIgnoreConflict
+                            pendingIgnoreConflict = false
+                            if (pendingVersionOverride != null) {
+                                versionOverride = pendingVersionOverride
+                                pendingVersionOverride = null
+                            }
+                            showValidation = pendingShowValidationError
+                            pendingShowValidationError = false
+                        }
+                    } catch (e: SharedApiException) {
+                        clearPendingSaveState()
+                        if (e.code == "version_conflict") {
+                            errorMessage = null
+                            break
+                        }
+                        failedOperation = FailedSharedOperation.SAVE
+                        errorMessage = e.message ?: "保存失败"
+                        break
+                    } catch (e: Exception) {
+                        clearPendingSaveState()
+                        failedOperation = FailedSharedOperation.SAVE
+                        errorMessage = e.message ?: "保存失败"
+                        break
+                    }
+                }
+            } finally {
+                isSaving = false
+            }
+        }
+        saveLoopJob = launched
+        return launched
+    }
+
+    fun scheduleAutoSave(
+        immediate: Boolean,
+        showValidationError: Boolean = false,
+        ignoreConflict: Boolean = false,
+        expectedVersionOverride: Int? = null,
+    ) {
+        debounceJob?.cancel()
+        if (didDelete || (!ignoreConflict && latestConflict != null)) return
+        if (immediate) {
+            startSaveLoop(
+                showValidationError = showValidationError,
+                ignoreConflict = ignoreConflict,
+                expectedVersionOverride = expectedVersionOverride,
+            )
+        } else {
+            debounceJob = saveScope.launch {
+                delay(600L)
+                startSaveLoop(showValidationError = false)
+            }
+        }
+    }
+
+    fun markDirtyAndSave(immediate: Boolean) {
+        failedOperation = FailedSharedOperation.SAVE
+        isDirty = true
+        draftRevision += 1
+        scheduleAutoSave(immediate = immediate)
+    }
+
+    fun performDeleteTask() {
+        debounceJob?.cancel()
+        clearPendingSaveState()
+        didDelete = true
+        errorMessage = null
+        saveScope.launch {
+            saveLoopJob?.join()
+            isSaving = true
+            try {
+                repository.mutateTask(
                     listId = listId,
                     taskId = task.id,
                     expectedVersion = draftBaseVersion,
-                    value = value,
+                    value = null,
+                    expectedUid = capturedUid,
+                    expectedSessionId = capturedSessionId,
                 )
-                val saved = outcome.task
-                if (saved != null) {
-                    draftBaseVersion = saved.version
-                    if (currentDraft() == submittedSnapshot) {
-                        syncFromServerTask(saved)
-                        onDismiss()
-                    } else {
-                        isDirty = true
-                    }
+                onDismiss()
+            } catch (e: SharedApiException) {
+                didDelete = false
+                if (e.code == "version_conflict") {
+                    errorMessage = null
                 } else {
-                    onDismiss()
+                    failedOperation = FailedSharedOperation.DELETE
+                    errorMessage = e.message ?: "删除失败"
                 }
             } catch (e: Exception) {
-                errorMessage = e.message ?: "保存失败"
+                didDelete = false
+                failedOperation = FailedSharedOperation.DELETE
+                errorMessage = e.message ?: "删除失败"
             } finally {
                 isSaving = false
             }
         }
     }
 
+    fun dismissAndFlush() {
+        debounceJob?.cancel()
+        if (didDelete) {
+            onDismiss()
+            return
+        }
+        if (isClosing) return
+        if (latestConflict != null) {
+            if (!isDirty && newTagText.isBlank()) {
+                onDismiss()
+            } else {
+                saveScope.launch { sheetState.show() }
+            }
+            return
+        }
+        if (!isDirty && newTagText.isBlank() && saveLoopJob?.isActive != true && errorMessage == null) {
+            onDismiss()
+            return
+        }
+        val built = buildPayload(includePendingTag = true)
+        if (built.validationError != null) {
+            errorMessage = built.validationError
+            saveScope.launch { sheetState.show() }
+            return
+        }
+        val snapshotValue = built.value
+        if (snapshotValue == null) {
+            saveScope.launch { sheetState.show() }
+            return
+        }
+        if (newTagText.trim().isNotEmpty()) {
+            draftRevision += 1
+        }
+        val finalRev = draftRevision
+        pendingFinalSnapshot = PendingFinalSharedSnapshot(value = snapshotValue, revision = finalRev)
+        isClosing = true
+        saveScope.launch {
+            try {
+                val job = startSaveLoop(showValidationError = true)
+                job?.join()
+                if (errorMessage == null && latestConflict == null && !isDirty && pendingFinalSnapshot == null) {
+                    newTagText = ""
+                    onDismiss()
+                } else {
+                    sheetState.show()
+                }
+            } finally {
+                isClosing = false
+            }
+        }
+    }
+
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::dismissAndFlush,
         sheetState = sheetState,
     ) {
         Column(
@@ -327,11 +555,54 @@ fun SharedTaskDetailSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("共享待办详情", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = onDismiss) { Text("取消") }
-                    Button(onClick = { submitSave() }, enabled = !isSaving && title.trim().isNotEmpty()) {
-                        Text(if (isSaving) "保存中…" else "保存")
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("共享待办详情", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold))
+                    val statusLabel = when {
+                        conflict != null -> "存在协作冲突，已暂停自动保存"
+                        isSaving -> "正在保存…"
+                        errorMessage != null && failedOperation == FailedSharedOperation.DELETE -> "删除失败"
+                        errorMessage != null -> "保存失败"
+                        isDirty -> "等待自动保存…"
+                        didSaveOnce -> "已自动保存"
+                        else -> "修改将自动保存"
+                    }
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when {
+                            conflict != null || errorMessage != null -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (errorMessage != null && conflict == null) {
+                        TextButton(onClick = {
+                            if (failedOperation == FailedSharedOperation.DELETE) {
+                                performDeleteTask()
+                            } else {
+                                scheduleAutoSave(immediate = true, showValidationError = true)
+                            }
+                        }) {
+                            Text("重试")
+                        }
+                        TextButton(onClick = {
+                            debounceJob?.cancel()
+                            clearPendingSaveState()
+                            onDismiss()
+                        }) {
+                            Text("放弃修改")
+                        }
+                    }
+                    TextButton(
+                        onClick = ::dismissAndFlush,
+                        enabled = !isClosing,
+                        modifier = Modifier.testTag("shared_task_detail_close_button"),
+                    ) {
+                        Text("完成")
                     }
                 }
             }
@@ -347,15 +618,24 @@ fun SharedTaskDetailSheet(
                         Text(conflict.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = {
+                                debounceJob?.cancel()
                                 conflict.serverTask?.let(::syncFromServerTask)
                                 repository.clearConflict()
                             }) {
                                 Text("采用最新版本")
                             }
                             Button(onClick = {
-                                conflict.serverTask?.let { draftBaseVersion = it.version }
+                                val serverVer = conflict.serverTask?.version
+                                if (serverVer != null) {
+                                    draftBaseVersion = serverVer
+                                }
                                 repository.clearConflict()
-                                submitSave()
+                                scheduleAutoSave(
+                                    immediate = true,
+                                    showValidationError = true,
+                                    ignoreConflict = true,
+                                    expectedVersionOverride = serverVer,
+                                )
                             }) {
                                 Text("覆盖我的修改")
                             }
@@ -374,21 +654,47 @@ fun SharedTaskDetailSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text("已完成", style = MaterialTheme.typography.bodyLarge)
-                Switch(checked = completed, onCheckedChange = { completed = it; didEditStatus = true; isDirty = true })
+                Switch(
+                    checked = completed,
+                    onCheckedChange = {
+                        completed = it
+                        didEditStatus = true
+                        markDirtyAndSave(immediate = true)
+                    },
+                )
             }
 
             OutlinedTextField(
                 value = title,
-                onValueChange = { title = it; isDirty = true },
+                onValueChange = {
+                    title = it
+                    markDirtyAndSave(immediate = false)
+                },
                 label = { Text("待办标题") },
-                modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (isDirty) scheduleAutoSave(immediate = true, showValidationError = true)
+                    },
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focusState ->
+                        if (hadTitleFocus && !focusState.isFocused && isDirty) {
+                            scheduleAutoSave(immediate = true, showValidationError = true)
+                        }
+                        hadTitleFocus = focusState.isFocused
+                    },
             )
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("low" to "低", "normal" to "普通", "high" to "重要").forEach { (key, label) ->
                     FilterChip(
                         selected = importance == key,
-                        onClick = { importance = key; isDirty = true },
+                        onClick = {
+                            importance = key
+                            markDirtyAndSave(immediate = true)
+                        },
                         label = { Text(label) },
                     )
                 }
@@ -407,8 +713,8 @@ fun SharedTaskDetailSheet(
                         text = { Text("未指派") },
                         onClick = {
                             assigneeUid = ""
-                            isDirty = true
                             showAssigneeMenu = false
+                            markDirtyAndSave(immediate = true)
                         },
                     )
                     activeMembers.forEach { member ->
@@ -416,8 +722,8 @@ fun SharedTaskDetailSheet(
                             text = { Text(memberDisplayName(member)) },
                             onClick = {
                                 assigneeUid = member.uid
-                                isDirty = true
                                 showAssigneeMenu = false
+                                markDirtyAndSave(immediate = true)
                             },
                         )
                     }
@@ -426,10 +732,27 @@ fun SharedTaskDetailSheet(
 
             OutlinedTextField(
                 value = dueDateKey,
-                onValueChange = { dueDateKey = it; didEditDueDate = true; isDirty = true },
+                onValueChange = {
+                    dueDateKey = it
+                    didEditDueDate = true
+                    markDirtyAndSave(immediate = false)
+                },
                 label = { Text("截止日期 (YYYY-MM-DD，留空清除)") },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (isDirty) scheduleAutoSave(immediate = true, showValidationError = true)
+                    },
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focusState ->
+                        if (hadDueFocus && !focusState.isFocused && isDirty) {
+                            scheduleAutoSave(immediate = true, showValidationError = true)
+                        }
+                        hadDueFocus = focusState.isFocused
+                    },
             )
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -447,7 +770,7 @@ fun SharedTaskDetailSheet(
                             EditableTagChip(tag) {
                                 tags = tags.filter { TodoTagHelper.tagKey(it) != key }
                                 tagsDirty = true
-                                isDirty = true
+                                markDirtyAndSave(immediate = true)
                             }
                         }
                     }
@@ -460,15 +783,18 @@ fun SharedTaskDetailSheet(
                         if (merged.error != null) {
                             errorMessage = merged.error
                         } else {
-                            if (merged.next != tags) {
+                            val changed = merged.next != tags
+                            if (changed) {
                                 tags = merged.next
                                 tagsDirty = true
-                                isDirty = true
                             }
                             if (!fromSuggestion) {
                                 newTagText = ""
                             }
                             errorMessage = null
+                            if (changed) {
+                                markDirtyAndSave(immediate = true)
+                            }
                         }
                     }
                 }
@@ -558,12 +884,22 @@ fun SharedTaskDetailSheet(
                 val fromIdx = current.indexOfFirst { it.id == stepId }
                 val toIdx = fromIdx + delta
                 if (fromIdx == -1 || toIdx !in current.indices || fromIdx == toIdx) return false
+                isDraggingChecklist = true
                 val mutable = current.toMutableList()
                 val moved = mutable.removeAt(fromIdx)
                 mutable.add(toIdx, moved)
                 checklistItems = mutable
                 isDirty = true
+                draftRevision += 1
                 return true
+            }
+
+            fun finishSharedStepReorder() {
+                val wasDragging = isDraggingChecklist
+                isDraggingChecklist = false
+                if (wasDragging && isDirty) {
+                    scheduleAutoSave(immediate = true)
+                }
             }
 
             Row(
@@ -587,14 +923,18 @@ fun SharedTaskDetailSheet(
                         if (idx > 0) {
                             add(
                                 CustomAccessibilityAction("上移步骤") {
-                                    swapSharedStepAtomically(item.id, -1)
+                                    val moved = swapSharedStepAtomically(item.id, -1)
+                                    if (moved) finishSharedStepReorder()
+                                    moved
                                 },
                             )
                         }
                         if (idx < checklistItems.lastIndex) {
                             add(
                                 CustomAccessibilityAction("下移步骤") {
-                                    swapSharedStepAtomically(item.id, +1)
+                                    val moved = swapSharedStepAtomically(item.id, +1)
+                                    if (moved) finishSharedStepReorder()
+                                    moved
                                 },
                             )
                         }
@@ -620,6 +960,7 @@ fun SharedTaskDetailSheet(
                                 rowKey = item.id,
                                 currentKeys = currentKeysProvider,
                                 onSwap = ::swapSharedStepAtomically,
+                                onDragEnd = ::finishSharedStepReorder,
                             ),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -635,6 +976,7 @@ fun SharedTaskDetailSheet(
                                         rowKey = item.id,
                                         currentKeys = currentKeysProvider,
                                         onSwap = ::swapSharedStepAtomically,
+                                        onDragEnd = ::finishSharedStepReorder,
                                     ),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -652,7 +994,7 @@ fun SharedTaskDetailSheet(
                             checklistItems = checklistItems.toMutableList().apply {
                                 set(liveIdx, item.copy(isChecked = !item.isChecked))
                             }
-                            isDirty = true
+                            markDirtyAndSave(immediate = true)
                         }) {
                             Icon(
                                 painter = painterResource(
@@ -661,6 +1003,7 @@ fun SharedTaskDetailSheet(
                                 contentDescription = null,
                             )
                         }
+                        var hadStepFocus by remember(item.id) { mutableStateOf(false) }
                         OutlinedTextField(
                             value = item.displayName,
                             onValueChange = { nextName ->
@@ -669,14 +1012,27 @@ fun SharedTaskDetailSheet(
                                 checklistItems = checklistItems.toMutableList().apply {
                                     set(liveIdx, item.copy(displayName = nextName))
                                 }
-                                isDirty = true
+                                markDirtyAndSave(immediate = false)
                             },
                             singleLine = true,
-                            modifier = Modifier.weight(1f),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    if (isDirty) scheduleAutoSave(immediate = true)
+                                },
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .onFocusChanged { focusState ->
+                                    if (hadStepFocus && !focusState.isFocused && isDirty) {
+                                        scheduleAutoSave(immediate = true)
+                                    }
+                                    hadStepFocus = focusState.isFocused
+                                },
                         )
                         IconButton(onClick = {
                             checklistItems = checklistItems.filterNot { it.id == item.id }
-                            isDirty = true
+                            markDirtyAndSave(immediate = true)
                         }) {
                             Icon(painterResource(R.drawable.ic_delete), contentDescription = "删除子步骤")
                         }
@@ -694,6 +1050,21 @@ fun SharedTaskDetailSheet(
                     onValueChange = { newChecklistTitle = it },
                     label = { Text("新增子步骤") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            val trimmed = newChecklistTitle.trim()
+                            if (trimmed.isNotEmpty()) {
+                                checklistItems = checklistItems + SharedChecklistItem(
+                                    id = UUID.randomUUID().toString().lowercase(),
+                                    displayName = trimmed.take(500),
+                                    isChecked = false,
+                                )
+                                newChecklistTitle = ""
+                                markDirtyAndSave(immediate = true)
+                            }
+                        },
+                    ),
                     modifier = Modifier.weight(1f),
                 )
                 Button(
@@ -706,7 +1077,7 @@ fun SharedTaskDetailSheet(
                                 isChecked = false,
                             )
                             newChecklistTitle = ""
-                            isDirty = true
+                            markDirtyAndSave(immediate = true)
                         }
                     },
                     enabled = newChecklistTitle.trim().isNotEmpty(),
@@ -717,10 +1088,20 @@ fun SharedTaskDetailSheet(
 
             OutlinedTextField(
                 value = noteText,
-                onValueChange = { noteText = it; isDirty = true },
+                onValueChange = {
+                    noteText = it
+                    markDirtyAndSave(immediate = false)
+                },
                 label = { Text("纯文本备注") },
                 minLines = 3,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focusState ->
+                        if (hadNoteFocus && !focusState.isFocused && isDirty) {
+                            scheduleAutoSave(immediate = true)
+                        }
+                        hadNoteFocus = focusState.isFocused
+                    },
             )
 
             Text("参考链接（HTTP/HTTPS）", style = MaterialTheme.typography.titleSmall)
@@ -745,7 +1126,7 @@ fun SharedTaskDetailSheet(
                     }
                     IconButton(onClick = {
                         linkedResources = linkedResources.filterNot { it.stableKey == link.stableKey }
-                        isDirty = true
+                        markDirtyAndSave(immediate = true)
                     }) {
                         Icon(painterResource(R.drawable.ic_delete), contentDescription = "移除链接")
                     }
@@ -777,7 +1158,7 @@ fun SharedTaskDetailSheet(
                         )
                         newLinkUrl = ""
                         newLinkLabel = ""
-                        isDirty = true
+                        markDirtyAndSave(immediate = true)
                     },
                     enabled = safeSharedHttpUrl(newLinkUrl) != null,
                 ) {
@@ -807,22 +1188,7 @@ fun SharedTaskDetailSheet(
             confirmButton = {
                 TextButton(onClick = {
                     showDeleteConfirm = false
-                    scope.launch {
-                        isSaving = true
-                        try {
-                            repository.mutateTask(
-                                listId = listId,
-                                taskId = task.id,
-                                expectedVersion = draftBaseVersion,
-                                value = null,
-                            )
-                            onDismiss()
-                        } catch (e: Exception) {
-                            errorMessage = e.message ?: "删除失败"
-                        } finally {
-                            isSaving = false
-                        }
-                    }
+                    performDeleteTask()
                 }) {
                     Text("删除", color = MaterialTheme.colorScheme.error)
                 }

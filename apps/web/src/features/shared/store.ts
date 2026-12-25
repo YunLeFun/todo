@@ -941,6 +941,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       membershipInstanceId?: string
       sessionScope?: { uid: string, sessionId: string }
       isQuickCompleteToggle?: boolean
+      resolvingConflict?: boolean
       _retried?: boolean
     },
   ): Promise<SharedTaskRecord | null> {
@@ -999,8 +1000,13 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
         expectedMembershipInstanceId: membershipInstanceId,
         listRevision: result.listRevision,
       })
-      if (conflictState.value?.listId === listId && conflictState.value.taskId === input.taskId)
+      if (
+        conflictState.value?.listId === listId
+        && conflictState.value.taskId === input.taskId
+        && (result.task.deletedAt !== null || input.resolvingConflict)
+      ) {
         conflictState.value = null
+      }
 
       return result.task
     }

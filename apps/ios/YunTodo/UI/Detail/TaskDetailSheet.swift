@@ -38,7 +38,15 @@ struct TaskDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
+    private enum FocusField: Hashable {
+        case title
+        case note
+    }
+
+    @FocusState private var focusedField: FocusField?
+
     @State private var title: String
+    @State private var lastSyncedTitle: String
     @State private var completed: Bool
     @State private var important: Bool
     @State private var inMyDay: Bool
@@ -50,6 +58,7 @@ struct TaskDetailSheet: View {
     @State private var tags: [String]
     @State private var newTagText: String = ""
     @State private var noteText: String
+    @State private var lastSyncedNote: String
     @State private var checklistRows: [ChecklistDraftRow]
     @State private var checklistBaseIds: Set<String>
     @State private var pendingChecklistChanges: [TodoChecklistChange] = []
@@ -57,15 +66,11 @@ struct TaskDetailSheet: View {
     @State private var newStepText: String = ""
 
     @State private var titleDirty = false
-    @State private var completedDirty = false
-    @State private var importantDirty = false
-    @State private var myDayDirty = false
-    @State private var listDirty = false
-    @State private var dueDateDirty = false
-    @State private var reminderDirty = false
-    @State private var recurrenceDirty = false
-    @State private var tagsDirty = false
     @State private var noteDirty = false
+    @State private var isSyncingFromTask = false
+    @State private var textSaveTask: Task<Void, Never>?
+    @State private var didDelete = false
+    @State private var didFlushOnClose = false
 
     @State private var showDatePicker = false
     @State private var pickerDate = Date()
@@ -77,19 +82,11 @@ struct TaskDetailSheet: View {
     @State private var customRecurrenceEndDate: Date = Date()
     @State private var customRecurrenceCount: Int = 5
     @State private var confirmDelete = false
-    @State private var confirmDiscardChanges = false
     @State private var saveErrorMessage: String?
     @State private var notificationDeniedHint: String?
     @State private var checklistCelebrationTriggers: [String: Int] = [:]
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var attachmentLoadError: String?
-
-    private var hasUnsavedChanges: Bool {
-        titleDirty || completedDirty || importantDirty || myDayDirty || listDirty ||
-            dueDateDirty || reminderDirty || recurrenceDirty || tagsDirty ||
-            !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-            noteDirty || checklistFullArrayDirty || !pendingChecklistChanges.isEmpty
-    }
 
     init(
         task: TodoTaskItem,
@@ -133,6 +130,7 @@ struct TaskDetailSheet: View {
         self.onSave = onSave
         self.onDelete = onDelete
         _title = State(initialValue: task.value.title)
+        _lastSyncedTitle = State(initialValue: task.value.title)
         _completed = State(initialValue: task.value.isCompleted)
         _important = State(initialValue: task.value.isImportant)
         _inMyDay = State(initialValue: task.value.isInMyDay())
@@ -145,7 +143,9 @@ struct TaskDetailSheet: View {
         _reminderDate = State(initialValue: parsedReminder)
         _selectedRecurrence = State(initialValue: task.value.recurrence)
         _tags = State(initialValue: TodoTagHelper.readTaskTags(task.value.tags))
-        _noteText = State(initialValue: TodoJson.extractPlainTextNote(task.value.body))
+        let plainNote = TodoJson.extractPlainTextNote(task.value.body)
+        _noteText = State(initialValue: plainNote)
+        _lastSyncedNote = State(initialValue: plainNote)
         _checklistRows = State(initialValue: Self.buildDraftRows(from: task.value.checklistItems, preserving: []))
         _checklistBaseIds = State(initialValue: Set(task.value.checklistItems.compactMap { $0.id?.isEmpty == false ? $0.id : nil }))
     }
@@ -155,9 +155,19 @@ struct TaskDetailSheet: View {
             Form {
                 if let saveErrorMessage {
                     Section {
-                        Text(saveErrorMessage)
-                            .font(.caption)
-                            .foregroundStyle(TodoColors.overdueRed)
+                        HStack(spacing: 8) {
+                            Text(saveErrorMessage)
+                                .font(.caption)
+                                .foregroundStyle(TodoColors.overdueRed)
+                            Spacer()
+                            Button("放弃修改") {
+                                textSaveTask?.cancel()
+                                didFlushOnClose = true
+                                dismiss()
+                            }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.borderless)
+                        }
                     }
                 }
 
@@ -182,7 +192,6 @@ struct TaskDetailSheet: View {
                                 }
                                 completed = nextCompleted
                                 if onToggleCompleteImmediate(task.id, nextCompleted) {
-                                    completedDirty = false
                                     AccessibilityNotification.Announcement(
                                         nextCompleted ? "已完成「\(title)」" : "已恢复未完成"
                                     ).post()
@@ -191,23 +200,40 @@ struct TaskDetailSheet: View {
                                     saveErrorMessage = "账号状态已变更，无法更新完成状态"
                                 }
                             } else {
-                                completed = nextCompleted
-                                completedDirty = true
+                                if commitImmediatePatch(completed: nextCompleted) {
+                                    completed = nextCompleted
+                                    if nextCompleted {
+                                        TodoFeedbackEngine.shared.playTaskCompleted()
+                                    } else {
+                                        TodoFeedbackEngine.shared.playTaskUncompleted()
+                                    }
+                                }
                             }
                         }
 
                         TextField("待办标题", text: $title, axis: .vertical)
                             .font(.headline)
                             .padding(.vertical, 8)
-                            .onChange(of: title) { _, _ in
-                                titleDirty = true
-                                saveErrorMessage = nil
+                            .focused($focusedField, equals: .title)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                flushTitle(revertIfEmpty: true)
+                            }
+                            .onChange(of: title) { _, newValue in
+                                guard !isSyncingFromTask else { return }
+                                if newValue != lastSyncedTitle {
+                                    titleDirty = true
+                                    saveErrorMessage = nil
+                                    scheduleTextAutoSave()
+                                }
                             }
 
                         Button {
                             TodoFeedbackEngine.shared.playLightTap()
-                            important.toggle()
-                            importantDirty = true
+                            let nextImportant = !important
+                            if commitImmediatePatch(important: nextImportant) {
+                                important = nextImportant
+                            }
                         } label: {
                             Image(systemName: important ? "star.fill" : "star")
                                 .font(.title3)
@@ -222,8 +248,8 @@ struct TaskDetailSheet: View {
                     .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8))
 
                     if let draft = writingDraftURL(in: noteText) {
-                        Button(hasUnsavedChanges ? "保存并回到云栈继续写" : "回到云栈继续写") {
-                            commitAndDismiss(returningTo: draft)
+                        Button("回到云栈继续写") {
+                            flushAndDismiss(returningTo: draft)
                         }
                         .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("openWritingDraft")
@@ -231,8 +257,9 @@ struct TaskDetailSheet: View {
                     Toggle(isOn: Binding(
                         get: { inMyDay },
                         set: { next in
-                            inMyDay = next
-                            myDayDirty = true
+                            if commitImmediatePatch(myDayDate: .set(next ? TodoDateUtils.todayKey() : nil)) {
+                                inMyDay = next
+                            }
                         }
                     )) {
                         Label("添加到我的一天", systemImage: "sun.max")
@@ -371,17 +398,22 @@ struct TaskDetailSheet: View {
                     Toggle(isOn: Binding(
                         get: { reminderEnabled },
                         set: { enabled in
-                            withAnimation(.snappy) {
-                                reminderEnabled = enabled
-                            }
-                            reminderDirty = true
-                            if enabled {
-                                Task {
-                                    let granted = await onRequestNotificationPermission()
-                                    if !granted {
-                                        notificationDeniedHint = "未获得系统通知权限，可在系统「设置」中开启提醒通知。"
-                                    } else {
-                                        notificationDeniedHint = nil
+                            let encoded = enabled ? TodoDateUtils.encodeLocalReminderDateTime(reminderDate) : nil
+                            if commitImmediatePatch(
+                                reminderDateTime: .set(encoded),
+                                isReminderOn: .set(enabled)
+                            ) {
+                                withAnimation(.snappy) {
+                                    reminderEnabled = enabled
+                                }
+                                if enabled {
+                                    Task {
+                                        let granted = await onRequestNotificationPermission()
+                                        if !granted {
+                                            notificationDeniedHint = "未获得系统通知权限，可在系统「设置」中开启提醒通知。"
+                                        } else {
+                                            notificationDeniedHint = nil
+                                        }
                                     }
                                 }
                             }
@@ -421,7 +453,11 @@ struct TaskDetailSheet: View {
                                 get: { reminderDate },
                                 set: { next in
                                     reminderDate = next
-                                    reminderDirty = true
+                                    let encoded = TodoDateUtils.encodeLocalReminderDateTime(next)
+                                    _ = commitImmediatePatch(
+                                        reminderDateTime: .set(encoded),
+                                        isReminderOn: .set(true)
+                                    )
                                 }
                             ),
                             displayedComponents: [.date, .hourAndMinute]
@@ -435,19 +471,34 @@ struct TaskDetailSheet: View {
                             if next == .none && selectedRecurrence?.isCustom == true && currentPreset == .none {
                                 return
                             }
+                            let nextDuePatch: OptionalPatch<String?>
+                            let nextDueKey: String?
+                            let nextRecurrence: TodoRecurrence?
                             if next == .none {
-                                selectedRecurrence = nil
+                                nextDuePatch = .unchanged
+                                nextDueKey = selectedDueDate
+                                nextRecurrence = nil
                             } else {
                                 if selectedDueDate == nil {
-                                    selectedDueDate = TodoDateUtils.todayKey()
-                                    dueDateDirty = true
+                                    let today = TodoDateUtils.todayKey()
+                                    nextDuePatch = .set(today)
+                                    nextDueKey = today
+                                } else {
+                                    nextDuePatch = .unchanged
+                                    nextDueKey = selectedDueDate
                                 }
-                                selectedRecurrence = TodoRecurrenceEngine.buildRecurrence(
+                                nextRecurrence = TodoRecurrenceEngine.buildRecurrence(
                                     preset: next,
-                                    baseDateKey: selectedDueDate
+                                    baseDateKey: nextDueKey
                                 )
                             }
-                            recurrenceDirty = true
+                            if commitImmediatePatch(
+                                dueDateKey: nextDuePatch,
+                                recurrence: .set(nextRecurrence)
+                            ) {
+                                selectedDueDate = nextDueKey
+                                selectedRecurrence = nextRecurrence
+                            }
                         }
                     )) {
                         ForEach(TodoRecurrencePreset.allCases) { preset in
@@ -464,8 +515,9 @@ struct TaskDetailSheet: View {
                                 .foregroundStyle(.secondary)
                             Spacer()
                             Button("清除重复", role: .destructive) {
-                                selectedRecurrence = nil
-                                recurrenceDirty = true
+                                if commitImmediatePatch(recurrence: .set(nil)) {
+                                    selectedRecurrence = nil
+                                }
                             }
                             .buttonStyle(.borderless)
                             .font(.caption)
@@ -560,13 +612,10 @@ struct TaskDetailSheet: View {
                                 Spacer()
                                 Button("应用规则") {
                                     let effectiveDue = selectedDueDate ?? TodoDateUtils.todayKey()
-                                    if selectedDueDate == nil {
-                                        selectedDueDate = effectiveDue
-                                        dueDateDirty = true
-                                    }
+                                    let nextDuePatch: OptionalPatch<String?> = selectedDueDate == nil ? .set(effectiveDue) : .unchanged
                                     let cal = TodoDateUtils.gregorianCalendar()
                                     let endKey = TodoDateUtils.dateKey(from: customRecurrenceEndDate, calendar: cal)
-                                    selectedRecurrence = TodoRecurrenceEngine.buildCustomRecurrence(
+                                    let built = TodoRecurrenceEngine.buildCustomRecurrence(
                                         unit: customRecurrenceUnit,
                                         interval: customRecurrenceInterval,
                                         daysOfWeek: Array(customRecurrenceDays),
@@ -576,8 +625,14 @@ struct TaskDetailSheet: View {
                                         baseDateKey: effectiveDue,
                                         existing: selectedRecurrence
                                     )
-                                    recurrenceDirty = true
-                                    showCustomRecurrenceEditor = false
+                                    if commitImmediatePatch(
+                                        dueDateKey: nextDuePatch,
+                                        recurrence: .set(built)
+                                    ) {
+                                        selectedDueDate = effectiveDue
+                                        selectedRecurrence = built
+                                        showCustomRecurrenceEditor = false
+                                    }
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
@@ -596,8 +651,9 @@ struct TaskDetailSheet: View {
                             if selectedDueDate != nil {
                                 Button("清除", role: .destructive) {
                                     TodoFeedbackEngine.shared.playLightTap()
-                                    selectedDueDate = nil
-                                    dueDateDirty = true
+                                    if commitImmediatePatch(dueDateKey: .set(nil)) {
+                                        selectedDueDate = nil
+                                    }
                                 }
                                 .buttonStyle(.borderless)
                                 .font(.caption.weight(.medium))
@@ -646,8 +702,12 @@ struct TaskDetailSheet: View {
                         )
                         .datePickerStyle(.graphical)
                         .onChange(of: pickerDate) { _, newDate in
-                            selectedDueDate = TodoDateUtils.dateKey(from: newDate)
-                            dueDateDirty = true
+                            guard showDatePicker else { return }
+                            let key = TodoDateUtils.dateKey(from: newDate)
+                            guard key != selectedDueDate else { return }
+                            if commitImmediatePatch(dueDateKey: .set(key)) {
+                                selectedDueDate = key
+                            }
                         }
                     }
                 }
@@ -656,8 +716,9 @@ struct TaskDetailSheet: View {
                     Picker(selection: Binding(
                         get: { selectedListId },
                         set: { newVal in
-                            selectedListId = newVal
-                            listDirty = true
+                            if commitImmediatePatch(listId: .set(newVal)) {
+                                selectedListId = newVal
+                            }
                         }
                     )) {
                         Text("收集箱（无清单）").tag(Optional<String>.none)
@@ -681,6 +742,7 @@ struct TaskDetailSheet: View {
                     TextEditor(text: $noteText)
                         .scrollContentBackground(.hidden)
                         .frame(minHeight: 110)
+                        .focused($focusedField, equals: .note)
                         .overlay(alignment: .topLeading) {
                             if noteText.isEmpty {
                                 Text("添加备注…")
@@ -690,9 +752,13 @@ struct TaskDetailSheet: View {
                                     .allowsHitTesting(false)
                             }
                         }
-                        .onChange(of: noteText) { _, _ in
-                            noteDirty = true
-                            saveErrorMessage = nil
+                        .onChange(of: noteText) { _, newValue in
+                            guard !isSyncingFromTask else { return }
+                            if newValue != lastSyncedNote {
+                                noteDirty = true
+                                saveErrorMessage = nil
+                                scheduleTextAutoSave()
+                            }
                         }
                 }
 
@@ -759,6 +825,9 @@ struct TaskDetailSheet: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .confirmationDialog("确定删除这条待办？", isPresented: $confirmDelete, titleVisibility: .visible) {
                         Button("删除", role: .destructive) {
+                            didDelete = true
+                            didFlushOnClose = true
+                            textSaveTask?.cancel()
                             onDelete(task.id)
                             dismiss()
                         }
@@ -767,72 +836,76 @@ struct TaskDetailSheet: View {
                 } footer: {
                     let createdLabel = TodoTimestampFormatter.formatDetailTimestamp(task.createdAt)
                     let updatedLabel = TodoTimestampFormatter.formatDetailTimestamp(task.updatedAt)
-                    if createdLabel != nil || updatedLabel != nil {
-                        VStack(alignment: .leading, spacing: 2) {
-                            if let createdLabel {
-                                Text("创建于 \(createdLabel)")
-                                    .accessibilityIdentifier("task_detail_created_at")
-                            }
-                            if let updatedLabel {
-                                Text("更新于 \(updatedLabel)")
-                                    .accessibilityIdentifier("task_detail_updated_at")
-                            }
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let createdLabel {
+                            Text("创建于 \(createdLabel)")
+                                .accessibilityIdentifier("task_detail_created_at")
                         }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                        .padding(.top, 4)
+                        if let updatedLabel {
+                            Text("更新于 \(updatedLabel)")
+                                .accessibilityIdentifier("task_detail_updated_at")
+                        }
+                        Text("修改将自动保存")
                     }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .padding(.top, 4)
                 }
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("待办详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        if hasUnsavedChanges {
-                            confirmDiscardChanges = true
-                        } else {
-                            dismiss()
-                        }
-                    }
-                    .confirmationDialog("放弃未保存的修改？", isPresented: $confirmDiscardChanges, titleVisibility: .visible) {
-                        Button("放弃修改", role: .destructive) {
-                            dismiss()
-                        }
-                        Button("继续编辑", role: .cancel) {}
-                    }
-                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        commitAndDismiss()
+                    Button("完成") {
+                        flushAndDismiss()
                     }
                     .fontWeight(.semibold)
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("task_detail_done_button")
                 }
             }
-            .interactiveDismissDisabled(hasUnsavedChanges)
+            .onChange(of: focusedField) { previous, current in
+                if previous == .title && current != .title {
+                    flushTitle(revertIfEmpty: true)
+                } else if previous == .note && current != .note {
+                    flushNote()
+                }
+            }
             .onChange(of: task) { _, latest in
-                if !titleDirty { title = latest.value.title }
-                if !completedDirty { completed = latest.value.isCompleted }
-                if !importantDirty { important = latest.value.isImportant }
-                if !myDayDirty { inMyDay = latest.value.isInMyDay() }
-                if !listDirty { selectedListId = latest.value.listId }
-                if !dueDateDirty { selectedDueDate = latest.value.dueDateKey }
-                if !reminderDirty {
-                    reminderEnabled = latest.value.isReminderOn && latest.value.reminderDateTime != nil
-                    if let parsed = TodoDateUtils.parseLocalDateTime(latest.value.reminderDateTime) {
-                        reminderDate = parsed
-                    }
+                isSyncingFromTask = true
+                defer { isSyncingFromTask = false }
+                let serverTitle = latest.value.title
+                let preserveFocusedTrailingSpace =
+                    focusedField == .title &&
+                    !titleDirty &&
+                    title.trimmingCharacters(in: .whitespacesAndNewlines) == serverTitle.trimmingCharacters(in: .whitespacesAndNewlines) &&
+                    title != serverTitle
+                if !titleDirty && !preserveFocusedTrailingSpace {
+                    title = serverTitle
                 }
-                if !recurrenceDirty {
-                    selectedRecurrence = latest.value.recurrence
+                lastSyncedTitle = serverTitle
+                completed = latest.value.isCompleted
+                important = latest.value.isImportant
+                inMyDay = latest.value.isInMyDay()
+                selectedListId = latest.value.listId
+                selectedDueDate = latest.value.dueDateKey
+                reminderEnabled = latest.value.isReminderOn && latest.value.reminderDateTime != nil
+                if let parsed = TodoDateUtils.parseLocalDateTime(latest.value.reminderDateTime) {
+                    reminderDate = parsed
                 }
-                if !tagsDirty {
-                    tags = TodoTagHelper.readTaskTags(latest.value.tags)
+                selectedRecurrence = latest.value.recurrence
+                tags = TodoTagHelper.readTaskTags(latest.value.tags)
+                let serverNote = TodoJson.extractPlainTextNote(latest.value.body)
+                let preserveFocusedNoteWhitespace =
+                    focusedField == .note &&
+                    !noteDirty &&
+                    noteText.trimmingCharacters(in: .whitespacesAndNewlines) == serverNote.trimmingCharacters(in: .whitespacesAndNewlines) &&
+                    noteText != serverNote
+                if !noteDirty && !preserveFocusedNoteWhitespace {
+                    noteText = serverNote
                 }
-                if !noteDirty { noteText = TodoJson.extractPlainTextNote(latest.value.body) }
+                lastSyncedNote = serverNote
                 // Merge pending local checklist edits on top of latest server/local checklist unless full array draft is active
                 let latestIds = Set(latest.value.checklistItems.compactMap { $0.id?.isEmpty == false ? $0.id : nil })
                 if !checklistFullArrayDirty {
@@ -850,6 +923,14 @@ struct TaskDetailSheet: View {
                     }
                 }
                 checklistBaseIds.formUnion(latestIds)
+            }
+            .onDisappear {
+                textSaveTask?.cancel()
+                if !didDelete && !didFlushOnClose {
+                    if flushPendingEdits() {
+                        didFlushOnClose = true
+                    }
+                }
             }
             .onChange(of: selectedPhotoItem) { _, newItem in
                 guard let newItem else { return }
@@ -872,6 +953,7 @@ struct TaskDetailSheet: View {
         }
         .completionFireworksHost()
         .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(hasPendingUncommittedEdits)
         .onAppear {
             TodoFeedbackEngine.shared.prepare()
         }
@@ -882,8 +964,10 @@ struct TaskDetailSheet: View {
         let selected = (selectedDueDate == key)
         Button {
             TodoFeedbackEngine.shared.playLightTap()
-            selectedDueDate = selected ? nil : key
-            dueDateDirty = true
+            let nextDue: String? = selected ? nil : key
+            if commitImmediatePatch(dueDateKey: .set(nextDue)) {
+                selectedDueDate = nextDue
+            }
         } label: {
             Text(label)
                 .font(.caption.weight(.medium))
@@ -902,8 +986,14 @@ struct TaskDetailSheet: View {
     private func reminderQuickChip(_ label: String, dateProvider: @escaping () -> Date) -> some View {
         Button {
             TodoFeedbackEngine.shared.playLightTap()
-            reminderDate = dateProvider()
-            reminderDirty = true
+            let nextDate = dateProvider()
+            let encoded = TodoDateUtils.encodeLocalReminderDateTime(nextDate)
+            if commitImmediatePatch(
+                reminderDateTime: .set(encoded),
+                isReminderOn: .set(true)
+            ) {
+                reminderDate = nextDate
+            }
         } label: {
             Text(label)
                 .font(.caption.weight(.medium))
@@ -917,43 +1007,60 @@ struct TaskDetailSheet: View {
 
     private func toggleChecklistRow(_ row: ChecklistDraftRow) {
         guard let index = checklistRows.firstIndex(where: { $0.id == row.id }) else { return }
-        let isNowChecked: Bool = withAnimation(.easeInOut(duration: 0.2)) {
-            checklistRows[index].item.isChecked.toggle()
-            return checklistRows[index].item.isChecked
+        let targetChecked = !checklistRows[index].item.isChecked
+        var updatedRows = checklistRows
+        updatedRows[index].item.isChecked = targetChecked
+        let stepId = row.item.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved: Bool
+        if let stepId, !stepId.isEmpty, !checklistFullArrayDirty {
+            saved = commitImmediatePatch(
+                checklistChanges: [.setChecked(id: stepId, isChecked: targetChecked)]
+            )
+        } else {
+            saved = commitImmediatePatch(
+                checklistItems: .set(updatedRows.map(\.item))
+            )
         }
-        if isNowChecked {
+        guard saved else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            checklistRows = updatedRows
+            pendingChecklistChanges.removeAll()
+            checklistFullArrayDirty = false
+        }
+        if targetChecked {
             TodoFeedbackEngine.shared.playSubtaskCompleted()
         } else {
             TodoFeedbackEngine.shared.playSubtaskUncompleted()
-        }
-        if let stepId = row.item.id?.trimmingCharacters(in: .whitespacesAndNewlines), !stepId.isEmpty {
-            if !checklistFullArrayDirty {
-                pendingChecklistChanges.append(.setChecked(id: stepId, isChecked: isNowChecked))
-            }
-        } else {
-            checklistFullArrayDirty = true
-            pendingChecklistChanges.removeAll()
         }
     }
 
     private func removeChecklistRow(_ row: ChecklistDraftRow) {
         guard let index = checklistRows.firstIndex(where: { $0.id == row.id }) else { return }
-        let removed = checklistRows.remove(at: index).item
-        if let stepId = removed.id?.trimmingCharacters(in: .whitespacesAndNewlines), !stepId.isEmpty {
-            if !checklistFullArrayDirty {
-                pendingChecklistChanges.append(.removed(id: stepId))
-            }
+        var updatedRows = checklistRows
+        let removed = updatedRows.remove(at: index).item
+        let stepId = removed.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved: Bool
+        if let stepId, !stepId.isEmpty, !checklistFullArrayDirty {
+            saved = commitImmediatePatch(
+                checklistChanges: [.removed(id: stepId)]
+            )
         } else {
-            checklistFullArrayDirty = true
-            pendingChecklistChanges.removeAll()
+            saved = commitImmediatePatch(
+                checklistItems: .set(updatedRows.map(\.item))
+            )
         }
+        guard saved else { return }
+        checklistRows = updatedRows
+        pendingChecklistChanges.removeAll()
+        checklistFullArrayDirty = false
     }
 
     private func moveChecklistRows(fromOffsets: IndexSet, toOffset: Int) {
         guard checklistRows.count > 1, !fromOffsets.isEmpty else { return }
         TodoFeedbackEngine.shared.playLightTap()
-        checklistRows.move(fromOffsets: fromOffsets, toOffset: toOffset)
-        recordChecklistReorderChange()
+        var updatedRows = checklistRows
+        updatedRows.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        commitChecklistOrder(updatedRows)
     }
 
     private func moveChecklistRow(_ row: ChecklistDraftRow, direction: Int) {
@@ -962,24 +1069,36 @@ struct TaskDetailSheet: View {
         guard checklistRows.indices.contains(target) else { return }
         TodoFeedbackEngine.shared.playLightTap()
         let destination = direction > 0 ? target + 1 : target
-        checklistRows.move(fromOffsets: IndexSet(integer: index), toOffset: destination)
-        recordChecklistReorderChange()
+        var updatedRows = checklistRows
+        updatedRows.move(fromOffsets: IndexSet(integer: index), toOffset: destination)
+        commitChecklistOrder(updatedRows)
     }
 
-    private func recordChecklistReorderChange() {
+    private func commitChecklistOrder(_ updatedRows: [ChecklistDraftRow]) {
         var seen = Set<String>()
         var ids: [String] = []
-        for row in checklistRows {
+        var allUnique = true
+        for row in updatedRows {
             guard let rawId = row.item.id, !rawId.isEmpty, seen.insert(rawId).inserted else {
-                checklistFullArrayDirty = true
-                pendingChecklistChanges.removeAll()
-                return
+                allUnique = false
+                break
             }
             ids.append(rawId)
         }
-        if !checklistFullArrayDirty {
-            pendingChecklistChanges.append(.reordered(orderedIds: ids))
+        let saved: Bool
+        if allUnique && !checklistFullArrayDirty {
+            saved = commitImmediatePatch(
+                checklistChanges: [.reordered(orderedIds: ids)]
+            )
+        } else {
+            saved = commitImmediatePatch(
+                checklistItems: .set(updatedRows.map(\.item))
+            )
         }
+        guard saved else { return }
+        checklistRows = updatedRows
+        pendingChecklistChanges.removeAll()
+        checklistFullArrayDirty = false
     }
 
     private func presetTime(daysFromToday: Int, hour: Int, minute: Int) -> Date {
@@ -1002,11 +1121,12 @@ struct TaskDetailSheet: View {
             displayName: trimmed,
             isChecked: false
         )
-        checklistRows.append(ChecklistDraftRow(id: stepId, item: step))
-        if !checklistFullArrayDirty {
-            pendingChecklistChanges.append(.added(step))
+        if commitImmediatePatch(checklistChanges: [.added(step)]) {
+            checklistRows.append(ChecklistDraftRow(id: stepId, item: step))
+            pendingChecklistChanges.removeAll()
+            checklistFullArrayDirty = false
+            newStepText = ""
         }
-        newStepText = ""
     }
 
     private static func buildDraftRows(
@@ -1027,83 +1147,143 @@ struct TaskDetailSheet: View {
         }
     }
 
-    private func commitAndDismiss(returningTo draft: URL? = nil) {
-        func finish() {
-            dismiss()
-            if let draft { openURL(draft) }
-        }
-        guard hasUnsavedChanges else {
-            finish()
-            return
-        }
-
-        let reminderPatch: OptionalPatch<TodoDateTime?> = if reminderDirty {
-            reminderEnabled ? .set(TodoDateUtils.encodeLocalReminderDateTime(reminderDate)) : .set(nil)
-        } else {
-            .unchanged
-        }
-        let isReminderOnPatch: OptionalPatch<Bool> = reminderDirty ? .set(reminderEnabled) : .unchanged
-        let recurrencePatch: OptionalPatch<TodoRecurrence?> = if recurrenceDirty {
-            .set(selectedRecurrence)
-        } else {
-            .unchanged
-        }
-        let myDayPatch: OptionalPatch<String?> = if myDayDirty {
-            .set(inMyDay ? TodoDateUtils.todayKey() : nil)
-        } else {
-            .unchanged
-        }
-
-        let pendingTagRaw = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var effectiveTags = tags
-        var effectiveTagsDirty = tagsDirty
-        if !pendingTagRaw.isEmpty {
-            let mergeResult = TodoTagHelper.mergeNewTag(existing: tags, rawInput: pendingTagRaw)
-            if let error = mergeResult.error {
-                saveErrorMessage = error
-                return
-            }
-            effectiveTags = mergeResult.next
-            if effectiveTags != tags {
-                effectiveTagsDirty = true
-            }
-        }
-
-        let fullChecklistPatch: OptionalPatch<[TodoChecklistItem]> = checklistFullArrayDirty ? .set(checklistRows.map(\.item)) : .unchanged
-        let deltaChanges: [TodoChecklistChange] = checklistFullArrayDirty ? [] : pendingChecklistChanges
-
+    @discardableResult
+    private func commitImmediatePatch(
+        title: String? = nil,
+        completed: Bool? = nil,
+        important: Bool? = nil,
+        listId: OptionalPatch<String?> = .unchanged,
+        dueDateKey: OptionalPatch<String?> = .unchanged,
+        noteText: OptionalPatch<String?> = .unchanged,
+        reminderDateTime: OptionalPatch<TodoDateTime?> = .unchanged,
+        isReminderOn: OptionalPatch<Bool> = .unchanged,
+        recurrence: OptionalPatch<TodoRecurrence?> = .unchanged,
+        myDayDate: OptionalPatch<String?> = .unchanged,
+        checklistItems: OptionalPatch<[TodoChecklistItem]> = .unchanged,
+        checklistChanges: [TodoChecklistChange] = [],
+        tags: OptionalPatch<[String]> = .unchanged
+    ) -> Bool {
+        guard !didDelete else { return false }
         if let error = onSave(
             task.id,
-            titleDirty ? title : nil,
-            completedDirty ? completed : nil,
-            importantDirty ? important : nil,
-            listDirty ? .set(selectedListId) : .unchanged,
-            dueDateDirty ? .set(selectedDueDate) : .unchanged,
-            noteDirty ? .set(noteText) : .unchanged,
-            reminderPatch,
-            isReminderOnPatch,
-            recurrencePatch,
-            myDayPatch,
-            fullChecklistPatch,
-            deltaChanges,
-            effectiveTagsDirty ? .set(effectiveTags) : .unchanged
+            title,
+            completed,
+            important,
+            listId,
+            dueDateKey,
+            noteText,
+            reminderDateTime,
+            isReminderOn,
+            recurrence,
+            myDayDate,
+            checklistItems,
+            checklistChanges,
+            tags
         ) {
-            if !pendingTagRaw.isEmpty {
-                tags = effectiveTags
-                newTagText = ""
-                tagsDirty = effectiveTagsDirty
-            }
             saveErrorMessage = error
-            return
+            return false
         }
-        if onToggleCompleteImmediate == nil && completedDirty {
-            if completed {
-                TodoFeedbackEngine.shared.playTaskCompleted()
-            } else {
-                TodoFeedbackEngine.shared.playTaskUncompleted()
+        saveErrorMessage = nil
+        return true
+    }
+
+    private func scheduleTextAutoSave() {
+        textSaveTask?.cancel()
+        textSaveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            flushTitle(revertIfEmpty: false)
+            flushNote()
+        }
+    }
+
+    private func flushTitle(revertIfEmpty: Bool) -> Bool {
+        guard !didDelete, titleDirty else { return true }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverTitle = lastSyncedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if revertIfEmpty {
+                isSyncingFromTask = true
+                title = lastSyncedTitle
+                isSyncingFromTask = false
+                titleDirty = false
+            }
+            return true
+        }
+        if trimmed == serverTitle {
+            if revertIfEmpty && title != trimmed {
+                isSyncingFromTask = true
+                title = trimmed
+                isSyncingFromTask = false
+            }
+            titleDirty = false
+            return true
+        }
+        if commitImmediatePatch(title: trimmed) {
+            lastSyncedTitle = trimmed
+            if revertIfEmpty && title != trimmed {
+                isSyncingFromTask = true
+                title = trimmed
+                isSyncingFromTask = false
+            }
+            titleDirty = title.trimmingCharacters(in: .whitespacesAndNewlines) != trimmed
+            return true
+        }
+        return false
+    }
+
+    private func flushNote() -> Bool {
+        guard !didDelete, noteDirty else { return true }
+        if noteText == lastSyncedNote {
+            noteDirty = false
+            return true
+        }
+        let submitted = noteText
+        if commitImmediatePatch(noteText: .set(submitted)) {
+            lastSyncedNote = submitted
+            noteDirty = noteText != submitted
+            return true
+        }
+        return false
+    }
+
+    private var hasPendingUncommittedEdits: Bool {
+        saveErrorMessage != nil
+            || titleDirty
+            || noteDirty
+            || !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !pendingChecklistChanges.isEmpty
+            || checklistFullArrayDirty
+    }
+
+    private func flushPendingEdits() -> Bool {
+        guard !didDelete else { return true }
+        textSaveTask?.cancel()
+        guard flushTitle(revertIfEmpty: true) else { return false }
+        guard flushNote() else { return false }
+        let pendingTagRaw = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pendingTagRaw.isEmpty {
+            let mergeResult = TodoTagHelper.mergeNewTag(existing: tags, rawInput: pendingTagRaw)
+            if let err = mergeResult.error {
+                saveErrorMessage = err
+                return false
+            }
+            if mergeResult.next != tags {
+                guard commitImmediatePatch(tags: .set(mergeResult.next)) else { return false }
+                tags = mergeResult.next
+                newTagText = ""
             }
         }
-        finish()
+        return true
+    }
+
+    private func flushAndDismiss(returningTo draft: URL? = nil) {
+        if !didFlushOnClose {
+            guard flushPendingEdits() else { return }
+            didFlushOnClose = true
+        }
+        dismiss()
+        if let draft { openURL(draft) }
     }
 
     private func addTag(_ raw: String, fromSuggestion: Bool = false) {
@@ -1117,17 +1297,19 @@ struct TaskDetailSheet: View {
             newTagText = ""
         }
         guard merged.next != tags else { return }
-        tags = merged.next
-        tagsDirty = true
+        if commitImmediatePatch(tags: .set(merged.next)) {
+            tags = merged.next
+        }
     }
 
     private func removeTag(_ tag: String) {
         let key = TodoTagHelper.tagKey(tag)
         let next = tags.filter { TodoTagHelper.tagKey($0) != key }
         guard next != tags else { return }
-        tags = next
-        tagsDirty = true
-        saveErrorMessage = nil
+        if commitImmediatePatch(tags: .set(next)) {
+            tags = next
+            saveErrorMessage = nil
+        }
     }
 
     private func prepareCustomRecurrenceDraft() {

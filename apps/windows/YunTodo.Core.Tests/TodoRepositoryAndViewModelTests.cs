@@ -427,4 +427,85 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
             new[] { "d-null-created-newest-updated", "c-newest-created-oldest-updated", "a-tie", "b-tie" },
             vm.ActiveTasks.Select(t => t.Id));
     }
+
+    [Fact]
+    public async Task SaveTaskTextDraftAsync_UpdatesOnlyTextAndTagsWithoutClobberingOtherFields()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"yunle-todo-text-draft-{Guid.NewGuid():N}");
+        try
+        {
+            await using var repo = new TodoRepository(tempRoot);
+            var vm = new TodoWorkspaceViewModel(repo, () => null, () => new DateOnly(2026, 12, 25));
+            await vm.InitializeAsync(TodoDeploymentConfig.Official, AuthSnapshot.Guest);
+
+            var taskId = await repo.CreateTaskAsync("原始标题");
+            var due = new DateOnly(2026, 12, 28);
+            var reminder = new TodoDateTime { DateTime = "2026-12-28T09:00:00.0000000+00:00", TimeZone = "UTC" };
+            await repo.UpdateTaskDetailsAsync(
+                taskId,
+                dueDate: due,
+                checklistItems: [new TodoChecklistItem { Id = "step-1", DisplayName = "子步骤1", IsChecked = true }],
+                reminderDateTime: reminder,
+                isReminderOn: true);
+            await vm.ReloadSnapshotAsync();
+
+            await vm.SaveTaskTextDraftAsync(taskId, title: "更新后标题", note: "自动保存备注", tagsText: "工作, 紧急");
+            var saved = vm.GetAllTasksSnapshot().Single(t => t.Id == taskId);
+            Assert.Equal("更新后标题", saved.Title);
+            Assert.Equal("自动保存备注", saved.NoteText);
+            Assert.Equal(new[] { "工作", "紧急" }, saved.Tags);
+            Assert.Equal(due, saved.DueDate);
+            Assert.True(saved.IsReminderOn);
+            Assert.Single(saved.ChecklistItems!);
+            Assert.True(saved.ChecklistItems![0].IsChecked);
+            Assert.Equal("子步骤1", saved.ChecklistItems[0].DisplayName);
+
+            // Empty/null title leaves existing title intact while still updating note.
+            await vm.SaveTaskTextDraftAsync(taskId, title: null, note: "只改备注");
+            var afterNoteOnly = vm.GetAllTasksSnapshot().Single(t => t.Id == taskId);
+            Assert.Equal("更新后标题", afterNoteOnly.Title);
+            Assert.Equal("只改备注", afterNoteOnly.NoteText);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SaveTaskTextDraftAsync_AbortsWithoutWritingWhenPartitionChanges()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"yunle-todo-text-draft-partition-{Guid.NewGuid():N}");
+        try
+        {
+            await using var repo = new TodoRepository(tempRoot);
+            var vm = new TodoWorkspaceViewModel(repo, () => null, () => new DateOnly(2026, 12, 25));
+            await vm.InitializeAsync(TodoDeploymentConfig.Official, AuthSnapshot.Guest);
+            var originatingPartition = vm.ActivePartition;
+
+            var guestTaskId = await repo.CreateTaskAsync("游客标题");
+            await vm.ApplyAuthChangeAsync(
+                TodoDeploymentConfig.Official,
+                new AuthSnapshot(AuthSessionStatus.Authenticated, "user-b", new AuthProfile("user-b", "User B", null, 1000)),
+                triggerSync: false);
+            var userTaskId = await repo.CreateTaskAsync("用户B标题");
+            await vm.ReloadSnapshotAsync();
+
+            var saved = await vm.SaveTaskTextDraftAsync(
+                userTaskId,
+                title: "来自旧账号的草稿",
+                expectedPartition: originatingPartition);
+
+            Assert.False(saved);
+            var userTask = vm.GetAllTasksSnapshot().Single(t => t.Id == userTaskId);
+            Assert.Equal("用户B标题", userTask.Title);
+            Assert.NotEqual(guestTaskId, userTaskId);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

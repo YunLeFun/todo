@@ -39,7 +39,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
@@ -60,6 +59,7 @@ import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -67,11 +67,13 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -111,6 +113,7 @@ import `fun`.yunle.todo.data.sync.TodoAttachmentManager
 import `fun`.yunle.todo.data.sync.TodoAttachmentUiState
 import `fun`.yunle.todo.ui.theme.ImportantAmber
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -320,6 +323,16 @@ fun TaskDetailSheet(
     val draftKey = rememberSaveable(task.id) { UUID.randomUUID().toString() }
     var draft by remember(draftKey) { mutableStateOf(TaskDetailDraftStore.getOrCreate(draftKey, task)) }
     var saveError by remember(draftKey) { mutableStateOf<String?>(null) }
+    var didDelete by remember(draftKey) { mutableStateOf(false) }
+    var didFlushOnClose by remember(draftKey) { mutableStateOf(false) }
+    var isTitleFocused by remember(draftKey) { mutableStateOf(false) }
+    var isNoteFocused by remember(draftKey) { mutableStateOf(false) }
+    var hadTitleFocus by remember(draftKey) { mutableStateOf(false) }
+    var hadNoteFocus by remember(draftKey) { mutableStateOf(false) }
+    var isDraggingChecklist by remember(draftKey) { mutableStateOf(false) }
+    val boundOnSave = remember(draftKey) { onSave }
+    var boundTask by remember(draftKey) { mutableStateOf(task) }
+    val latestTask by rememberUpdatedState(boundTask)
     var attachmentError by remember(draftKey) { mutableStateOf<String?>(null) }
     var isPickingAttachment by remember(draftKey) { mutableStateOf(false) }
     var previewAttachment by remember { mutableStateOf<TodoCloudAttachment?>(null) }
@@ -426,10 +439,246 @@ fun TaskDetailSheet(
     }
 
     LaunchedEffect(task.id, task.version, task.updatedAt) {
-        val reconciled = draft.reconcile(task)
-        if (reconciled != draft) {
-            draft = reconciled
-            TaskDetailDraftStore.put(draftKey, reconciled)
+        if (task.id != boundTask.id) return@LaunchedEffect
+        boundTask = task
+        val current = draft
+        val reconciled = if (isDraggingChecklist) {
+            current.reconcile(task).copy(
+                checklistRows = current.checklistRows,
+                pendingChecklistChanges = current.pendingChecklistChanges,
+                checklistFullArrayDirty = current.checklistFullArrayDirty,
+            )
+        } else {
+            current.reconcile(task)
+        }
+        val serverNote = TodoJson.extractPlainTextNote(task.value.body)
+        val preserveFocusedTitle = isTitleFocused &&
+            !current.titleDirty &&
+            current.title.trim() == task.value.title.trim() &&
+            current.title != task.value.title
+        val preserveFocusedNote = isNoteFocused &&
+            !current.noteDirty &&
+            current.noteText.trim() == serverNote.trim() &&
+            current.noteText != serverNote
+        val finalDraft = reconciled.copy(
+            title = if (preserveFocusedTitle) current.title else reconciled.title,
+            noteText = if (preserveFocusedNote) current.noteText else reconciled.noteText,
+        )
+        if (finalDraft != current) {
+            draft = finalDraft
+            TaskDetailDraftStore.put(draftKey, finalDraft)
+        }
+    }
+
+    fun commitImmediatePatch(
+        titlePatch: String? = null,
+        completedPatch: Boolean? = null,
+        importantPatch: Boolean? = null,
+        listPatch: OptionalPatch<String?> = OptionalPatch.Unchanged,
+        dueDatePatch: OptionalPatch<String?> = OptionalPatch.Unchanged,
+        reminderDatePatch: OptionalPatch<TodoDateTime?> = OptionalPatch.Unchanged,
+        reminderOnPatch: OptionalPatch<Boolean> = OptionalPatch.Unchanged,
+        recurrencePatch: OptionalPatch<TodoRecurrence?> = OptionalPatch.Unchanged,
+        myDayPatch: OptionalPatch<String?> = OptionalPatch.Unchanged,
+        tagsPatch: OptionalPatch<List<String>> = OptionalPatch.Unchanged,
+        notePatch: OptionalPatch<String?> = OptionalPatch.Unchanged,
+        checklistPatch: OptionalPatch<List<TodoChecklistItem>> = OptionalPatch.Unchanged,
+        checklistChangesToSave: List<TodoChecklistChange> = emptyList(),
+        onSuccess: (TaskDetailDraft) -> TaskDetailDraft = { it },
+    ): Boolean {
+        if (didDelete) return false
+        val error = boundOnSave(
+            titlePatch,
+            completedPatch,
+            importantPatch,
+            listPatch,
+            dueDatePatch,
+            reminderDatePatch,
+            reminderOnPatch,
+            recurrencePatch,
+            myDayPatch,
+            tagsPatch,
+            notePatch,
+            checklistPatch,
+            checklistChangesToSave,
+        )
+        if (error != null) {
+            saveError = error
+            return false
+        }
+        val next = onSuccess(draft)
+        draft = next
+        TaskDetailDraftStore.put(draftKey, next)
+        saveError = null
+        return true
+    }
+
+    fun flushTitle(revertIfEmpty: Boolean): Boolean {
+        if (didDelete) return true
+        val cur = draft
+        if (!cur.titleDirty) return true
+        val nextTrimmed = cur.title.trim()
+        val nextLen = nextTrimmed.codePointCount(0, nextTrimmed.length)
+        val serverTitle = latestTask.value.title.trim()
+        if (nextTrimmed.isEmpty()) {
+            if (revertIfEmpty) {
+                updateDraft { it.copy(title = latestTask.value.title, titleDirty = false) }
+            }
+            return true
+        }
+        if (nextLen > TodoRepository.MAX_TITLE_LENGTH) {
+            saveError = "标题最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符（当前 $nextLen）"
+            return false
+        }
+        if (nextTrimmed == serverTitle) {
+            updateDraft {
+                it.copy(
+                    title = if (revertIfEmpty) nextTrimmed else it.title,
+                    titleDirty = false,
+                )
+            }
+            return true
+        }
+        return commitImmediatePatch(titlePatch = nextTrimmed) { live ->
+            live.copy(
+                title = if (revertIfEmpty && live.title.trim() == nextTrimmed) nextTrimmed else live.title,
+                titleDirty = live.title.trim() != nextTrimmed,
+            )
+        }
+    }
+
+    fun flushNote(): Boolean {
+        if (didDelete) return true
+        val cur = draft
+        if (!cur.noteDirty) return true
+        val serverNote = TodoJson.extractPlainTextNote(latestTask.value.body)
+        if (cur.noteText == serverNote) {
+            updateDraft { it.copy(noteDirty = false) }
+            return true
+        }
+        val submittedNote = cur.noteText
+        return commitImmediatePatch(notePatch = OptionalPatch.Set(submittedNote)) { live ->
+            live.copy(noteDirty = live.noteText != submittedNote)
+        }
+    }
+
+    fun commitPendingChecklistOrder(): Boolean {
+        isDraggingChecklist = false
+        if (didDelete) return true
+        val cur = draft
+        if (!cur.checklistDirty) return true
+        if (cur.checklistFullArrayDirty) {
+            val nextItems = cur.checklistItems
+            if (nextItems == latestTask.value.checklistItems) {
+                updateDraft {
+                    it.copy(
+                        pendingChecklistChanges = emptyList(),
+                        checklistFullArrayDirty = false,
+                    )
+                }
+                return true
+            }
+            return commitImmediatePatch(checklistPatch = OptionalPatch.Set(nextItems)) { live ->
+                live.copy(
+                    pendingChecklistChanges = emptyList(),
+                    checklistFullArrayDirty = false,
+                    checklistBaseItems = nextItems,
+                )
+            }
+        } else if (cur.pendingChecklistChanges.isNotEmpty()) {
+            val changes = cur.pendingChecklistChanges
+            return commitImmediatePatch(checklistChangesToSave = changes) { live ->
+                live.copy(
+                    pendingChecklistChanges = emptyList(),
+                    checklistFullArrayDirty = false,
+                )
+            }
+        }
+        return true
+    }
+
+    fun flushPendingEdits(): Boolean {
+        if (didDelete) return true
+        if (!flushTitle(revertIfEmpty = true)) return false
+        if (!flushNote()) return false
+        if (!commitPendingChecklistOrder()) return false
+        val pendingStepRaw = draft.newStepText.trim()
+        if (pendingStepRaw.isNotEmpty()) {
+            val pendingStepLen = pendingStepRaw.codePointCount(0, pendingStepRaw.length)
+            if (pendingStepLen > TodoRepository.MAX_TITLE_LENGTH) {
+                saveError = "子步骤最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符（当前 $pendingStepLen）"
+                return false
+            }
+            val stepId = UUID.randomUUID().toString().lowercase()
+            val nextStep = TodoChecklistItem(
+                id = stepId,
+                displayName = pendingStepRaw,
+                isChecked = false,
+            )
+            if (!commitImmediatePatch(
+                    checklistChangesToSave = listOf(TodoChecklistChange.Added(nextStep)),
+                ) { live ->
+                    live.copy(
+                        checklistRows = live.checklistRows + ChecklistDraftRow(key = stepId, item = nextStep),
+                        pendingChecklistChanges = emptyList(),
+                        checklistFullArrayDirty = false,
+                        newStepText = "",
+                    )
+                }
+            ) {
+                return false
+            }
+        }
+        val pendingTagRaw = draft.newTagText.trim()
+        if (pendingTagRaw.isNotEmpty()) {
+            if (pendingTagRaw.contains('\u0000') || TodoTagHelper.hasUnpairedSurrogate(pendingTagRaw)) {
+                saveError = "标签包含无效字符"
+                return false
+            }
+            val mergeResult = TodoTagHelper.mergeNewTag(draft.tags, pendingTagRaw)
+            if (mergeResult.error != null) {
+                saveError = mergeResult.error
+                return false
+            }
+            if (mergeResult.next != draft.tags) {
+                if (!commitImmediatePatch(tagsPatch = OptionalPatch.Set(mergeResult.next)) { live ->
+                        live.copy(tags = mergeResult.next, newTagText = "", tagsDirty = false)
+                    }
+                ) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    LaunchedEffect(draftKey, draft.title, draft.titleDirty) {
+        if (!draft.titleDirty) return@LaunchedEffect
+        val pendingTitle = draft.title.trim()
+        val pendingLen = pendingTitle.codePointCount(0, pendingTitle.length)
+        if (pendingTitle.isEmpty() || pendingLen > TodoRepository.MAX_TITLE_LENGTH) return@LaunchedEffect
+        if (pendingTitle == latestTask.value.title.trim()) return@LaunchedEffect
+        delay(500L)
+        flushTitle(revertIfEmpty = false)
+    }
+
+    LaunchedEffect(draftKey, draft.noteText, draft.noteDirty) {
+        if (!draft.noteDirty) return@LaunchedEffect
+        if (draft.noteText == TodoJson.extractPlainTextNote(latestTask.value.body)) return@LaunchedEffect
+        delay(500L)
+        flushNote()
+    }
+
+    DisposableEffect(draftKey) {
+        onDispose {
+            val flushed = didDelete || didFlushOnClose || run {
+                val ok = flushPendingEdits()
+                if (ok) didFlushOnClose = true
+                ok
+            }
+            if (flushed) {
+                TaskDetailDraftStore.remove(draftKey)
+            }
         }
     }
 
@@ -483,12 +732,21 @@ fun TaskDetailSheet(
 
     val safeLinks = remember(task.id, task.version) { task.value.safeLinkedResources }
 
-    fun dismissAndClear() {
+    fun dismissAndFlush() {
+        if (!didDelete && !didFlushOnClose) {
+            if (!flushPendingEdits()) {
+                coroutineScope.launch { sheetState.show() }
+                return
+            }
+            didFlushOnClose = true
+        }
         TaskDetailDraftStore.remove(draftKey)
         onDismiss()
     }
 
     fun deleteAndClear() {
+        didDelete = true
+        didFlushOnClose = true
         TaskDetailDraftStore.remove(draftKey)
         onDelete()
     }
@@ -501,22 +759,21 @@ fun TaskDetailSheet(
             displayName = trimmedStep,
             isChecked = false,
         )
-        updateDraft { cur ->
+        commitImmediatePatch(
+            checklistChangesToSave = listOf(TodoChecklistChange.Added(nextStep)),
+        ) { cur ->
             val nextRows = cur.checklistRows + ChecklistDraftRow(key = stepId, item = nextStep)
             cur.copy(
                 checklistRows = nextRows,
-                pendingChecklistChanges = if (cur.checklistFullArrayDirty) {
-                    emptyList()
-                } else {
-                    cur.pendingChecklistChanges + TodoChecklistChange.Added(nextStep)
-                },
+                pendingChecklistChanges = emptyList(),
+                checklistFullArrayDirty = false,
                 newStepText = "",
             )
         }
     }
 
     ModalBottomSheet(
-        onDismissRequest = ::dismissAndClear,
+        onDismissRequest = ::dismissAndFlush,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
     ) {
@@ -537,7 +794,10 @@ fun TaskDetailSheet(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = {
-                            updateDraft { it.copy(completed = !it.completed, completedDirty = true) }
+                            val nextCompleted = !completed
+                            commitImmediatePatch(completedPatch = nextCompleted) {
+                                it.copy(completed = nextCompleted, completedDirty = false)
+                            }
                         },
                     ) {
                         Icon(
@@ -558,7 +818,10 @@ fun TaskDetailSheet(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = {
-                            updateDraft { it.copy(important = !it.important, importantDirty = true) }
+                            val nextImportant = !important
+                            commitImmediatePatch(importantPatch = nextImportant) {
+                                it.copy(important = nextImportant, importantDirty = false)
+                            }
                         },
                     ) {
                         Icon(
@@ -578,6 +841,41 @@ fun TaskDetailSheet(
                             modifier = Modifier.size(20.dp),
                         )
                     }
+                    IconButton(
+                        onClick = ::dismissAndFlush,
+                        modifier = Modifier.testTag("task_detail_close_button"),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_close),
+                            contentDescription = "关闭待办详情",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+
+            if (!saveError.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = saveError!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = {
+                            didFlushOnClose = true
+                            TaskDetailDraftStore.remove(draftKey)
+                            onDismiss()
+                        },
+                    ) {
+                        Text("放弃修改并关闭")
+                    }
                 }
             }
 
@@ -594,7 +892,17 @@ fun TaskDetailSheet(
                     null
                 },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { flushTitle(revertIfEmpty = true) }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focusState ->
+                        isTitleFocused = focusState.isFocused
+                        if (hadTitleFocus && !focusState.isFocused) {
+                            flushTitle(revertIfEmpty = true)
+                        }
+                        hadTitleFocus = focusState.isFocused
+                    },
             )
 
             // Steps / Subtasks
@@ -632,6 +940,7 @@ fun TaskDetailSheet(
                             return@updateDraft cur
                         }
                         swapped = true
+                        isDraggingChecklist = true
                         val mutable = rows.toMutableList()
                         val moved = mutable.removeAt(fromIdx)
                         mutable.add(toIdx, moved)
@@ -702,26 +1011,35 @@ fun TaskDetailSheet(
                                     val isDragging = dragState.isDragging(rowKey)
                                     val currentKeysProvider = { draft.checklistRows.map { it.key } }
                                     fun toggleStep() {
-                                        updateDraft { cur ->
-                                            val liveIdx = cur.checklistRows.indexOfFirst { it.key == rowKey }
-                                            if (liveIdx == -1) return@updateDraft cur
-                                            val target = cur.checklistRows[liveIdx].item
-                                            val nextChecked = !target.isChecked
-                                            val updatedRows = cur.checklistRows.mapIndexed { i, r ->
-                                                if (i == liveIdx) r.copy(item = r.item.copy(isChecked = nextChecked)) else r
-                                            }
-                                            val stepId = TaskDetailDraft.uniqueRawId(cur.checklistRows, liveIdx)
-                                            if (stepId != null && !cur.checklistFullArrayDirty) {
-                                                cur.copy(
-                                                    checklistRows = updatedRows,
-                                                    pendingChecklistChanges = cur.pendingChecklistChanges +
-                                                        TodoChecklistChange.SetChecked(stepId, nextChecked),
-                                                )
-                                            } else {
-                                                cur.copy(
+                                        val cur = draft
+                                        val liveIdx = cur.checklistRows.indexOfFirst { it.key == rowKey }
+                                        if (liveIdx == -1) return
+                                        val target = cur.checklistRows[liveIdx].item
+                                        val nextChecked = !target.isChecked
+                                        val updatedRows = cur.checklistRows.mapIndexed { i, r ->
+                                            if (i == liveIdx) r.copy(item = r.item.copy(isChecked = nextChecked)) else r
+                                        }
+                                        val stepId = TaskDetailDraft.uniqueRawId(cur.checklistRows, liveIdx)
+                                        if (stepId != null && !cur.checklistFullArrayDirty) {
+                                            commitImmediatePatch(
+                                                checklistChangesToSave = listOf(TodoChecklistChange.SetChecked(stepId, nextChecked)),
+                                            ) { live ->
+                                                live.copy(
                                                     checklistRows = updatedRows,
                                                     pendingChecklistChanges = emptyList(),
-                                                    checklistFullArrayDirty = true,
+                                                    checklistFullArrayDirty = false,
+                                                )
+                                            }
+                                        } else {
+                                            val nextItems = updatedRows.map { it.item }
+                                            commitImmediatePatch(
+                                                checklistPatch = OptionalPatch.Set(nextItems),
+                                            ) { live ->
+                                                live.copy(
+                                                    checklistRows = updatedRows,
+                                                    pendingChecklistChanges = emptyList(),
+                                                    checklistFullArrayDirty = false,
+                                                    checklistBaseItems = nextItems,
                                                 )
                                             }
                                         }
@@ -730,14 +1048,18 @@ fun TaskDetailSheet(
                                         if (index > 0) {
                                             add(
                                                 CustomAccessibilityAction("上移步骤") {
-                                                    swapStepAtomically(rowKey, -1)
+                                                    val moved = swapStepAtomically(rowKey, -1)
+                                                    if (moved) commitPendingChecklistOrder()
+                                                    moved
                                                 },
                                             )
                                         }
                                         if (index < checklistRows.lastIndex) {
                                             add(
                                                 CustomAccessibilityAction("下移步骤") {
-                                                    swapStepAtomically(rowKey, +1)
+                                                    val moved = swapStepAtomically(rowKey, +1)
+                                                    if (moved) commitPendingChecklistOrder()
+                                                    moved
                                                 },
                                             )
                                         }
@@ -763,6 +1085,7 @@ fun TaskDetailSheet(
                                                 rowKey = rowKey,
                                                 currentKeys = currentKeysProvider,
                                                 onSwap = ::swapStepAtomically,
+                                                onDragEnd = ::commitPendingChecklistOrder,
                                             )
                                             .clickable(enabled = !isDragging) { toggleStep() }
                                             .padding(horizontal = 4.dp, vertical = 4.dp),
@@ -779,6 +1102,7 @@ fun TaskDetailSheet(
                                                         rowKey = rowKey,
                                                         currentKeys = currentKeysProvider,
                                                         onSwap = ::swapStepAtomically,
+                                                        onDragEnd = ::commitPendingChecklistOrder,
                                                     ),
                                                 contentAlignment = Alignment.Center,
                                             ) {
@@ -824,22 +1148,31 @@ fun TaskDetailSheet(
                                         )
                                         IconButton(
                                             onClick = {
-                                                updateDraft { cur ->
-                                                    val liveIdx = cur.checklistRows.indexOfFirst { it.key == rowKey }
-                                                    if (liveIdx == -1) return@updateDraft cur
-                                                    val stepId = TaskDetailDraft.uniqueRawId(cur.checklistRows, liveIdx)
-                                                    val remaining = cur.checklistRows.filterIndexed { i, _ -> i != liveIdx }
-                                                    if (stepId != null && !cur.checklistFullArrayDirty) {
-                                                        cur.copy(
-                                                            checklistRows = remaining,
-                                                            pendingChecklistChanges = cur.pendingChecklistChanges +
-                                                                TodoChecklistChange.Removed(stepId),
-                                                        )
-                                                    } else {
-                                                        cur.copy(
+                                                val cur = draft
+                                                val liveIdx = cur.checklistRows.indexOfFirst { it.key == rowKey }
+                                                if (liveIdx == -1) return@IconButton
+                                                val stepId = TaskDetailDraft.uniqueRawId(cur.checklistRows, liveIdx)
+                                                val remaining = cur.checklistRows.filterIndexed { i, _ -> i != liveIdx }
+                                                if (stepId != null && !cur.checklistFullArrayDirty) {
+                                                    commitImmediatePatch(
+                                                        checklistChangesToSave = listOf(TodoChecklistChange.Removed(stepId)),
+                                                    ) { live ->
+                                                        live.copy(
                                                             checklistRows = remaining,
                                                             pendingChecklistChanges = emptyList(),
-                                                            checklistFullArrayDirty = true,
+                                                            checklistFullArrayDirty = false,
+                                                        )
+                                                    }
+                                                } else {
+                                                    val nextItems = remaining.map { it.item }
+                                                    commitImmediatePatch(
+                                                        checklistPatch = OptionalPatch.Set(nextItems),
+                                                    ) { live ->
+                                                        live.copy(
+                                                            checklistRows = remaining,
+                                                            pendingChecklistChanges = emptyList(),
+                                                            checklistFullArrayDirty = false,
+                                                            checklistBaseItems = nextItems,
                                                         )
                                                     }
                                                 }
@@ -909,11 +1242,9 @@ fun TaskDetailSheet(
                     FilterChip(
                         selected = selectedDueDate == todayKey,
                         onClick = {
-                            updateDraft {
-                                it.copy(
-                                    selectedDueDate = if (it.selectedDueDate == todayKey) null else todayKey,
-                                    dueDateDirty = true,
-                                )
+                            val nextDue = if (selectedDueDate == todayKey) null else todayKey
+                            commitImmediatePatch(dueDatePatch = OptionalPatch.Set(nextDue)) {
+                                it.copy(selectedDueDate = nextDue, dueDateDirty = false)
                             }
                         },
                         label = { Text("今天") },
@@ -921,11 +1252,9 @@ fun TaskDetailSheet(
                     FilterChip(
                         selected = selectedDueDate == tomorrowKey,
                         onClick = {
-                            updateDraft {
-                                it.copy(
-                                    selectedDueDate = if (it.selectedDueDate == tomorrowKey) null else tomorrowKey,
-                                    dueDateDirty = true,
-                                )
+                            val nextDue = if (selectedDueDate == tomorrowKey) null else tomorrowKey
+                            commitImmediatePatch(dueDatePatch = OptionalPatch.Set(nextDue)) {
+                                it.copy(selectedDueDate = nextDue, dueDateDirty = false)
                             }
                         },
                         label = { Text("明天") },
@@ -933,11 +1262,9 @@ fun TaskDetailSheet(
                     FilterChip(
                         selected = selectedDueDate == nextMondayKey,
                         onClick = {
-                            updateDraft {
-                                it.copy(
-                                    selectedDueDate = if (it.selectedDueDate == nextMondayKey) null else nextMondayKey,
-                                    dueDateDirty = true,
-                                )
+                            val nextDue = if (selectedDueDate == nextMondayKey) null else nextMondayKey
+                            commitImmediatePatch(dueDatePatch = OptionalPatch.Set(nextDue)) {
+                                it.copy(selectedDueDate = nextDue, dueDateDirty = false)
                             }
                         },
                         label = { Text("下周") },
@@ -957,7 +1284,9 @@ fun TaskDetailSheet(
                     FilterChip(
                         selected = selectedDueDate == null,
                         onClick = {
-                            updateDraft { it.copy(selectedDueDate = null, dueDateDirty = true) }
+                            commitImmediatePatch(dueDatePatch = OptionalPatch.Set(null)) {
+                                it.copy(selectedDueDate = null, dueDateDirty = false)
+                            }
                         },
                         label = { Text("无截止") },
                     )
@@ -978,11 +1307,9 @@ fun TaskDetailSheet(
                 FilterChip(
                     selected = isInMyDay,
                     onClick = {
-                        updateDraft {
-                            it.copy(
-                                myDayDate = if (it.myDayDate == todayKey) null else todayKey,
-                                myDayDirty = true,
-                            )
+                        val nextMyDay = if (myDayDate == todayKey) null else todayKey
+                        commitImmediatePatch(myDayPatch = OptionalPatch.Set(nextMyDay)) {
+                            it.copy(myDayDate = nextMyDay, myDayDirty = false)
                         }
                     },
                     label = { Text(if (isInMyDay) "已加入我的一天" else "加入我的一天") },
@@ -1025,11 +1352,14 @@ fun TaskDetailSheet(
                         onClick = {
                             ensureNotificationPermissionIfNeeded()
                             val next = TodoDateUtils.encodeLocalReminderDateTime(ZonedDateTime.now().plusHours(1))
-                            updateDraft {
+                            commitImmediatePatch(
+                                reminderDatePatch = OptionalPatch.Set(next),
+                                reminderOnPatch = OptionalPatch.Set(true),
+                            ) {
                                 it.copy(
                                     reminderDateTime = next,
                                     isReminderOn = true,
-                                    reminderDirty = true,
+                                    reminderDirty = false,
                                 )
                             }
                         },
@@ -1041,11 +1371,14 @@ fun TaskDetailSheet(
                             ensureNotificationPermissionIfNeeded()
                             val preset = TodoDateUtils.nextReminderEveningPreset(ZonedDateTime.now())
                             val next = TodoDateUtils.encodeLocalReminderDateTime(preset)
-                            updateDraft {
+                            commitImmediatePatch(
+                                reminderDatePatch = OptionalPatch.Set(next),
+                                reminderOnPatch = OptionalPatch.Set(true),
+                            ) {
                                 it.copy(
                                     reminderDateTime = next,
                                     isReminderOn = true,
-                                    reminderDirty = true,
+                                    reminderDirty = false,
                                 )
                             }
                         },
@@ -1059,11 +1392,14 @@ fun TaskDetailSheet(
                                 .atTime(LocalTime.of(9, 0))
                                 .atZone(ZoneId.systemDefault())
                             val next = TodoDateUtils.encodeLocalReminderDateTime(tomorrowMorning)
-                            updateDraft {
+                            commitImmediatePatch(
+                                reminderDatePatch = OptionalPatch.Set(next),
+                                reminderOnPatch = OptionalPatch.Set(true),
+                            ) {
                                 it.copy(
                                     reminderDateTime = next,
                                     isReminderOn = true,
-                                    reminderDirty = true,
+                                    reminderDirty = false,
                                 )
                             }
                         },
@@ -1081,11 +1417,14 @@ fun TaskDetailSheet(
                         FilterChip(
                             selected = false,
                             onClick = {
-                                updateDraft {
+                                commitImmediatePatch(
+                                    reminderDatePatch = OptionalPatch.Set(null),
+                                    reminderOnPatch = OptionalPatch.Set(false),
+                                ) {
                                     it.copy(
                                         reminderDateTime = null,
                                         isReminderOn = false,
-                                        reminderDirty = true,
+                                        reminderDirty = false,
                                     )
                                 }
                             },
@@ -1143,16 +1482,24 @@ fun TaskDetailSheet(
                                     preset = preset,
                                     baseDateKey = selectedDueDate,
                                 )
-                                updateDraft {
+                                val nextDue = if (nextRecurrence != null && selectedDueDate == null) {
+                                    todayKey
+                                } else {
+                                    selectedDueDate
+                                }
+                                commitImmediatePatch(
+                                    dueDatePatch = if (nextRecurrence != null && selectedDueDate == null) {
+                                        OptionalPatch.Set(todayKey)
+                                    } else {
+                                        OptionalPatch.Unchanged
+                                    },
+                                    recurrencePatch = OptionalPatch.Set(nextRecurrence),
+                                ) {
                                     it.copy(
                                         recurrence = nextRecurrence,
-                                        selectedDueDate = if (nextRecurrence != null && it.selectedDueDate == null) {
-                                            todayKey
-                                        } else {
-                                            it.selectedDueDate
-                                        },
-                                        dueDateDirty = it.dueDateDirty || (nextRecurrence != null && it.selectedDueDate == null),
-                                        recurrenceDirty = true,
+                                        selectedDueDate = nextDue,
+                                        dueDateDirty = false,
+                                        recurrenceDirty = false,
                                     )
                                 }
                             },
@@ -1358,15 +1705,24 @@ fun TaskDetailSheet(
                                             baseDateKey = effectiveDue,
                                             existing = recurrence,
                                         )
-                                        updateDraft {
+                                        val ok = commitImmediatePatch(
+                                            dueDatePatch = if (selectedDueDate == null) {
+                                                OptionalPatch.Set(effectiveDue)
+                                            } else {
+                                                OptionalPatch.Unchanged
+                                            },
+                                            recurrencePatch = OptionalPatch.Set(built),
+                                        ) {
                                             it.copy(
                                                 recurrence = built,
                                                 selectedDueDate = it.selectedDueDate ?: effectiveDue,
-                                                dueDateDirty = it.dueDateDirty || it.selectedDueDate == null,
-                                                recurrenceDirty = true,
+                                                dueDateDirty = false,
+                                                recurrenceDirty = false,
                                             )
                                         }
-                                        showCustomRecurrenceEditor = false
+                                        if (ok) {
+                                            showCustomRecurrenceEditor = false
+                                        }
                                     },
                                 ) {
                                     Text("应用规则")
@@ -1390,13 +1746,21 @@ fun TaskDetailSheet(
                     ) {
                         FilterChip(
                             selected = selectedListId == null,
-                            onClick = { updateDraft { it.copy(selectedListId = null, listDirty = true) } },
+                            onClick = {
+                                commitImmediatePatch(listPatch = OptionalPatch.Set(null)) {
+                                    it.copy(selectedListId = null, listDirty = false)
+                                }
+                            },
                             label = { Text("收集箱") },
                         )
                         lists.forEach { list ->
                             FilterChip(
                                 selected = selectedListId == list.id,
-                                onClick = { updateDraft { it.copy(selectedListId = list.id, listDirty = true) } },
+                                onClick = {
+                                    commitImmediatePatch(listPatch = OptionalPatch.Set(list.id)) {
+                                        it.copy(selectedListId = list.id, listDirty = false)
+                                    }
+                                },
                                 label = { Text(list.value.title) },
                             )
                         }
@@ -1426,7 +1790,9 @@ fun TaskDetailSheet(
                             val key = TodoTagHelper.tagKey(tag)
                             EditableTagChip(tag) {
                                 val next = tags.filter { TodoTagHelper.tagKey(it) != key }
-                                updateDraft { it.copy(tags = next, tagsDirty = true) }
+                                commitImmediatePatch(tagsPatch = OptionalPatch.Set(next)) {
+                                    it.copy(tags = next, tagsDirty = false)
+                                }
                             }
                         }
                     }
@@ -1439,14 +1805,16 @@ fun TaskDetailSheet(
                         val merged = TodoTagHelper.mergeNewTag(tags, raw)
                         if (merged.error != null) {
                             saveError = merged.error
-                        } else {
-                            updateDraft {
+                        } else if (merged.next != tags) {
+                            commitImmediatePatch(tagsPatch = OptionalPatch.Set(merged.next)) {
                                 it.copy(
                                     tags = merged.next,
                                     newTagText = if (fromSuggestion) it.newTagText else "",
-                                    tagsDirty = it.tagsDirty || merged.next != tags,
+                                    tagsDirty = false,
                                 )
                             }
+                        } else if (!fromSuggestion) {
+                            updateDraft { it.copy(newTagText = "") }
                         }
                     }
                 }
@@ -1534,7 +1902,15 @@ fun TaskDetailSheet(
                 label = { Text("备注") },
                 minLines = 3,
                 maxLines = 6,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focusState ->
+                        isNoteFocused = focusState.isFocused
+                        if (hadNoteFocus && !focusState.isFocused) {
+                            flushNote()
+                        }
+                        hadNoteFocus = focusState.isFocused
+                    },
             )
 
             if (attachments.isNotEmpty() || (attachmentManager != null && canUploadAttachments)) {
@@ -1770,218 +2146,12 @@ fun TaskDetailSheet(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            if (!saveError.isNullOrBlank()) {
-                Text(
-                    text = saveError!!,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            Row(
+            Text(
+                text = "修改将自动保存",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = ::dismissAndClear) {
-                    Text("取消")
-                }
-                Spacer(Modifier.size(8.dp))
-                Button(
-                    onClick = {
-                        if (stepTooLong) {
-                            saveError = "步骤最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符"
-                            return@Button
-                        }
-                        val pendingAddedStep = if (trimmedStep.isNotEmpty()) {
-                            TodoChecklistItem(
-                                id = UUID.randomUUID().toString().lowercase(),
-                                displayName = trimmedStep,
-                                isChecked = false,
-                            )
-                        } else {
-                            null
-                        }
-                        val effectiveChecklist = if (pendingAddedStep != null) {
-                            checklistItems + pendingAddedStep
-                        } else {
-                            checklistItems
-                        }
-                        val effectiveChecklistChanges = when {
-                            draft.checklistFullArrayDirty -> emptyList()
-                            pendingAddedStep != null -> draft.pendingChecklistChanges + TodoChecklistChange.Added(pendingAddedStep)
-                            else -> draft.pendingChecklistChanges
-                        }
-                        val checklistDirtyOrPendingStep = draft.checklistDirty || pendingAddedStep != null
-
-                        val titlePatch = if (draft.titleDirty && trimmedTitle != task.value.title.trim()) {
-                            trimmedTitle
-                        } else {
-                            null
-                        }
-                        val completedPatch = if (draft.completedDirty && completed != task.value.isCompleted) {
-                            completed
-                        } else {
-                            null
-                        }
-                        val importantPatch = if (draft.importantDirty && important != task.value.isImportant) {
-                            important
-                        } else {
-                            null
-                        }
-                        val listPatch = if (draft.listDirty && selectedListId != task.value.listId) {
-                            OptionalPatch.Set(selectedListId)
-                        } else {
-                            OptionalPatch.Unchanged
-                        }
-                        val dueDatePatch = if (draft.dueDateDirty && selectedDueDate != task.value.dueDateKey) {
-                            OptionalPatch.Set(selectedDueDate)
-                        } else {
-                            OptionalPatch.Unchanged
-                        }
-                        val reminderTimeChanged = reminderDateTime != task.value.reminderDateTime
-                        val reminderOnChanged = isReminderOn != task.value.isReminderOn
-                        val reminderDatePatch = if (draft.reminderDirty && reminderTimeChanged) {
-                            OptionalPatch.Set(reminderDateTime)
-                        } else {
-                            OptionalPatch.Unchanged
-                        }
-                        val reminderOnPatch = if (draft.reminderDirty && reminderOnChanged) {
-                            OptionalPatch.Set(isReminderOn)
-                        } else {
-                            OptionalPatch.Unchanged
-                        }
-                        val recurrencePatch = if (draft.recurrenceDirty && recurrence != task.value.recurrence) {
-                            OptionalPatch.Set(recurrence)
-                        } else {
-                            OptionalPatch.Unchanged
-                        }
-                        val myDayPatch = if (draft.myDayDirty && myDayDate != task.value.myDayDate) {
-                            OptionalPatch.Set(myDayDate)
-                        } else {
-                            OptionalPatch.Unchanged
-                        }
-                        val serverTags = TodoTagHelper.readTaskTags(task.value.tags)
-                        val pendingTagRaw = newTagText.trim()
-                        val effectiveTags: List<String>
-                        val tagsDirtyOrPending: Boolean
-                        if (pendingTagRaw.isNotEmpty()) {
-                            if (pendingTagRaw.contains('\u0000') || TodoTagHelper.hasUnpairedSurrogate(pendingTagRaw)) {
-                                saveError = "标签包含无效字符"
-                                return@Button
-                            }
-                            val mergeResult = TodoTagHelper.mergeNewTag(tags, pendingTagRaw)
-                            if (mergeResult.error != null) {
-                                saveError = mergeResult.error
-                                return@Button
-                            }
-                            effectiveTags = mergeResult.next
-                            tagsDirtyOrPending = draft.tagsDirty || effectiveTags != tags
-                        } else {
-                            effectiveTags = tags
-                            tagsDirtyOrPending = draft.tagsDirty
-                        }
-                        val tagsPatch = if (tagsDirtyOrPending && effectiveTags != serverTags) {
-                            OptionalPatch.Set(effectiveTags)
-                        } else {
-                            OptionalPatch.Unchanged
-                        }
-                        val serverNote = TodoJson.extractPlainTextNote(task.value.body)
-                        val notePatch = if (draft.noteDirty && noteText != serverNote) {
-                            OptionalPatch.Set(noteText)
-                        } else {
-                            OptionalPatch.Unchanged
-                        }
-                        val checklistPatch = if (
-                            draft.checklistFullArrayDirty &&
-                            checklistDirtyOrPendingStep &&
-                            effectiveChecklist != task.value.checklistItems
-                        ) {
-                            OptionalPatch.Set(effectiveChecklist)
-                        } else {
-                            OptionalPatch.Unchanged
-                        }
-                        val checklistChangesToSave = if (!draft.checklistFullArrayDirty) {
-                            effectiveChecklistChanges
-                        } else {
-                            emptyList()
-                        }
-
-                        if (
-                            titlePatch == null &&
-                            completedPatch == null &&
-                            importantPatch == null &&
-                            listPatch is OptionalPatch.Unchanged &&
-                            dueDatePatch is OptionalPatch.Unchanged &&
-                            reminderDatePatch is OptionalPatch.Unchanged &&
-                            reminderOnPatch is OptionalPatch.Unchanged &&
-                            recurrencePatch is OptionalPatch.Unchanged &&
-                            myDayPatch is OptionalPatch.Unchanged &&
-                            tagsPatch is OptionalPatch.Unchanged &&
-                            notePatch is OptionalPatch.Unchanged &&
-                            checklistPatch is OptionalPatch.Unchanged &&
-                            checklistChangesToSave.isEmpty()
-                        ) {
-                            dismissAndClear()
-                        } else {
-                            val error = onSave(
-                                titlePatch,
-                                completedPatch,
-                                importantPatch,
-                                listPatch,
-                                dueDatePatch,
-                                reminderDatePatch,
-                                reminderOnPatch,
-                                recurrencePatch,
-                                myDayPatch,
-                                tagsPatch,
-                                notePatch,
-                                checklistPatch,
-                                checklistChangesToSave,
-                            )
-                            if (error != null) {
-                                if (pendingAddedStep != null || pendingTagRaw.isNotEmpty()) {
-                                    updateDraft(clearError = false) {
-                                        val nextRows = if (pendingAddedStep != null) {
-                                            it.checklistRows + ChecklistDraftRow(
-                                                key = pendingAddedStep.id!!,
-                                                item = pendingAddedStep,
-                                            )
-                                        } else {
-                                            it.checklistRows
-                                        }
-                                        val nextChanges = if (pendingAddedStep != null && !it.checklistFullArrayDirty) {
-                                            it.pendingChecklistChanges + TodoChecklistChange.Added(pendingAddedStep)
-                                        } else {
-                                            it.pendingChecklistChanges
-                                        }
-                                        it.copy(
-                                            checklistRows = nextRows,
-                                            pendingChecklistChanges = nextChanges,
-                                            newStepText = if (pendingAddedStep != null) "" else it.newStepText,
-                                            tags = if (pendingTagRaw.isNotEmpty()) effectiveTags else it.tags,
-                                            newTagText = if (pendingTagRaw.isNotEmpty()) "" else it.newTagText,
-                                            tagsDirty = it.tagsDirty || effectiveTags != it.tags,
-                                        )
-                                    }
-                                }
-                                saveError = error
-                            } else {
-                                TaskDetailDraftStore.remove(draftKey)
-                            }
-                        }
-                    },
-                    enabled = trimmedTitle.isNotEmpty() && !titleTooLong,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                    ),
-                ) {
-                    Text("保存")
-                }
-            }
+            )
             Spacer(Modifier.height(4.dp))
         }
     }
@@ -1996,7 +2166,9 @@ fun TaskDetailSheet(
                 TextButton(
                     onClick = {
                         val nextDate = datePickerState.selectedDateMillis?.let(TodoDateUtils::epochMillisToDateKey)
-                        updateDraft { it.copy(selectedDueDate = nextDate, dueDateDirty = true) }
+                        commitImmediatePatch(dueDatePatch = OptionalPatch.Set(nextDate)) {
+                            it.copy(selectedDueDate = nextDate, dueDateDirty = false)
+                        }
                         showDatePicker = false
                     },
                 ) {
@@ -2100,11 +2272,14 @@ fun TaskDetailSheet(
                             .atTime(LocalTime.of(timePickerState.hour, timePickerState.minute))
                             .atZone(ZoneId.systemDefault())
                         val encoded = TodoDateUtils.encodeLocalReminderDateTime(zoned)
-                        updateDraft {
+                        commitImmediatePatch(
+                            reminderDatePatch = OptionalPatch.Set(encoded),
+                            reminderOnPatch = OptionalPatch.Set(true),
+                        ) {
                             it.copy(
                                 reminderDateTime = encoded,
                                 isReminderOn = true,
-                                reminderDirty = true,
+                                reminderDirty = false,
                             )
                         }
                         showReminderTimePicker = false

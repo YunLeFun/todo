@@ -923,6 +923,192 @@ nonisolated final class SharedListsTests: XCTestCase {
         XCTAssertTrue(result.downgradeSummaryLines.contains { $0.contains("20,000") })
         XCTAssertTrue(result.downgradeSummaryLines.contains { $0.contains("附件") })
     }
+
+    @MainActor
+    func testRecoverableSharedDraftPreservesMetadataMembershipScopeAndUnrelatedMutations() async throws {
+        let api = MockSharedListApiClient()
+        let baseDue = SharedTaskDueDate(dateTime: "2026-12-30T16:30:00", timeZone: "Asia/Shanghai")
+        let initialTask = SharedTaskRecord(
+            id: "task-1",
+            version: 2,
+            value: SharedTaskValue(
+                title: "原始标题",
+                status: "inProgress",
+                importance: "normal",
+                body: SharedTaskBody(content: "原始备注", contentType: "text"),
+                dueDateTime: baseDue
+            ),
+            createdByUid: "u1",
+            updatedByUid: "u1",
+            completedByUid: nil,
+            completedAt: nil,
+            createdAt: "2026-12-20T00:00:00Z",
+            updatedAt: "2026-12-20T00:00:00Z",
+            deletedAt: nil
+        )
+        let listV1 = SharedListSummary(
+            id: "list-1",
+            title: "团队",
+            ownerUid: "u1",
+            role: .owner,
+            membershipInstanceId: "m-1",
+            listRevision: "2",
+            activeTaskCount: 1,
+            completedTaskCount: 0,
+            memberCount: 1,
+            membersPreview: [],
+            updatedAt: "2026-12-20T00:00:00Z"
+        )
+        api.listsToReturn = [listV1]
+        api.snapshotHandler = { _, _ in
+            .updated(
+                snapshot: SharedListSnapshot(
+                    list: SharedListHeader(
+                        id: "list-1",
+                        title: "团队",
+                        ownerUid: "u1",
+                        role: .owner,
+                        membershipInstanceId: "m-1",
+                        listRevision: "2",
+                        updatedAt: "2026-12-20T00:00:00Z"
+                    ),
+                    members: [],
+                    tasks: [initialTask]
+                ),
+                etag: "2"
+            )
+        }
+        api.mutateHandler = { _, _, taskId, _, expectedVersion, value in
+            if let value {
+                return SharedMutationOutcome(
+                    task: SharedTaskRecord(
+                        id: taskId,
+                        version: expectedVersion + 1,
+                        value: value,
+                        createdByUid: "u1",
+                        updatedByUid: "u1",
+                        completedByUid: nil,
+                        completedAt: nil,
+                        createdAt: "2026-12-20T00:00:00Z",
+                        updatedAt: "2026-12-21T00:00:00Z",
+                        deletedAt: nil
+                    ),
+                    listRevision: "3"
+                )
+            }
+            return SharedMutationOutcome(task: nil, listRevision: "6")
+        }
+
+        let store = SharedListsStore(apiClient: api)
+        store.setSession(uid: "u1", sessionId: "s1", displayName: "Owner")
+        await store.refreshInventory()
+        await store.refreshSnapshot(listId: "list-1", force: true)
+
+        let draftValue = SharedTaskValue(
+            title: "原始标题",
+            status: "inProgress",
+            importance: "normal",
+            body: SharedTaskBody(content: "未保存备注", contentType: "text"),
+            dueDateTime: baseDue
+        )
+        store.reportBackgroundSaveFailure(
+            listId: "list-1",
+            taskId: "task-1",
+            draft: draftValue,
+            expectedVersion: 2,
+            membershipInstanceId: "m-1",
+            originalStatus: "inProgress",
+            didEditStatus: false,
+            originalDueDateTime: baseDue,
+            didEditDueDate: false,
+            isConflict: true,
+            message: nil,
+            expectedUid: "u1",
+            expectedSessionId: "s1"
+        )
+
+        let recovered = try XCTUnwrap(store.recoverableDraft(listId: "list-1", taskId: "task-1"))
+        XCTAssertEqual(recovered.expectedVersion, 2)
+        XCTAssertEqual(recovered.membershipInstanceId, "m-1")
+        XCTAssertEqual(recovered.originalStatus, "inProgress")
+        XCTAssertFalse(recovered.didEditStatus)
+        XCTAssertEqual(recovered.originalDueDateTime, baseDue)
+        XCTAssertFalse(recovered.didEditDueDate)
+        XCTAssertTrue(recovered.isConflict)
+        XCTAssertNil(store.lastErrorMessage)
+
+        // Unrelated mutation on the same task must NOT wipe the recoverable draft.
+        _ = try await store.mutateTask(
+            listId: "list-1",
+            taskId: "task-1",
+            expectedVersion: 2,
+            value: SharedTaskValue(title: "原始标题", status: "inProgress", importance: "high")
+        )
+        XCTAssertNotNil(store.recoverableDraft(listId: "list-1", taskId: "task-1"))
+
+        // Membership change invalidates recoverable drafts from previous membership.
+        api.listsToReturn = [
+            SharedListSummary(
+                id: "list-1",
+                title: "团队",
+                ownerUid: "u1",
+                role: .owner,
+                membershipInstanceId: "m-2",
+                listRevision: "5",
+                activeTaskCount: 1,
+                completedTaskCount: 0,
+                memberCount: 1,
+                membersPreview: [],
+                updatedAt: "2026-12-22T00:00:00Z"
+            ),
+        ]
+        await store.refreshInventory()
+        XCTAssertNil(store.recoverableDraft(listId: "list-1", taskId: "task-1"))
+
+        // Re-seed draft under m-2 and verify deleting the task clears it.
+        api.snapshotHandler = { _, _ in
+            .updated(
+                snapshot: SharedListSnapshot(
+                    list: SharedListHeader(
+                        id: "list-1",
+                        title: "团队",
+                        ownerUid: "u1",
+                        role: .owner,
+                        membershipInstanceId: "m-2",
+                        listRevision: "5",
+                        updatedAt: "2026-12-22T00:00:00Z"
+                    ),
+                    members: [],
+                    tasks: [initialTask]
+                ),
+                etag: "5"
+            )
+        }
+        await store.refreshSnapshot(listId: "list-1", force: true)
+        store.reportBackgroundSaveFailure(
+            listId: "list-1",
+            taskId: "task-1",
+            draft: draftValue,
+            expectedVersion: 2,
+            membershipInstanceId: "m-2",
+            originalStatus: "inProgress",
+            didEditStatus: false,
+            originalDueDateTime: baseDue,
+            didEditDueDate: false,
+            isConflict: false,
+            message: "保存失败",
+            expectedUid: "u1",
+            expectedSessionId: "s1"
+        )
+        XCTAssertNotNil(store.recoverableDraft(listId: "list-1", taskId: "task-1"))
+        _ = try await store.mutateTask(
+            listId: "list-1",
+            taskId: "task-1",
+            expectedVersion: 2,
+            value: nil
+        )
+        XCTAssertNil(store.recoverableDraft(listId: "list-1", taskId: "task-1"))
+    }
 }
 
 nonisolated private final class StubURLProtocol: URLProtocol, @unchecked Sendable {

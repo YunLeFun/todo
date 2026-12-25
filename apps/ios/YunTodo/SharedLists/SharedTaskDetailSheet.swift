@@ -10,6 +10,25 @@ struct SharedTaskDetailSheet: View {
 
     @Environment(\.dismiss) private var dismiss
 
+    private enum FocusField: Hashable {
+        case title
+        case note
+        case step(String)
+    }
+
+    private struct AutoSaveLoopResult {
+        let succeeded: Bool
+        let savedVersion: Int?
+        let savedRevision: Int?
+    }
+
+    private enum FailedOperation {
+        case save
+        case delete
+    }
+
+    @FocusState private var focusedField: FocusField?
+
     @State private var title: String
     @State private var isCompleted: Bool
     @State private var originalStatus: String
@@ -30,25 +49,26 @@ struct SharedTaskDetailSheet: View {
     @State private var newLinkUrl: String = ""
     @State private var newLinkLabel: String = ""
 
+    @State private var capturedUid: String?
+    @State private var capturedSessionId: String?
+    @State private var capturedMembershipInstanceId: String?
     @State private var draftBaseVersion: Int
+    @State private var draftRevision: Int = 0
     @State private var isDirty: Bool = false
     @State private var isSaving: Bool = false
+    @State private var isClosing: Bool = false
+    @State private var hasPendingSave: Bool = false
+    @State private var pendingFinalIncludeTag: Bool = false
+    @State private var pendingShowValidationError: Bool = false
+    @State private var didCompleteFinalFlush: Bool = false
+    @State private var didSaveOnce: Bool = false
+    @State private var didDelete: Bool = false
+    @State private var isSyncingFromTask: Bool = false
+    @State private var debounceTask: Task<Void, Never>?
+    @State private var saveLoopTask: Task<AutoSaveLoopResult, Never>?
     @State private var isConfirmingDelete: Bool = false
+    @State private var failedOperation: FailedOperation = .save
     @State private var errorMessage: String?
-
-    private struct DraftValues: Equatable {
-        let title: String
-        let isCompleted: Bool
-        let importance: String
-        let dueDateKey: String?
-        let assigneeUid: String
-        let tags: [String]
-        let newTagText: String
-        let tagsDirty: Bool
-        let noteText: String
-        let checklistItems: [SharedChecklistItem]
-        let linkedResources: [SharedLinkedResource]
-    }
 
     init(
         listId: String,
@@ -65,12 +85,15 @@ struct SharedTaskDetailSheet: View {
         self.availableTags = availableTags
         self.onDeleted = onDeleted
 
-        let val = initialTask.value
+        let recovered = store.recoverableDraft(listId: listId, taskId: initialTask.id)
+        let val = recovered?.value ?? initialTask.value
         _title = State(initialValue: val?.title ?? "")
         _isCompleted = State(initialValue: val?.isCompleted ?? false)
-        _originalStatus = State(initialValue: val?.status ?? "notStarted")
+        _originalStatus = State(initialValue: recovered?.originalStatus ?? val?.status ?? "notStarted")
+        _didEditStatus = State(initialValue: recovered?.didEditStatus ?? false)
         _importance = State(initialValue: val?.importance ?? "normal")
-        _originalDueDateTime = State(initialValue: val?.dueDateTime)
+        _originalDueDateTime = State(initialValue: recovered?.originalDueDateTime ?? val?.dueDateTime)
+        _didEditDueDate = State(initialValue: recovered?.didEditDueDate ?? false)
         if let dueKey = val?.dueDateKey, let parsed = Self.parseDateKey(dueKey) {
             _hasDueDate = State(initialValue: true)
             _dueDate = State(initialValue: parsed)
@@ -80,10 +103,17 @@ struct SharedTaskDetailSheet: View {
         }
         _assigneeUid = State(initialValue: val?.assigneeUid ?? "")
         _tags = State(initialValue: TodoTagHelper.readTaskTags(val?.tags ?? []))
+        _tagsDirty = State(initialValue: recovered != nil && val?.tags != nil)
         _noteText = State(initialValue: val?.body?.content ?? "")
         _checklistItems = State(initialValue: val?.checklistItems ?? [])
         _linkedResources = State(initialValue: val?.linkedResources ?? [])
-        _draftBaseVersion = State(initialValue: initialTask.version)
+        _draftBaseVersion = State(initialValue: recovered?.expectedVersion ?? initialTask.version)
+        _capturedUid = State(initialValue: store.activeUid)
+        _capturedSessionId = State(initialValue: store.activeSessionId)
+        _capturedMembershipInstanceId = State(initialValue: recovered?.membershipInstanceId ?? snapshot.list.membershipInstanceId)
+        _isDirty = State(initialValue: recovered != nil)
+        let hasMatchingConflict = store.conflictState?.listId == listId && store.conflictState?.taskId == initialTask.id
+        _errorMessage = State(initialValue: (recovered != nil && !hasMatchingConflict && recovered?.isConflict != true) ? "上次保存失败，已恢复未保存草稿，可重试" : nil)
     }
 
     var body: some View {
@@ -108,6 +138,7 @@ struct SharedTaskDetailSheet: View {
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 10) {
                                 Button("采用最新版本") {
+                                    store.clearRecoverableDraft(listId: listId, taskId: initialTask.id)
                                     if let serverTask = activeConflict.serverTask {
                                         syncFromTask(serverTask)
                                     }
@@ -121,13 +152,43 @@ struct SharedTaskDetailSheet: View {
                                         draftBaseVersion = serverTask.version
                                     }
                                     store.clearConflict()
-                                    Task { await saveChanges() }
+                                    scheduleAutoSave(immediate: true, showValidationError: true)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
                             }
                         }
                         .padding(.vertical, 4)
+                    }
+                }
+
+                if let errorMessage, activeConflict == nil {
+                    Section {
+                        HStack(spacing: 8) {
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(TodoColors.overdueRed)
+                            Spacer()
+                            Button("重试") {
+                                if failedOperation == .delete {
+                                    Task { await deleteTask() }
+                                } else {
+                                    scheduleAutoSave(immediate: true, showValidationError: true)
+                                }
+                            }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.borderless)
+                            Button("放弃并关闭") {
+                                debounceTask?.cancel()
+                                debounceTask = nil
+                                store.clearRecoverableDraft(listId: listId, taskId: initialTask.id)
+                                didCompleteFinalFlush = true
+                                dismiss()
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .buttonStyle(.borderless)
+                        }
                     }
                 }
 
@@ -144,7 +205,7 @@ struct SharedTaskDetailSheet: View {
                         ) {
                             isCompleted.toggle()
                             didEditStatus = true
-                            isDirty = true
+                            markDirtyAndSave(immediate: true)
                             if isCompleted {
                                 TodoFeedbackEngine.shared.playTaskCompleted()
                             } else {
@@ -154,17 +215,26 @@ struct SharedTaskDetailSheet: View {
 
                         TextField("待办标题", text: Binding(
                             get: { title },
-                            set: { title = $0; isDirty = true }
+                            set: { next in
+                                guard !isSyncingFromTask else { return }
+                                title = next
+                                markDirtyAndSave(immediate: false)
+                            }
                         ), axis: .vertical)
                         .font(.headline)
                         .strikethrough(isCompleted)
                         .foregroundStyle(isCompleted ? .secondary : .primary)
+                        .focused($focusedField, equals: .title)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            if isDirty { scheduleAutoSave(immediate: true, showValidationError: true) }
+                        }
                         .padding(.vertical, 10)
 
                         Button {
                             TodoFeedbackEngine.shared.playLightTap()
                             importance = (importance == "high") ? "normal" : "high"
-                            isDirty = true
+                            markDirtyAndSave(immediate: true)
                         } label: {
                             Image(systemName: importance == "high" ? "star.fill" : "star")
                                 .font(.title3)
@@ -182,7 +252,11 @@ struct SharedTaskDetailSheet: View {
                 Section("协作与排期") {
                     Picker("指派成员", selection: Binding(
                         get: { assigneeUid },
-                        set: { assigneeUid = $0; isDirty = true }
+                        set: { next in
+                            guard !isSyncingFromTask, next != assigneeUid else { return }
+                            assigneeUid = next
+                            markDirtyAndSave(immediate: true)
+                        }
                     )) {
                         Text("未指派").tag("")
                         ForEach(activeMembers) { member in
@@ -191,7 +265,11 @@ struct SharedTaskDetailSheet: View {
                     }
                     Picker("重要程度", selection: Binding(
                         get: { importance },
-                        set: { importance = $0; isDirty = true }
+                        set: { next in
+                            guard !isSyncingFromTask, next != importance else { return }
+                            importance = next
+                            markDirtyAndSave(immediate: true)
+                        }
                     )) {
                         Text("低").tag("low")
                         Text("普通").tag("normal")
@@ -199,14 +277,24 @@ struct SharedTaskDetailSheet: View {
                     }
                     Toggle("设置截止日期", isOn: Binding(
                         get: { hasDueDate },
-                        set: { hasDueDate = $0; didEditDueDate = true; isDirty = true }
+                        set: { next in
+                            guard !isSyncingFromTask, next != hasDueDate else { return }
+                            hasDueDate = next
+                            didEditDueDate = true
+                            markDirtyAndSave(immediate: true)
+                        }
                     ))
                     if hasDueDate {
                         DatePicker(
                             "日期",
                             selection: Binding(
                                 get: { dueDate },
-                                set: { dueDate = $0; didEditDueDate = true; isDirty = true }
+                                set: { next in
+                                    guard !isSyncingFromTask else { return }
+                                    dueDate = next
+                                    didEditDueDate = true
+                                    markDirtyAndSave(immediate: true)
+                                }
                             ),
                             displayedComponents: .date
                         )
@@ -224,93 +312,11 @@ struct SharedTaskDetailSheet: View {
                 Section {
                     ForEach(checklistItems) { item in
                         let rowIndex = checklistItems.firstIndex(where: { $0.id == item.id })
-                        HStack(spacing: 8) {
-                            if checklistItems.count > 1 {
-                                Image(systemName: "line.3.horizontal")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                                    .accessibilityHidden(true)
-                            }
-
-                            Button {
-                                if let idx = checklistItems.firstIndex(where: { $0.id == item.id }) {
-                                    checklistItems[idx].isChecked.toggle()
-                                    isDirty = true
-                                }
-                            } label: {
-                                Image(systemName: item.isChecked ? "checkmark.square.fill" : "square")
-                                    .foregroundStyle(item.isChecked ? TodoColors.todayGreen : .secondary)
-                            }
-                            .buttonStyle(.plain)
-
-                            TextField("子步骤", text: Binding(
-                                get: {
-                                    checklistItems.first(where: { $0.id == item.id })?.displayName ?? item.displayName
-                                },
-                                set: { next in
-                                    if let idx = checklistItems.firstIndex(where: { $0.id == item.id }) {
-                                        checklistItems[idx].displayName = next
-                                        isDirty = true
-                                    }
-                                }
-                            ))
-                            .strikethrough(item.isChecked)
-
-                            Button(role: .destructive) {
-                                checklistItems.removeAll { $0.id == item.id }
-                                isDirty = true
-                            } label: {
-                                Image(systemName: "trash")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .accessibilityIdentifier("shared_checklist_row_\(item.id)")
-                        .accessibilityAction(named: "上移") {
-                            if let idx = checklistItems.firstIndex(where: { $0.id == item.id }), idx > 0 {
-                                checklistItems.swapAt(idx, idx - 1)
-                                isDirty = true
-                            }
-                        }
-                        .accessibilityAction(named: "下移") {
-                            if let idx = checklistItems.firstIndex(where: { $0.id == item.id }), idx < checklistItems.count - 1 {
-                                checklistItems.swapAt(idx, idx + 1)
-                                isDirty = true
-                            }
-                        }
-                        .contextMenu {
-                            if checklistItems.count > 1 {
-                                Button {
-                                    if let idx = checklistItems.firstIndex(where: { $0.id == item.id }), idx > 0 {
-                                        checklistItems.swapAt(idx, idx - 1)
-                                        isDirty = true
-                                    }
-                                } label: {
-                                    Label("上移", systemImage: "arrow.up")
-                                }
-                                .disabled((rowIndex ?? 0) <= 0)
-
-                                Button {
-                                    if let idx = checklistItems.firstIndex(where: { $0.id == item.id }), idx < checklistItems.count - 1 {
-                                        checklistItems.swapAt(idx, idx + 1)
-                                        isDirty = true
-                                    }
-                                } label: {
-                                    Label("下移", systemImage: "arrow.down")
-                                }
-                                .disabled((rowIndex ?? checklistItems.count - 1) >= checklistItems.count - 1)
-                            }
-                            Button(role: .destructive) {
-                                checklistItems.removeAll { $0.id == item.id }
-                                isDirty = true
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
-                        }
+                        checklistRowView(for: item, rowIndex: rowIndex)
                     }
                     .onMove { source, destination in
                         checklistItems.move(fromOffsets: source, toOffset: destination)
-                        isDirty = true
+                        markDirtyAndSave(immediate: true)
                     }
 
                     HStack {
@@ -335,8 +341,13 @@ struct SharedTaskDetailSheet: View {
                 Section("纯文本备注") {
                     TextEditor(text: Binding(
                         get: { noteText },
-                        set: { noteText = $0; isDirty = true }
+                        set: { next in
+                            guard !isSyncingFromTask else { return }
+                            noteText = next
+                            markDirtyAndSave(immediate: false)
+                        }
                     ))
+                    .focused($focusedField, equals: .note)
                     .frame(minHeight: 88)
                 }
 
@@ -359,7 +370,7 @@ struct SharedTaskDetailSheet: View {
                             }
                             Button(role: .destructive) {
                                 linkedResources.removeAll { $0.stableListId == link.stableListId }
-                                isDirty = true
+                                markDirtyAndSave(immediate: true)
                             } label: {
                                 Image(systemName: "trash")
                                     .foregroundStyle(.secondary)
@@ -407,50 +418,144 @@ struct SharedTaskDetailSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    if isSaving {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("保存中…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if didSaveOnce && !isDirty && errorMessage == nil && activeConflict == nil {
+                        Text("已保存")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isSaving ? "保存中…" : "保存") {
-                        Task { await saveChanges() }
+                    Button("完成") {
+                        Task { @MainActor in
+                            await flushAndDismiss()
+                        }
                     }
                     .fontWeight(.semibold)
-                    .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isClosing)
+                    .accessibilityIdentifier("shared_task_detail_done_button")
+                }
+            }
+            .onChange(of: focusedField) { previous, current in
+                if previous != nil && current != previous && isDirty {
+                    scheduleAutoSave(immediate: true, showValidationError: previous == .title)
                 }
             }
             .onChange(of: latestTask) { _, updatedTask in
-                if !isDirty {
+                if !isDirty && !isSaving {
                     syncFromTask(updatedTask)
                 }
             }
-            .alert("保存失败", isPresented: Binding(
-                get: { errorMessage != nil },
-                set: { if !$0 { errorMessage = nil } }
-            )) {
-                Button("确定", role: .cancel) { errorMessage = nil }
-            } message: {
-                Text(errorMessage ?? "")
+            .onDisappear {
+                debounceTask?.cancel()
+                debounceTask = nil
+                handleDisappearFlush()
             }
         }
+        .interactiveDismissDisabled(isSaving || isClosing || errorMessage != nil || activeConflict != nil)
         .completionFireworksHost()
     }
 
-    private func currentDraftSnapshot() -> DraftValues {
-        DraftValues(
-            title: title,
-            isCompleted: isCompleted,
-            importance: importance,
-            dueDateKey: hasDueDate ? Self.formatDateKey(dueDate) : nil,
-            assigneeUid: assigneeUid,
-            tags: tags,
-            newTagText: newTagText,
-            tagsDirty: tagsDirty,
-            noteText: noteText,
-            checklistItems: checklistItems,
-            linkedResources: linkedResources
+    @ViewBuilder
+    private func checklistRowView(for item: SharedChecklistItem, rowIndex: Int?) -> some View {
+        let stepBinding = Binding<String>(
+            get: {
+                checklistItems.first(where: { $0.id == item.id })?.displayName ?? item.displayName
+            },
+            set: { next in
+                guard !isSyncingFromTask else { return }
+                if let idx = checklistItems.firstIndex(where: { $0.id == item.id }) {
+                    checklistItems[idx].displayName = next
+                    markDirtyAndSave(immediate: false)
+                }
+            }
         )
+        HStack(spacing: 8) {
+            if checklistItems.count > 1 {
+                Image(systemName: "line.3.horizontal")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+
+            Button {
+                if let idx = checklistItems.firstIndex(where: { $0.id == item.id }) {
+                    checklistItems[idx].isChecked.toggle()
+                    markDirtyAndSave(immediate: true)
+                }
+            } label: {
+                Image(systemName: item.isChecked ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(item.isChecked ? TodoColors.todayGreen : .secondary)
+            }
+            .buttonStyle(.plain)
+
+            TextField("子步骤", text: stepBinding)
+                .focused($focusedField, equals: .step(item.id))
+                .submitLabel(.done)
+                .onSubmit {
+                    if isDirty { scheduleAutoSave(immediate: true, showValidationError: false) }
+                }
+                .strikethrough(item.isChecked)
+
+            Button(role: .destructive) {
+                checklistItems.removeAll { $0.id == item.id }
+                markDirtyAndSave(immediate: true)
+            } label: {
+                Image(systemName: "trash")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .accessibilityIdentifier("shared_checklist_row_\(item.id)")
+        .accessibilityAction(named: "上移") {
+            moveChecklistStep(id: item.id, delta: -1)
+        }
+        .accessibilityAction(named: "下移") {
+            moveChecklistStep(id: item.id, delta: 1)
+        }
+        .contextMenu {
+            if checklistItems.count > 1 {
+                Button {
+                    moveChecklistStep(id: item.id, delta: -1)
+                } label: {
+                    Label("上移", systemImage: "arrow.up")
+                }
+                .disabled((rowIndex ?? 0) <= 0)
+
+                Button {
+                    moveChecklistStep(id: item.id, delta: 1)
+                } label: {
+                    Label("下移", systemImage: "arrow.down")
+                }
+                .disabled((rowIndex ?? checklistItems.count - 1) >= checklistItems.count - 1)
+            }
+            Button(role: .destructive) {
+                checklistItems.removeAll { $0.id == item.id }
+                markDirtyAndSave(immediate: true)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+    }
+
+    private func moveChecklistStep(id: String, delta: Int) {
+        guard let idx = checklistItems.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + delta
+        guard checklistItems.indices.contains(target) else { return }
+        checklistItems.swapAt(idx, target)
+        markDirtyAndSave(immediate: true)
     }
 
     private func syncFromTask(_ task: SharedTaskRecord) {
+        isSyncingFromTask = true
+        defer { isSyncingFromTask = false }
         let val = task.value
         title = val?.title ?? ""
         isCompleted = val?.isCompleted ?? false
@@ -474,6 +579,8 @@ struct SharedTaskDetailSheet: View {
         linkedResources = val?.linkedResources ?? []
         draftBaseVersion = task.version
         isDirty = false
+        failedOperation = .save
+        errorMessage = nil
     }
 
     private func addTag(_ raw: String, fromSuggestion: Bool = false) {
@@ -488,7 +595,7 @@ struct SharedTaskDetailSheet: View {
         guard merged.next != tags else { return }
         tags = merged.next
         tagsDirty = true
-        isDirty = true
+        markDirtyAndSave(immediate: true)
     }
 
     private func removeTag(_ tag: String) {
@@ -497,7 +604,7 @@ struct SharedTaskDetailSheet: View {
         guard next != tags else { return }
         tags = next
         tagsDirty = true
-        isDirty = true
+        markDirtyAndSave(immediate: true)
     }
 
     private func appendChecklistItem() {
@@ -511,7 +618,7 @@ struct SharedTaskDetailSheet: View {
             )
         )
         newChecklistTitle = ""
-        isDirty = true
+        markDirtyAndSave(immediate: true)
     }
 
     private func appendLink() {
@@ -526,26 +633,49 @@ struct SharedTaskDetailSheet: View {
         )
         newLinkUrl = ""
         newLinkLabel = ""
-        isDirty = true
+        markDirtyAndSave(immediate: true)
     }
 
-    private func saveChanges() async {
+    private func markDirtyAndSave(immediate: Bool) {
+        failedOperation = .save
+        isDirty = true
+        draftRevision += 1
+        scheduleAutoSave(immediate: immediate, showValidationError: false)
+    }
+
+    private func scheduleAutoSave(immediate: Bool, showValidationError: Bool) {
+        debounceTask?.cancel()
+        debounceTask = nil
+        guard !didDelete else { return }
+        guard !(store.conflictState?.listId == listId && store.conflictState?.taskId == initialTask.id) else { return }
+        if immediate {
+            _ = startSaveLoopIfNeeded(showValidationError: showValidationError)
+        } else {
+            debounceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                guard !Task.isCancelled else { return }
+                debounceTask = nil
+                _ = startSaveLoopIfNeeded(showValidationError: false)
+            }
+        }
+    }
+
+    private func buildPayload(includePendingTag: Bool) -> (value: SharedTaskValue?, error: String?, hardError: Bool) {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedTitle.isEmpty else { return }
+        guard !trimmedTitle.isEmpty else {
+            return (nil, "待办标题不能为空", false)
+        }
         if trimmedTitle.contains("\u{0}") || noteText.contains("\u{0}") {
-            errorMessage = "内容包含非法空字符"
-            return
+            return (nil, "内容包含非法空字符", true)
         }
 
-        let submittedDraft = currentDraftSnapshot()
-        let pendingTagRaw = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pendingTagRaw = includePendingTag ? newTagText.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         var effectiveTags = tags
         var effectiveTagsDirty = tagsDirty
         if !pendingTagRaw.isEmpty {
             let merged = TodoTagHelper.mergeNewTag(existing: tags, rawInput: pendingTagRaw)
             if let error = merged.error {
-                errorMessage = error
-                return
+                return (nil, error, true)
             }
             effectiveTags = merged.next
             if effectiveTags != tags {
@@ -603,38 +733,269 @@ struct SharedTaskDetailSheet: View {
         )
 
         if SharedCopyProjection.exceedsPayloadLimit(value) {
-            errorMessage = "待办内容超过 32 KB 单条限制，请精简备注或子步骤"
-            return
+            return (nil, "待办内容超过 32 KB 单条限制，请精简备注或子步骤", true)
         }
+        return (value, nil, false)
+    }
 
+    @MainActor
+    @discardableResult
+    private func startSaveLoopIfNeeded(showValidationError: Bool) -> Task<AutoSaveLoopResult, Never>? {
+        guard !didDelete else { return nil }
+        if let existing = saveLoopTask {
+            hasPendingSave = true
+            pendingShowValidationError = pendingShowValidationError || showValidationError
+            return existing
+        }
+        let loop = Task<AutoSaveLoopResult, Never> { @MainActor in
+            let res = await runAutoSaveLoop(showValidationError: showValidationError)
+            saveLoopTask = nil
+            return res
+        }
+        saveLoopTask = loop
+        return loop
+    }
+
+    @MainActor
+    private func runAutoSaveLoop(showValidationError: Bool) async -> AutoSaveLoopResult {
+        guard !didDelete else { return AutoSaveLoopResult(succeeded: true, savedVersion: nil, savedRevision: nil) }
         isSaving = true
         defer { isSaving = false }
+        var showValidation = showValidationError
+        var succeeded = false
+        var lastSavedVersion: Int?
+        var lastSavedRevision: Int?
 
-        do {
-            let outcome = try await store.mutateTask(
-                listId: listId,
-                taskId: initialTask.id,
-                expectedVersion: draftBaseVersion,
-                value: value
-            )
-            if let saved = outcome.task {
-                draftBaseVersion = saved.version
-                if currentDraftSnapshot() == submittedDraft {
-                    syncFromTask(saved)
-                    dismiss()
-                } else {
-                    // User kept editing while save was in-flight; keep live edits dirty on top of saved version.
-                    isDirty = true
+        while true {
+            hasPendingSave = false
+            let includePendingTag = pendingFinalIncludeTag
+            pendingFinalIncludeTag = false
+            let showErr = showValidation || pendingShowValidationError
+            pendingShowValidationError = false
+            showValidation = false
+
+            guard !didDelete else {
+                return AutoSaveLoopResult(succeeded: true, savedVersion: lastSavedVersion, savedRevision: lastSavedRevision)
+            }
+            guard !(store.conflictState?.listId == listId && store.conflictState?.taskId == initialTask.id) else {
+                return AutoSaveLoopResult(succeeded: false, savedVersion: lastSavedVersion, savedRevision: lastSavedRevision)
+            }
+
+            let built = buildPayload(includePendingTag: includePendingTag)
+            if let validationError = built.error {
+                if built.hardError || showErr {
+                    failedOperation = .save
+                    errorMessage = validationError
                 }
-            } else {
+                return AutoSaveLoopResult(succeeded: false, savedVersion: lastSavedVersion, savedRevision: lastSavedRevision)
+            }
+            guard let value = built.value else {
+                return AutoSaveLoopResult(succeeded: false, savedVersion: lastSavedVersion, savedRevision: lastSavedRevision)
+            }
+
+            let submittedRevision = draftRevision
+            let expectedVer = draftBaseVersion
+            failedOperation = .save
+            errorMessage = nil
+            do {
+                let outcome = try await store.mutateTask(
+                    listId: listId,
+                    taskId: initialTask.id,
+                    expectedVersion: expectedVer,
+                    value: value,
+                    expectedUid: capturedUid,
+                    expectedSessionId: capturedSessionId,
+                    expectedMembershipInstanceId: capturedMembershipInstanceId
+                )
+                store.clearRecoverableDraft(listId: listId, taskId: initialTask.id)
+                if let saved = outcome.task {
+                    draftBaseVersion = saved.version
+                    lastSavedVersion = saved.version
+                    lastSavedRevision = submittedRevision
+                    didSaveOnce = true
+                    if draftRevision == submittedRevision && !hasPendingSave {
+                        originalStatus = saved.value?.status ?? "notStarted"
+                        didEditStatus = false
+                        originalDueDateTime = saved.value?.dueDateTime
+                        didEditDueDate = false
+                        if includePendingTag, let savedTags = saved.value?.tags {
+                            tags = TodoTagHelper.readTaskTags(savedTags)
+                            tagsDirty = false
+                            newTagText = ""
+                        } else if includePendingTag {
+                            newTagText = ""
+                        }
+                    }
+                }
+                succeeded = true
+                if draftRevision == submittedRevision && !hasPendingSave {
+                    isDirty = false
+                    return AutoSaveLoopResult(succeeded: true, savedVersion: lastSavedVersion, savedRevision: lastSavedRevision)
+                }
+            } catch let apiError as SharedApiError {
+                if apiError.code == "version_conflict" {
+                    errorMessage = nil
+                } else {
+                    failedOperation = .save
+                    errorMessage = apiError.localizedDescription
+                }
+                return AutoSaveLoopResult(succeeded: false, savedVersion: lastSavedVersion, savedRevision: lastSavedRevision)
+            } catch {
+                failedOperation = .save
+                errorMessage = error.localizedDescription
+                return AutoSaveLoopResult(succeeded: false, savedVersion: lastSavedVersion, savedRevision: lastSavedRevision)
+            }
+        }
+        return AutoSaveLoopResult(succeeded: succeeded, savedVersion: lastSavedVersion, savedRevision: lastSavedRevision)
+    }
+
+    @MainActor
+    private func flushAndDismiss() async {
+        debounceTask?.cancel()
+        debounceTask = nil
+        if didDelete {
+            didCompleteFinalFlush = true
+            dismiss()
+            return
+        }
+        let hasConflict = store.conflictState?.listId == listId && store.conflictState?.taskId == initialTask.id
+        let hasPendingTag = !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasConflict {
+            if !isDirty && !hasPendingTag {
+                didCompleteFinalFlush = true
                 dismiss()
             }
-        } catch {
-            errorMessage = error.localizedDescription
+            return
+        }
+        if !isDirty && !hasPendingTag && saveLoopTask == nil && errorMessage == nil {
+            didCompleteFinalFlush = true
+            dismiss()
+            return
+        }
+        let built = buildPayload(includePendingTag: true)
+        if let validationError = built.error {
+            failedOperation = .save
+            errorMessage = validationError
+            return
+        }
+        isClosing = true
+        defer { isClosing = false }
+        pendingFinalIncludeTag = true
+        let ok: Bool
+        if let running = startSaveLoopIfNeeded(showValidationError: true) {
+            ok = await running.value.succeeded
+        } else {
+            ok = false
+        }
+        let stillConflicting = store.conflictState?.listId == listId && store.conflictState?.taskId == initialTask.id
+        if ok && !isDirty && errorMessage == nil && !stillConflicting {
+            store.clearRecoverableDraft(listId: listId, taskId: initialTask.id)
+            didCompleteFinalFlush = true
+            dismiss()
+        }
+    }
+
+    private func handleDisappearFlush() {
+        guard !didDelete, !didCompleteFinalFlush else { return }
+        let hasPendingTag = !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard isDirty || hasPendingTag else { return }
+        let built = buildPayload(includePendingTag: true)
+        guard let value = built.value else { return }
+        let existingLoop = saveLoopTask
+        let targetListId = listId
+        let targetTaskId = initialTask.id
+        let fallbackVersion = draftBaseVersion
+        let capturedRevision = draftRevision
+        let targetUid = capturedUid
+        let targetSessionId = capturedSessionId
+        let targetMembershipInstanceId = capturedMembershipInstanceId
+        let origStatus = originalStatus
+        let editedStatus = didEditStatus
+        let origDue = originalDueDateTime
+        let editedDue = didEditDueDate
+        let targetStore = store
+        Task { @MainActor in
+            let loopResult = await existingLoop?.value
+            let expectedVersion = loopResult?.savedVersion ?? fallbackVersion
+            if targetStore.conflictState?.listId == targetListId && targetStore.conflictState?.taskId == targetTaskId {
+                targetStore.reportBackgroundSaveFailure(
+                    listId: targetListId,
+                    taskId: targetTaskId,
+                    draft: value,
+                    expectedVersion: expectedVersion,
+                    membershipInstanceId: targetMembershipInstanceId,
+                    originalStatus: origStatus,
+                    didEditStatus: editedStatus,
+                    originalDueDateTime: origDue,
+                    didEditDueDate: editedDue,
+                    isConflict: true,
+                    message: nil,
+                    expectedUid: targetUid,
+                    expectedSessionId: targetSessionId
+                )
+                return
+            }
+            if loopResult?.succeeded == true && loopResult?.savedRevision == capturedRevision && !hasPendingTag {
+                return
+            }
+            do {
+                _ = try await targetStore.mutateTask(
+                    listId: targetListId,
+                    taskId: targetTaskId,
+                    expectedVersion: expectedVersion,
+                    value: value,
+                    expectedUid: targetUid,
+                    expectedSessionId: targetSessionId,
+                    expectedMembershipInstanceId: targetMembershipInstanceId
+                )
+                targetStore.clearRecoverableDraft(listId: targetListId, taskId: targetTaskId)
+            } catch let apiError as SharedApiError {
+                targetStore.reportBackgroundSaveFailure(
+                    listId: targetListId,
+                    taskId: targetTaskId,
+                    draft: value,
+                    expectedVersion: expectedVersion,
+                    membershipInstanceId: targetMembershipInstanceId,
+                    originalStatus: origStatus,
+                    didEditStatus: editedStatus,
+                    originalDueDateTime: origDue,
+                    didEditDueDate: editedDue,
+                    isConflict: apiError.code == "version_conflict",
+                    message: apiError.code == "version_conflict" ? nil : "保存「\(value.title)」失败：\(apiError.localizedDescription)",
+                    expectedUid: targetUid,
+                    expectedSessionId: targetSessionId
+                )
+            } catch {
+                targetStore.reportBackgroundSaveFailure(
+                    listId: targetListId,
+                    taskId: targetTaskId,
+                    draft: value,
+                    expectedVersion: expectedVersion,
+                    membershipInstanceId: targetMembershipInstanceId,
+                    originalStatus: origStatus,
+                    didEditStatus: editedStatus,
+                    originalDueDateTime: origDue,
+                    didEditDueDate: editedDue,
+                    isConflict: false,
+                    message: "保存「\(value.title)」失败：\(error.localizedDescription)",
+                    expectedUid: targetUid,
+                    expectedSessionId: targetSessionId
+                )
+            }
         }
     }
 
     private func deleteTask() async {
+        debounceTask?.cancel()
+        debounceTask = nil
+        didDelete = true
+        errorMessage = nil
+        if let running = saveLoopTask {
+            let res = await running.value
+            if let v = res.savedVersion {
+                draftBaseVersion = v
+            }
+        }
         isSaving = true
         defer { isSaving = false }
         do {
@@ -642,11 +1003,25 @@ struct SharedTaskDetailSheet: View {
                 listId: listId,
                 taskId: initialTask.id,
                 expectedVersion: draftBaseVersion,
-                value: nil
+                value: nil,
+                expectedUid: capturedUid,
+                expectedSessionId: capturedSessionId,
+                expectedMembershipInstanceId: capturedMembershipInstanceId
             )
+            store.clearRecoverableDraft(listId: listId, taskId: initialTask.id)
             onDeleted()
             dismiss()
+        } catch let apiError as SharedApiError {
+            didDelete = false
+            if apiError.code == "version_conflict" {
+                errorMessage = nil
+            } else {
+                failedOperation = .delete
+                errorMessage = apiError.localizedDescription
+            }
         } catch {
+            didDelete = false
+            failedOperation = .delete
             errorMessage = error.localizedDescription
         }
     }

@@ -1323,15 +1323,17 @@
                     <!-- Sticky Inspector Footer -->
                     <Border Grid.Row="2" Padding="12,10" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
                         <Grid>
-                            <Grid x:Name="InspectorFooterPanel" ColumnDefinitions="*,Auto" ColumnSpacing="8" Visibility="Collapsed">
-                                <Button Grid.Column="0" Content="保存修改" Style="{ThemeResource AccentButtonStyle}" HorizontalAlignment="Stretch" CornerRadius="6" Click="OnSaveInspectorClick" />
-                                <Button Grid.Column="1" Style="{StaticResource SubtleIconButtonStyle}" Width="34" Height="34" ToolTipService.ToolTip="删除待办" Click="OnDeleteInspectorClick">
+                            <Grid x:Name="InspectorFooterPanel" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Visibility="Collapsed">
+                                <TextBlock x:Name="InspectorAutoSaveStatusText" Grid.Column="0" Text="修改自动保存" VerticalAlignment="Center" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Button x:Name="InspectorRetryBtn" Grid.Column="1" Content="重试" Padding="8,4" CornerRadius="6" Visibility="Collapsed" Click="OnRetryPersonalInspectorSaveClick" />
+                                <Button Grid.Column="2" Style="{StaticResource SubtleIconButtonStyle}" Width="34" Height="34" ToolTipService.ToolTip="删除待办" Click="OnDeleteInspectorClick">
                                     <FontIcon Glyph="&#xE74D;" FontSize="14" />
                                 </Button>
                             </Grid>
-                            <Grid x:Name="SharedInspectorFooterPanel" ColumnDefinitions="*,Auto" ColumnSpacing="8" Visibility="Collapsed">
-                                <Button Grid.Column="0" Content="保存到共享清单" Style="{ThemeResource AccentButtonStyle}" HorizontalAlignment="Stretch" CornerRadius="6" Click="OnSaveSharedInspectorClick" />
-                                <Button x:Name="SharedInspectorDeleteBtn" Grid.Column="1" Style="{StaticResource SubtleIconButtonStyle}" Width="34" Height="34" ToolTipService.ToolTip="删除共享待办" Click="OnDeleteSharedInspectorClick">
+                            <Grid x:Name="SharedInspectorFooterPanel" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Visibility="Collapsed">
+                                <TextBlock x:Name="SharedInspectorAutoSaveStatusText" Grid.Column="0" Text="修改自动保存" VerticalAlignment="Center" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Button x:Name="SharedInspectorRetryBtn" Grid.Column="1" Content="重试" Padding="8,4" CornerRadius="6" Visibility="Collapsed" Click="OnRetrySharedInspectorSaveClick" />
+                                <Button x:Name="SharedInspectorDeleteBtn" Grid.Column="2" Style="{StaticResource SubtleIconButtonStyle}" Width="34" Height="34" ToolTipService.ToolTip="删除共享待办" Click="OnDeleteSharedInspectorClick">
                                     <FontIcon Glyph="&#xE74D;" FontSize="14" />
                                 </Button>
                             </Grid>

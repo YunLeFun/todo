@@ -174,17 +174,20 @@ struct MacSharedListView: View {
                     }
 
                     List(selection: $selection) {
-                        if let localActionError {
+                        if let bannerError = localActionError ?? store.lastErrorMessage {
                             Section {
                                 HStack(spacing: 8) {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .foregroundStyle(TodoColors.overdueRed)
-                                    Text(localActionError)
+                                    Text(bannerError)
                                         .font(.caption)
                                     Spacer()
-                                    Button("关闭") { self.localActionError = nil }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                    Button("关闭") {
+                                        self.localActionError = nil
+                                        store.clearError()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                 }
                                 .listRowSeparator(.hidden)
                             }
@@ -925,6 +928,38 @@ private struct MacSharedStepDragPayload: Codable {
     }
 }
 
+@MainActor
+private final class SharedInspectorSaveCoordinator {
+    private var tailTasks: [String: Task<Int?, Never>] = [:]
+    private var activeCounts: [String: Int] = [:]
+
+    @discardableResult
+    func enqueue(
+        taskKey: String,
+        onStateChange: @escaping @MainActor (Bool) -> Void,
+        operation: @escaping @MainActor (_ previousSavedVersion: Int?) async -> Int?
+    ) -> Task<Int?, Never> {
+        let previous = tailTasks[taskKey]
+        activeCounts[taskKey, default: 0] += 1
+        onStateChange(true)
+        let task = Task<Int?, Never> { @MainActor in
+            let prevVersion = await previous?.value
+            let nextVersion = await operation(prevVersion)
+            let nextCount = max(0, (self.activeCounts[taskKey] ?? 1) - 1)
+            if nextCount == 0 {
+                self.activeCounts.removeValue(forKey: taskKey)
+                self.tailTasks.removeValue(forKey: taskKey)
+                onStateChange(false)
+            } else {
+                self.activeCounts[taskKey] = nextCount
+            }
+            return nextVersion ?? prevVersion
+        }
+        tailTasks[taskKey] = task
+        return task
+    }
+}
+
 struct MacSharedTaskInspectorView: View {
     let listId: String
     let task: SharedTaskRecord
@@ -934,6 +969,24 @@ struct MacSharedTaskInspectorView: View {
 
     @Environment(\.openURL) private var openURL
 
+    private enum FocusField: Hashable {
+        case title
+        case note
+        case step(String)
+    }
+
+    private enum FailedOperation {
+        case save
+        case delete
+    }
+
+    @FocusState private var focusedField: FocusField?
+
+    @State private var loadedListId: String = ""
+    @State private var loadedTaskId: String = ""
+    @State private var loadedMembershipInstanceId: String?
+    @State private var loadedUid: String?
+    @State private var loadedSessionId: String?
     @State private var titleDraft: String = ""
     @State private var titleDirty: Bool = false
     @State private var originalStatus: String = "notStarted"
@@ -955,6 +1008,7 @@ struct MacSharedTaskInspectorView: View {
     @State private var noteDraft: String = ""
     @State private var noteDirty: Bool = false
     @State private var draftBaseVersion: Int = 0
+    @State private var draftRevision: Int = 0
     @State private var checklistDraft: [SharedChecklistItem] = []
     @State private var checklistDirty: Bool = false
     @State private var dropTargetStepIndex: Int?
@@ -963,9 +1017,26 @@ struct MacSharedTaskInspectorView: View {
     @State private var newLinkLabel: String = ""
     @State private var linkedResourcesDraft: [SharedLinkedResource] = []
     @State private var linksDirty: Bool = false
-    @State private var isSaving: Bool = false
+    @State private var savingTaskKeys: Set<String> = []
+    @State private var saveCoordinator = SharedInspectorSaveCoordinator()
+    @State private var didSaveOnce: Bool = false
+    @State private var isDeleting: Bool = false
+    @State private var didDelete: Bool = false
+    @State private var isSyncingFromTask: Bool = false
+    @State private var debounceTask: Task<Void, Never>?
     @State private var isConfirmingDelete: Bool = false
+    @State private var failedOperation: FailedOperation = .save
     @State private var errorMessage: String?
+
+    private var currentLoadedKey: String {
+        let lId = loadedListId.isEmpty ? listId : loadedListId
+        let tId = loadedTaskId.isEmpty ? task.id : loadedTaskId
+        return "\(lId)::\(tId)"
+    }
+
+    private var isSaving: Bool {
+        savingTaskKeys.contains(currentLoadedKey)
+    }
 
     var body: some View {
         let activeMembers = snapshot.members.filter(\.active)
@@ -986,6 +1057,7 @@ struct MacSharedTaskInspectorView: View {
                             .foregroundStyle(.secondary)
                         HStack(spacing: 8) {
                             Button("加载云端最新版本") {
+                                store.clearRecoverableDraft(listId: listId, taskId: task.id)
                                 store.clearConflict()
                                 syncFromTask(force: true)
                             }
@@ -997,7 +1069,7 @@ struct MacSharedTaskInspectorView: View {
                                 Button("覆盖保存我的修改") {
                                     store.clearConflict()
                                     draftBaseVersion = serverTask.version
-                                    Task { await saveChanges(expectedVersionOverride: serverTask.version) }
+                                    scheduleAutoSave(immediate: true, expectedVersionOverride: serverTask.version)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
@@ -1008,11 +1080,23 @@ struct MacSharedTaskInspectorView: View {
                 }
             }
 
-            if let errorMessage {
+            if let errorMessage, conflict == nil {
                 Section {
-                    Text(errorMessage)
-                        .font(.caption)
-                        .foregroundStyle(TodoColors.overdueRed)
+                    HStack(spacing: 8) {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(TodoColors.overdueRed)
+                        Spacer()
+                        Button("重试") {
+                            if failedOperation == .delete {
+                                Task { await deleteTask() }
+                            } else {
+                                scheduleAutoSave(immediate: true)
+                            }
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderless)
+                    }
                 }
             }
 
@@ -1020,31 +1104,49 @@ struct MacSharedTaskInspectorView: View {
                 MacInspectorTitleField(text: Binding(
                     get: { titleDraft },
                     set: {
+                        guard !isSyncingFromTask else { return }
                         titleDraft = $0
                         titleDirty = true
+                        draftRevision += 1
+                        scheduleAutoSave(immediate: false)
                     }
                 ))
+                .focused($focusedField, equals: .title)
+                .onSubmit {
+                    if hasAnyDirtyDraft { scheduleAutoSave(immediate: true) }
+                }
 
                 Toggle("已完成", isOn: Binding(
                     get: { isCompletedDraft },
                     set: {
+                        guard !isSyncingFromTask, $0 != isCompletedDraft else { return }
                         isCompletedDraft = $0
                         didEditStatus = true
+                        draftRevision += 1
+                        scheduleAutoSave(immediate: true)
                     }
                 ))
                 Toggle("标为重要", isOn: Binding(
                     get: { importanceDraft == "high" },
                     set: {
-                        importanceDraft = $0 ? "high" : "normal"
+                        guard !isSyncingFromTask else { return }
+                        let next = $0 ? "high" : "normal"
+                        guard next != importanceDraft else { return }
+                        importanceDraft = next
                         importanceDirty = true
+                        draftRevision += 1
+                        scheduleAutoSave(immediate: true)
                     }
                 ))
 
                 Picker("负责人", selection: Binding(
                     get: { assigneeUidDraft },
                     set: {
+                        guard !isSyncingFromTask, $0 != assigneeUidDraft else { return }
                         assigneeUidDraft = $0
                         assigneeDirty = true
+                        draftRevision += 1
+                        scheduleAutoSave(immediate: true)
                     }
                 )) {
                     Text("未指派").tag("")
@@ -1064,9 +1166,13 @@ struct MacSharedTaskInspectorView: View {
                         hasDueDateDraft = true
                         dueDateDraft = parsed
                         didEditDueDate = true
+                        draftRevision += 1
+                        scheduleAutoSave(immediate: true)
                     } else if nextKey == nil {
                         hasDueDateDraft = false
                         didEditDueDate = true
+                        draftRevision += 1
+                        scheduleAutoSave(immediate: true)
                     }
                 }
             }
@@ -1081,6 +1187,8 @@ struct MacSharedTaskInspectorView: View {
             ) { next in
                 tagsDraft = next
                 tagsDirty = true
+                draftRevision += 1
+                scheduleAutoSave(immediate: true)
             }
 
             Section("子步骤") {
@@ -1099,6 +1207,8 @@ struct MacSharedTaskInspectorView: View {
                             if let idx = checklistDraft.firstIndex(where: { $0.id == item.id }) {
                                 checklistDraft[idx].isChecked.toggle()
                                 checklistDirty = true
+                                draftRevision += 1
+                                scheduleAutoSave(immediate: true)
                             }
                         } label: {
                             Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
@@ -1111,18 +1221,27 @@ struct MacSharedTaskInspectorView: View {
                                 checklistDraft.first(where: { $0.id == item.id })?.displayName ?? item.displayName
                             },
                             set: { next in
+                                guard !isSyncingFromTask else { return }
                                 if let idx = checklistDraft.firstIndex(where: { $0.id == item.id }) {
                                     checklistDraft[idx].displayName = next
                                     checklistDirty = true
+                                    draftRevision += 1
+                                    scheduleAutoSave(immediate: false)
                                 }
                             }
                         ))
+                        .focused($focusedField, equals: .step(item.id))
+                        .onSubmit {
+                            if hasAnyDirtyDraft { scheduleAutoSave(immediate: true) }
+                        }
 
                         if stepCount > 1 {
                             Button {
                                 guard index > 0 else { return }
                                 checklistDraft.swapAt(index, index - 1)
                                 checklistDirty = true
+                                draftRevision += 1
+                                scheduleAutoSave(immediate: true)
                             } label: {
                                 Image(systemName: "chevron.up")
                                     .font(.caption2)
@@ -1137,6 +1256,8 @@ struct MacSharedTaskInspectorView: View {
                                 guard index < stepCount - 1 else { return }
                                 checklistDraft.swapAt(index, index + 1)
                                 checklistDirty = true
+                                draftRevision += 1
+                                scheduleAutoSave(immediate: true)
                             } label: {
                                 Image(systemName: "chevron.down")
                                     .font(.caption2)
@@ -1151,6 +1272,8 @@ struct MacSharedTaskInspectorView: View {
                         Button {
                             checklistDraft.removeAll { $0.id == item.id }
                             checklistDirty = true
+                            draftRevision += 1
+                            scheduleAutoSave(immediate: true)
                         } label: {
                             Image(systemName: "trash")
                                 .font(.caption)
@@ -1192,6 +1315,8 @@ struct MacSharedTaskInspectorView: View {
                         let moved = checklistDraft.remove(at: sourceIndex)
                         checklistDraft.insert(moved, at: index)
                         checklistDirty = true
+                        draftRevision += 1
+                        scheduleAutoSave(immediate: true)
                         return true
                     } isTargeted: { targeted in
                         if targeted {
@@ -1206,6 +1331,8 @@ struct MacSharedTaskInspectorView: View {
                                 guard index > 0 else { return }
                                 checklistDraft.swapAt(index, index - 1)
                                 checklistDirty = true
+                                draftRevision += 1
+                                scheduleAutoSave(immediate: true)
                             } label: {
                                 Label("上移", systemImage: "arrow.up")
                             }
@@ -1215,6 +1342,8 @@ struct MacSharedTaskInspectorView: View {
                                 guard index < stepCount - 1 else { return }
                                 checklistDraft.swapAt(index, index + 1)
                                 checklistDirty = true
+                                draftRevision += 1
+                                scheduleAutoSave(immediate: true)
                             } label: {
                                 Label("下移", systemImage: "arrow.down")
                             }
@@ -1223,6 +1352,8 @@ struct MacSharedTaskInspectorView: View {
                         Button(role: .destructive) {
                             checklistDraft.removeAll { $0.id == item.id }
                             checklistDirty = true
+                            draftRevision += 1
+                            scheduleAutoSave(immediate: true)
                         } label: {
                             Label("删除", systemImage: "trash")
                         }
@@ -1243,10 +1374,14 @@ struct MacSharedTaskInspectorView: View {
                 MacInspectorNoteEditor(text: Binding(
                     get: { noteDraft },
                     set: {
+                        guard !isSyncingFromTask else { return }
                         noteDraft = $0
                         noteDirty = true
+                        draftRevision += 1
+                        scheduleAutoSave(immediate: false)
                     }
                 ))
+                .focused($focusedField, equals: .note)
             }
 
             Section("参考链接") {
@@ -1267,6 +1402,8 @@ struct MacSharedTaskInspectorView: View {
                         Button {
                             linkedResourcesDraft.removeAll { $0.identity == link.identity }
                             linksDirty = true
+                            draftRevision += 1
+                            scheduleAutoSave(immediate: true)
                         } label: {
                             Image(systemName: "trash")
                                 .font(.caption)
@@ -1288,32 +1425,90 @@ struct MacSharedTaskInspectorView: View {
             }
 
             Section {
-                Button {
-                    Task { await saveChanges() }
-                } label: {
+                HStack(spacing: 6) {
                     if isSaving {
-                        ProgressView().controlSize(.small)
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在自动保存…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if conflict != nil {
+                        Text("存在协作冲突，已暂停自动保存")
+                            .font(.caption)
+                            .foregroundStyle(TodoColors.overdueRed)
+                    } else if didSaveOnce && !hasAnyDirtyDraft && errorMessage == nil {
+                        Text("已自动保存")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     } else {
-                        Text("保存修改")
-                            .frame(maxWidth: .infinity)
+                        Text("修改将自动保存")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(isSaving || titleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 if canDelete {
                     Button("删除共享待办", role: .destructive) {
                         isConfirmingDelete = true
                     }
-                    .disabled(isSaving)
+                    .disabled(isSaving || isDeleting)
                 }
             }
         }
         .macTaskInspectorForm()
-        .disabled(isSaving)
-        .onAppear { syncFromTask(force: true) }
-        .onChange(of: task.id) { _, _ in syncFromTask(force: true) }
-        .onChange(of: task.version) { _, _ in syncFromTask(force: false) }
+        .onAppear {
+            loadedListId = listId
+            loadedTaskId = task.id
+            loadedMembershipInstanceId = snapshot.list.membershipInstanceId
+            loadedUid = store.activeUid
+            loadedSessionId = store.activeSessionId
+            didDelete = false
+            syncFromTask(force: true)
+        }
+        .onChange(of: focusedField) { previous, current in
+            if previous != nil && current != previous && hasAnyDirtyDraft {
+                scheduleAutoSave(immediate: true)
+            }
+        }
+        .onChange(of: task.id) { _, nextTaskId in
+            debounceTask?.cancel()
+            debounceTask = nil
+            if !loadedTaskId.isEmpty && loadedTaskId != nextTaskId && !didDelete {
+                flushPendingEditsSerialized(
+                    targetListId: loadedListId,
+                    targetTaskId: loadedTaskId,
+                    targetMembershipInstanceId: loadedMembershipInstanceId,
+                    targetUid: loadedUid,
+                    targetSessionId: loadedSessionId
+                )
+            }
+            loadedListId = listId
+            loadedTaskId = nextTaskId
+            loadedMembershipInstanceId = snapshot.list.membershipInstanceId
+            loadedUid = store.activeUid
+            loadedSessionId = store.activeSessionId
+            didDelete = false
+            didSaveOnce = false
+            syncFromTask(force: true)
+        }
+        .onChange(of: task.version) { _, _ in
+            if !isSaving {
+                syncFromTask(force: false)
+            }
+        }
+        .onDisappear {
+            debounceTask?.cancel()
+            debounceTask = nil
+            if !loadedTaskId.isEmpty && !didDelete {
+                flushPendingEditsSerialized(
+                    targetListId: loadedListId,
+                    targetTaskId: loadedTaskId,
+                    targetMembershipInstanceId: loadedMembershipInstanceId,
+                    targetUid: loadedUid,
+                    targetSessionId: loadedSessionId
+                )
+            }
+        }
         .confirmationDialog("删除这条共享待办？", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
             Button("删除", role: .destructive) {
                 Task { await deleteTask() }
@@ -1335,6 +1530,8 @@ struct MacSharedTaskInspectorView: View {
     }
 
     private func syncFromTask(force: Bool = false) {
+        isSyncingFromTask = true
+        defer { isSyncingFromTask = false }
         let val = task.value
         let shouldResetBaseVersion = force || !hasAnyDirtyDraft
         if force || !titleDirty {
@@ -1374,6 +1571,7 @@ struct MacSharedTaskInspectorView: View {
             showDueDatePopover = false
             newTagText = ""
             tagErrorMessage = nil
+            failedOperation = .save
             errorMessage = nil
         }
         if force || !noteDirty {
@@ -1391,6 +1589,38 @@ struct MacSharedTaskInspectorView: View {
         if shouldResetBaseVersion {
             draftBaseVersion = task.version
         }
+        if force, let recovered = store.recoverableDraft(listId: listId, taskId: task.id) {
+            let draftVal = recovered.value
+            draftBaseVersion = recovered.expectedVersion
+            loadedMembershipInstanceId = recovered.membershipInstanceId
+            titleDraft = draftVal.title
+            titleDirty = true
+            originalStatus = recovered.originalStatus
+            isCompletedDraft = draftVal.isCompleted
+            didEditStatus = recovered.didEditStatus
+            importanceDraft = draftVal.importance ?? "normal"
+            importanceDirty = true
+            originalDueDateTime = recovered.originalDueDateTime
+            if let key = draftVal.dueDateKey, let parsed = TodoDateUtils.date(fromKey: key) {
+                hasDueDateDraft = true
+                dueDateDraft = parsed
+            } else {
+                hasDueDateDraft = false
+            }
+            didEditDueDate = recovered.didEditDueDate
+            assigneeUidDraft = draftVal.assigneeUid ?? ""
+            assigneeDirty = true
+            tagsDraft = TodoTagHelper.readTaskTags(draftVal.tags ?? [])
+            tagsDirty = draftVal.tags != nil
+            noteDraft = draftVal.body?.content ?? ""
+            noteDirty = true
+            checklistDraft = draftVal.checklistItems ?? []
+            checklistDirty = true
+            linkedResourcesDraft = draftVal.linkedResources ?? []
+            linksDirty = true
+            let hasConflict = store.conflictState?.listId == listId && store.conflictState?.taskId == task.id
+            errorMessage = (hasConflict || recovered.isConflict) ? nil : "上次保存失败，已恢复未保存修改，可点击重试"
+        }
     }
 
     private func addStep() {
@@ -1398,7 +1628,9 @@ struct MacSharedTaskInspectorView: View {
         guard !trimmed.isEmpty else { return }
         checklistDraft.append(SharedChecklistItem(id: UUID().uuidString.lowercased(), displayName: trimmed, isChecked: false))
         checklistDirty = true
+        draftRevision += 1
         newStepTitle = ""
+        scheduleAutoSave(immediate: true)
     }
 
     private func addLink() {
@@ -1410,26 +1642,48 @@ struct MacSharedTaskInspectorView: View {
             displayName: label.isEmpty ? nil : label
         ))
         linksDirty = true
+        draftRevision += 1
         newLinkUrl = ""
         newLinkLabel = ""
+        scheduleAutoSave(immediate: true)
     }
 
-    private func saveChanges(expectedVersionOverride: Int? = nil) async {
+    private func scheduleAutoSave(immediate: Bool, expectedVersionOverride: Int? = nil) {
+        debounceTask?.cancel()
+        debounceTask = nil
+        guard !didDelete, !isDeleting else { return }
+        failedOperation = .save
+        let targetListId = loadedListId.isEmpty ? listId : loadedListId
+        let targetTaskId = loadedTaskId.isEmpty ? task.id : loadedTaskId
+        guard !(store.conflictState?.listId == targetListId && store.conflictState?.taskId == targetTaskId) else { return }
+        if immediate {
+            enqueueSaveSnapshot(expectedVersionOverride: expectedVersionOverride)
+        } else {
+            debounceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                guard !Task.isCancelled else { return }
+                debounceTask = nil
+                enqueueSaveSnapshot(expectedVersionOverride: nil)
+            }
+        }
+    }
+
+    private func buildPayloadValue(includePendingTag: Bool) -> (value: SharedTaskValue?, effectiveTags: [String], effectiveTagsDirty: Bool, pendingTagRaw: String, error: String?) {
         let trimmedTitle = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedTitle.isEmpty else { return }
+        guard !trimmedTitle.isEmpty else {
+            return (nil, tagsDraft, tagsDirty, "", nil)
+        }
         if trimmedTitle.contains("\u{0}") || noteDraft.contains("\u{0}") {
-            errorMessage = "内容包含非法空字符"
-            return
+            return (nil, tagsDraft, tagsDirty, "", "内容包含非法空字符")
         }
 
-        let pendingTagRaw = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pendingTagRaw = includePendingTag ? newTagText.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         var effectiveTags = tagsDraft
         var effectiveTagsDirty = tagsDirty
         if !pendingTagRaw.isEmpty {
             let merged = TodoTagHelper.mergeNewTag(existing: tagsDraft, rawInput: pendingTagRaw)
             if let err = merged.error {
-                tagErrorMessage = err
-                return
+                return (nil, tagsDraft, tagsDirty, pendingTagRaw, err)
             }
             effectiveTags = merged.next
             if effectiveTags != tagsDraft {
@@ -1444,10 +1698,6 @@ struct MacSharedTaskInspectorView: View {
         } else {
             nil
         }
-
-        isSaving = true
-        defer { isSaving = false }
-        errorMessage = nil
 
         let resolvedStatus = didEditStatus
             ? (isCompletedDraft ? "completed" : "notStarted")
@@ -1475,123 +1725,389 @@ struct MacSharedTaskInspectorView: View {
         )
 
         if SharedCopyProjection.exceedsPayloadLimit(nextValue) {
-            errorMessage = "待办内容超过 32 KB 单条限制，请精简备注或子步骤"
+            return (nil, effectiveTags, effectiveTagsDirty, pendingTagRaw, "待办内容超过 32 KB 单条限制，请精简备注或子步骤")
+        }
+        return (nextValue, effectiveTags, effectiveTagsDirty, pendingTagRaw, nil)
+    }
+
+    @MainActor
+    private func enqueueSaveSnapshot(expectedVersionOverride: Int? = nil) {
+        guard !didDelete, !isDeleting else { return }
+        let submittedListId = loadedListId.isEmpty ? listId : loadedListId
+        let submittedTaskId = loadedTaskId.isEmpty ? task.id : loadedTaskId
+        let submittedMembershipId = loadedMembershipInstanceId ?? snapshot.list.membershipInstanceId
+        let submittedUid = loadedUid
+        let submittedSessionId = loadedSessionId
+        let submittedKey = "\(submittedListId)::\(submittedTaskId)"
+        guard store.activeUid == submittedUid,
+              store.activeSessionId == submittedSessionId,
+              !(store.conflictState?.listId == submittedListId && store.conflictState?.taskId == submittedTaskId)
+        else {
             return
         }
 
+        let built = buildPayloadValue(includePendingTag: false)
+        if let validationError = built.error {
+            failedOperation = .save
+            errorMessage = validationError
+            return
+        }
+        guard let nextValue = built.value else { return }
+
+        let submittedRevision = draftRevision
         let submittedTitle = titleDraft
         let submittedIsCompleted = isCompletedDraft
+        let submittedOriginalStatus = originalStatus
         let submittedDidEditStatus = didEditStatus
         let submittedImportance = importanceDraft
         let submittedHasDueDate = hasDueDateDraft
         let submittedDueDate = dueDateDraft
+        let submittedOriginalDueDateTime = originalDueDateTime
         let submittedDidEditDueDate = didEditDueDate
         let submittedAssignee = assigneeUidDraft
         let submittedTags = tagsDraft
-        let submittedNewTagText = newTagText
         let submittedNote = noteDraft
         let submittedChecklist = checklistDraft
         let submittedLinks = linkedResourcesDraft
+        let fallbackVersion = draftBaseVersion > 0 ? draftBaseVersion : task.version
+        failedOperation = .save
+        errorMessage = nil
 
-        let submittedListId = listId
-        let submittedTaskId = task.id
-        let expectedVersion = expectedVersionOverride ?? (draftBaseVersion > 0 ? draftBaseVersion : task.version)
-        do {
-            let outcome = try await store.mutateTask(
-                listId: submittedListId,
-                taskId: submittedTaskId,
-                expectedVersion: expectedVersion,
-                value: nextValue
-            )
-            guard listId == submittedListId && task.id == submittedTaskId else {
-                return
-            }
-            if let savedVersion = outcome.task?.version {
-                draftBaseVersion = savedVersion
-            }
-            if titleDraft == submittedTitle {
-                titleDirty = false
-            }
-            if isCompletedDraft == submittedIsCompleted && didEditStatus == submittedDidEditStatus {
-                if submittedDidEditStatus {
-                    originalStatus = resolvedStatus
+        saveCoordinator.enqueue(
+            taskKey: submittedKey,
+            onStateChange: { saving in
+                if saving {
+                    savingTaskKeys.insert(submittedKey)
+                } else {
+                    savingTaskKeys.remove(submittedKey)
                 }
-                didEditStatus = false
-            }
-            if importanceDraft == submittedImportance {
-                importanceDirty = false
-            }
-            if hasDueDateDraft == submittedHasDueDate
-                && (!submittedHasDueDate || dueDateDraft == submittedDueDate)
-                && didEditDueDate == submittedDidEditDueDate
-            {
-                if submittedDidEditDueDate {
-                    originalDueDateTime = resolvedDueDateTime
+            },
+            operation: { previousSavedVersion in
+                guard store.activeUid == submittedUid,
+                      store.activeSessionId == submittedSessionId,
+                      !(store.conflictState?.listId == submittedListId && store.conflictState?.taskId == submittedTaskId)
+                else {
+                    return nil
                 }
-                didEditDueDate = false
-            }
-            if assigneeUidDraft == submittedAssignee {
-                assigneeDirty = false
-            }
-            if tagsDraft == submittedTags {
-                tagsDraft = effectiveTags
-                tagsDirty = false
-                if newTagText == submittedNewTagText {
-                    newTagText = ""
+                let expectedVersion = expectedVersionOverride ?? previousSavedVersion ?? fallbackVersion
+                do {
+                    let outcome = try await store.mutateTask(
+                        listId: submittedListId,
+                        taskId: submittedTaskId,
+                        expectedVersion: expectedVersion,
+                        value: nextValue,
+                        expectedUid: submittedUid,
+                        expectedSessionId: submittedSessionId,
+                        expectedMembershipInstanceId: submittedMembershipId
+                    )
+                    store.clearRecoverableDraft(listId: submittedListId, taskId: submittedTaskId)
+                    let savedVersion = outcome.task?.version
+                    if loadedListId == submittedListId
+                        && loadedTaskId == submittedTaskId
+                        && loadedUid == submittedUid
+                        && loadedSessionId == submittedSessionId
+                    {
+                        if let savedVersion {
+                            draftBaseVersion = savedVersion
+                        }
+                        didSaveOnce = true
+                        if titleDraft == submittedTitle {
+                            titleDirty = false
+                        }
+                        if isCompletedDraft == submittedIsCompleted && didEditStatus == submittedDidEditStatus {
+                            if submittedDidEditStatus {
+                                originalStatus = nextValue.status
+                            }
+                            didEditStatus = false
+                        }
+                        if importanceDraft == submittedImportance {
+                            importanceDirty = false
+                        }
+                        if hasDueDateDraft == submittedHasDueDate
+                            && (!submittedHasDueDate || dueDateDraft == submittedDueDate)
+                            && didEditDueDate == submittedDidEditDueDate
+                        {
+                            if submittedDidEditDueDate {
+                                originalDueDateTime = nextValue.dueDateTime
+                            }
+                            didEditDueDate = false
+                        }
+                        if assigneeUidDraft == submittedAssignee {
+                            assigneeDirty = false
+                        }
+                        if tagsDraft == submittedTags {
+                            tagsDirty = false
+                        }
+                        if noteDraft == submittedNote {
+                            noteDirty = false
+                        }
+                        if checklistDraft == submittedChecklist {
+                            checklistDirty = false
+                        }
+                        if linkedResourcesDraft == submittedLinks {
+                            linksDirty = false
+                        }
+                        if draftRevision == submittedRevision {
+                            errorMessage = nil
+                        }
+                    }
+                    return savedVersion
+                } catch let apiError as SharedApiError {
+                    if apiError.code == "version_conflict" {
+                        if loadedListId == submittedListId
+                            && loadedTaskId == submittedTaskId
+                            && loadedUid == submittedUid
+                            && loadedSessionId == submittedSessionId
+                        {
+                            errorMessage = nil
+                        } else {
+                            store.reportBackgroundSaveFailure(
+                                listId: submittedListId,
+                                taskId: submittedTaskId,
+                                draft: nextValue,
+                                expectedVersion: expectedVersion,
+                                membershipInstanceId: submittedMembershipId,
+                                originalStatus: submittedOriginalStatus,
+                                didEditStatus: submittedDidEditStatus,
+                                originalDueDateTime: submittedOriginalDueDateTime,
+                                didEditDueDate: submittedDidEditDueDate,
+                                isConflict: true,
+                                message: nil,
+                                expectedUid: submittedUid,
+                                expectedSessionId: submittedSessionId
+                            )
+                        }
+                    } else if loadedListId == submittedListId
+                        && loadedTaskId == submittedTaskId
+                        && loadedUid == submittedUid
+                        && loadedSessionId == submittedSessionId
+                    {
+                        failedOperation = .save
+                        errorMessage = apiError.localizedDescription
+                    } else {
+                        store.reportBackgroundSaveFailure(
+                            listId: submittedListId,
+                            taskId: submittedTaskId,
+                            draft: nextValue,
+                            expectedVersion: expectedVersion,
+                            membershipInstanceId: submittedMembershipId,
+                            originalStatus: submittedOriginalStatus,
+                            didEditStatus: submittedDidEditStatus,
+                            originalDueDateTime: submittedOriginalDueDateTime,
+                            didEditDueDate: submittedDidEditDueDate,
+                            isConflict: false,
+                            message: "保存「\(nextValue.title)」失败：\(apiError.localizedDescription)",
+                            expectedUid: submittedUid,
+                            expectedSessionId: submittedSessionId
+                        )
+                    }
+                    return nil
+                } catch {
+                    if loadedListId == submittedListId
+                        && loadedTaskId == submittedTaskId
+                        && loadedUid == submittedUid
+                        && loadedSessionId == submittedSessionId
+                    {
+                        failedOperation = .save
+                        errorMessage = error.localizedDescription
+                    } else {
+                        store.reportBackgroundSaveFailure(
+                            listId: submittedListId,
+                            taskId: submittedTaskId,
+                            draft: nextValue,
+                            expectedVersion: expectedVersion,
+                            membershipInstanceId: submittedMembershipId,
+                            originalStatus: submittedOriginalStatus,
+                            didEditStatus: submittedDidEditStatus,
+                            originalDueDateTime: submittedOriginalDueDateTime,
+                            didEditDueDate: submittedDidEditDueDate,
+                            isConflict: false,
+                            message: "保存「\(nextValue.title)」失败：\(error.localizedDescription)",
+                            expectedUid: submittedUid,
+                            expectedSessionId: submittedSessionId
+                        )
+                    }
+                    return nil
                 }
-            } else if !pendingTagRaw.isEmpty, effectiveTags != submittedTags {
-                let mergedPending = TodoTagHelper.mergeNewTag(
-                    existing: tagsDraft,
-                    rawInput: pendingTagRaw
-                )
-                if mergedPending.error == nil {
-                    tagsDraft = mergedPending.next
+            }
+        )
+    }
+
+    private func flushPendingEditsSerialized(
+        targetListId: String,
+        targetTaskId: String,
+        targetMembershipInstanceId: String?,
+        targetUid: String?,
+        targetSessionId: String?
+    ) {
+        guard !didDelete, !isDeleting else { return }
+        guard hasAnyDirtyDraft || !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let built = buildPayloadValue(includePendingTag: true)
+        guard built.error == nil, let value = built.value else { return }
+        let fallbackVersion = draftBaseVersion > 0 ? draftBaseVersion : task.version
+        let origStatus = originalStatus
+        let editedStatus = didEditStatus
+        let origDue = originalDueDateTime
+        let editedDue = didEditDueDate
+        let targetKey = "\(targetListId)::\(targetTaskId)"
+        let targetStore = store
+        saveCoordinator.enqueue(
+            taskKey: targetKey,
+            onStateChange: { saving in
+                if saving {
+                    savingTaskKeys.insert(targetKey)
+                } else {
+                    savingTaskKeys.remove(targetKey)
                 }
-                if newTagText == submittedNewTagText {
-                    newTagText = ""
+            },
+            operation: { previousSavedVersion in
+                guard targetStore.activeUid == targetUid,
+                      targetStore.activeSessionId == targetSessionId
+                else {
+                    return nil
                 }
-            } else if newTagText == submittedNewTagText {
-                newTagText = ""
+                let expectedVersion = previousSavedVersion ?? fallbackVersion
+                if targetStore.conflictState?.listId == targetListId && targetStore.conflictState?.taskId == targetTaskId {
+                    targetStore.reportBackgroundSaveFailure(
+                        listId: targetListId,
+                        taskId: targetTaskId,
+                        draft: value,
+                        expectedVersion: expectedVersion,
+                        membershipInstanceId: targetMembershipInstanceId,
+                        originalStatus: origStatus,
+                        didEditStatus: editedStatus,
+                        originalDueDateTime: origDue,
+                        didEditDueDate: editedDue,
+                        isConflict: true,
+                        message: nil,
+                        expectedUid: targetUid,
+                        expectedSessionId: targetSessionId
+                    )
+                    return nil
+                }
+                do {
+                    let outcome = try await targetStore.mutateTask(
+                        listId: targetListId,
+                        taskId: targetTaskId,
+                        expectedVersion: expectedVersion,
+                        value: value,
+                        expectedUid: targetUid,
+                        expectedSessionId: targetSessionId,
+                        expectedMembershipInstanceId: targetMembershipInstanceId
+                    )
+                    targetStore.clearRecoverableDraft(listId: targetListId, taskId: targetTaskId)
+                    return outcome.task?.version
+                } catch let apiError as SharedApiError {
+                    targetStore.reportBackgroundSaveFailure(
+                        listId: targetListId,
+                        taskId: targetTaskId,
+                        draft: value,
+                        expectedVersion: expectedVersion,
+                        membershipInstanceId: targetMembershipInstanceId,
+                        originalStatus: origStatus,
+                        didEditStatus: editedStatus,
+                        originalDueDateTime: origDue,
+                        didEditDueDate: editedDue,
+                        isConflict: apiError.code == "version_conflict",
+                        message: apiError.code == "version_conflict" ? nil : "保存「\(value.title)」失败：\(apiError.localizedDescription)",
+                        expectedUid: targetUid,
+                        expectedSessionId: targetSessionId
+                    )
+                    return nil
+                } catch {
+                    targetStore.reportBackgroundSaveFailure(
+                        listId: targetListId,
+                        taskId: targetTaskId,
+                        draft: value,
+                        expectedVersion: expectedVersion,
+                        membershipInstanceId: targetMembershipInstanceId,
+                        originalStatus: origStatus,
+                        didEditStatus: editedStatus,
+                        originalDueDateTime: origDue,
+                        didEditDueDate: editedDue,
+                        isConflict: false,
+                        message: "保存「\(value.title)」失败：\(error.localizedDescription)",
+                        expectedUid: targetUid,
+                        expectedSessionId: targetSessionId
+                    )
+                    return nil
+                }
             }
-            if noteDraft == submittedNote {
-                noteDirty = false
-            }
-            if checklistDraft == submittedChecklist {
-                checklistDirty = false
-            }
-            if linkedResourcesDraft == submittedLinks {
-                linksDirty = false
-            }
-            TodoFeedbackEngine.shared.playLightTap()
-        } catch {
-            guard listId == submittedListId && task.id == submittedTaskId else {
-                return
-            }
-            errorMessage = error.localizedDescription
-        }
+        )
     }
 
     private func deleteTask() async {
-        let submittedListId = listId
-        let submittedTaskId = task.id
-        isSaving = true
-        defer { isSaving = false }
-        do {
-            _ = try await store.mutateTask(
-                listId: submittedListId,
-                taskId: submittedTaskId,
-                expectedVersion: task.version,
-                value: nil
-            )
-            guard listId == submittedListId && task.id == submittedTaskId else {
-                return
+        debounceTask?.cancel()
+        debounceTask = nil
+        didDelete = true
+        isDeleting = true
+        errorMessage = nil
+        defer { isDeleting = false }
+        let submittedListId = loadedListId.isEmpty ? listId : loadedListId
+        let submittedTaskId = loadedTaskId.isEmpty ? task.id : loadedTaskId
+        let submittedMembershipId = loadedMembershipInstanceId ?? snapshot.list.membershipInstanceId
+        let submittedUid = loadedUid
+        let submittedSessionId = loadedSessionId
+        let fallbackVersion = draftBaseVersion > 0 ? draftBaseVersion : task.version
+        let submittedKey = "\(submittedListId)::\(submittedTaskId)"
+        let queued = saveCoordinator.enqueue(
+            taskKey: submittedKey,
+            onStateChange: { saving in
+                if saving {
+                    savingTaskKeys.insert(submittedKey)
+                } else {
+                    savingTaskKeys.remove(submittedKey)
+                }
+            },
+            operation: { previousSavedVersion in
+                guard store.activeUid == submittedUid,
+                      store.activeSessionId == submittedSessionId
+                else {
+                    if loadedListId == submittedListId && loadedTaskId == submittedTaskId {
+                        didDelete = false
+                    }
+                    return nil
+                }
+                let expectedVersion = previousSavedVersion ?? fallbackVersion
+                do {
+                    _ = try await store.mutateTask(
+                        listId: submittedListId,
+                        taskId: submittedTaskId,
+                        expectedVersion: expectedVersion,
+                        value: nil,
+                        expectedUid: submittedUid,
+                        expectedSessionId: submittedSessionId,
+                        expectedMembershipInstanceId: submittedMembershipId
+                    )
+                    store.clearRecoverableDraft(listId: submittedListId, taskId: submittedTaskId)
+                    guard loadedListId == submittedListId && loadedTaskId == submittedTaskId else {
+                        return nil
+                    }
+                    onDeleted()
+                    return nil
+                } catch let apiError as SharedApiError {
+                    guard loadedListId == submittedListId && loadedTaskId == submittedTaskId else {
+                        return nil
+                    }
+                    didDelete = false
+                    if apiError.code == "version_conflict" {
+                        errorMessage = nil
+                    } else {
+                        failedOperation = .delete
+                        errorMessage = apiError.localizedDescription
+                    }
+                    return nil
+                } catch {
+                    guard loadedListId == submittedListId && loadedTaskId == submittedTaskId else {
+                        return nil
+                    }
+                    didDelete = false
+                    failedOperation = .delete
+                    errorMessage = error.localizedDescription
+                    return nil
+                }
             }
-            onDeleted()
-        } catch {
-            guard listId == submittedListId && task.id == submittedTaskId else {
-                return
-            }
-            errorMessage = error.localizedDescription
-        }
+        )
+        _ = await queued.value
     }
 }

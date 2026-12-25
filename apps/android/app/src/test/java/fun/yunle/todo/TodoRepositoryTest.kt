@@ -331,6 +331,24 @@ class TodoRepositoryTest {
         assertEquals("未保存的备注草稿", reconciled.noteText)
         assertEquals("未提交的步骤输入", reconciled.newStepText)
         assertTrue(reconciled.important)
+
+        // When checklist delta is applied immediately (auto-save), reconcile picks up remote updates cleanly
+        val step1 = `fun`.yunle.todo.data.model.TodoChecklistItem(id = "s-1", displayName = "步骤一", isChecked = false)
+        val taskWithStep = validLargeTask.copy(
+            value = validLargeTask.value.copy(checklistItems = listOf(step1)),
+        )
+        val cleanDraft = `fun`.yunle.todo.ui.TaskDetailDraft.fromTask(taskWithStep)
+        val updatedRemote = taskWithStep.copy(
+            version = taskWithStep.version + 1,
+            value = taskWithStep.value.copy(
+                title = "远端新标题",
+                checklistItems = listOf(step1.copy(isChecked = true)),
+            ),
+        )
+        val cleanReconciled = cleanDraft.reconcile(updatedRemote)
+        assertEquals("远端新标题", cleanReconciled.title)
+        assertTrue(cleanReconciled.checklistItems.first().isChecked)
+        assertFalse(cleanReconciled.checklistDirty)
     }
 
     @Test
