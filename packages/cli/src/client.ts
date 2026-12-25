@@ -24,6 +24,7 @@ import type {
   StoredSession,
   SyncPageResponse,
   TodoStatus,
+  TodoStreamEvent,
 } from './types.js'
 import { randomUUID } from 'node:crypto'
 import { YunleTodoError } from './types.js'
@@ -1335,6 +1336,113 @@ export class YunleTodoClient {
         value: merged,
       })
       return { record: result.record as PersonalTaskRecord }
+    }
+  }
+
+  /**
+   * Subscribe to the foreground SSE change stream at `GET /v1/todos/events`.
+   * Retries once with a refreshed token on HTTP 401 and resolves cleanly on EOF or abort.
+   */
+  async watchEvents(options: {
+    signal?: AbortSignal
+    onEvent?: (event: TodoStreamEvent) => void
+  } = {}): Promise<void> {
+    let session = await this.getSession()
+    this.assertSessionMatchesBoundary(session, '当前登录')
+
+    const send = (accessToken: string) =>
+      this.fetchImpl(`${this.apiOrigin}/v1/todos/events`, {
+        method: 'GET',
+        redirect: 'error',
+        headers: {
+          Accept: 'text/event-stream',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        signal: options.signal,
+      })
+
+    let response = await send(session.accessToken)
+    if (response.status === 401) {
+      const stale = session.accessToken
+      session = await this.getSession({ forceRefresh: true, staleAccessToken: stale })
+      this.assertSessionMatchesBoundary(session, '刷新后')
+      response = await send(session.accessToken)
+    }
+
+    const headerUid = response.headers.get('Yunle-Todo-Subject')?.trim()
+    if (headerUid && headerUid !== session.uid)
+      throw new YunleTodoError(409, 'subject_mismatch', `服务端返回主体 (${headerUid}) 与当前会话 (${session.uid}) 不一致`)
+
+    if (!response.ok)
+      throw await this.parseError(response)
+    if (!response.body)
+      throw new YunleTodoError(502, 'empty_event_stream', '服务端未返回事件流正文')
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    const emitFrame = (rawFrame: string) => {
+      const lines = rawFrame.split(/\r?\n/)
+      let eventName = ''
+      const dataLines: string[] = []
+      for (const line of lines) {
+        if (!line || line.startsWith(':'))
+          continue
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim()
+        }
+        else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart())
+        }
+      }
+      if (!eventName && dataLines.length === 0)
+        return
+      const dataRaw = dataLines.join('\n')
+      let parsed: Record<string, unknown> = {}
+      if (dataRaw) {
+        try {
+          const json: unknown = JSON.parse(dataRaw)
+          if (json && typeof json === 'object' && !Array.isArray(json))
+            parsed = json as Record<string, unknown>
+        }
+        catch {
+          parsed = { data: dataRaw }
+        }
+      }
+      const eventType = eventName || (typeof parsed.type === 'string'
+        ? parsed.type
+        : 'message')
+      options.onEvent?.({
+        ...parsed,
+        type: eventType,
+      })
+    }
+
+    try {
+      for (;;) {
+        if (options.signal?.aborted)
+          break
+        const { done, value } = await reader.read()
+        if (done)
+          break
+        buffer += decoder.decode(value, { stream: true })
+        let match = /\r?\n\r?\n/.exec(buffer)
+        while (match) {
+          const frame = buffer.slice(0, match.index)
+          buffer = buffer.slice(match.index + match[0].length)
+          emitFrame(frame)
+          if (options.signal?.aborted)
+            return
+          match = /\r?\n\r?\n/.exec(buffer)
+        }
+      }
+      buffer += decoder.decode()
+      if (buffer.trim() && !options.signal?.aborted)
+        emitFrame(buffer)
+    }
+    finally {
+      await reader.cancel().catch(() => {})
     }
   }
 

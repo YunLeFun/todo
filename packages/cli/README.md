@@ -54,6 +54,7 @@ ylf-todo start <id>
 ylf-todo wait <id> --note-append "已实现水印插件导出，请试用确认" --link https://...
 ylf-todo done <id> --link https://github.com/YunYouJun/saier/pull/123
 ylf-todo delete <id>   # 别名: rm；共享待办受服务端 canDelete 权限校验
+ylf-todo watch --json  # 订阅 /v1/todos/events SSE 实时变更事件流（可加 --once）
 ```
 
 ## 环境变量

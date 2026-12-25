@@ -103,6 +103,7 @@ const HELP_TEXT = `ylf-todo — 云待办 CLI（@yunlefun/todo）
               [--assign <uid|me|none>] [--important|--normal|--low] [--due <iso|none>]
   delete <id> [--mutation-id <uuid>]     删除待办（别名: rm；共享待办受 canDelete 权限校验）
   step <id> add <text> | check <step> | uncheck <step> | remove <step>
+  watch [--json] [--once]                订阅实时变更事件流（GET /v1/todos/events SSE）
 
 AI Skill:
   skill [--install] [--force]            输出内置 SKILL.md 或安装到 ~/.agents/skills/ylf-todo/
@@ -124,6 +125,7 @@ AI Skill:
   --client-id <id>                       覆盖 OAuth2 Client ID（默认 todo-cli）
   --redirect-uri <url>                   覆盖回环回调地址（默认 http://127.0.0.1:43821/oauth/callback）
   --trust-repo                           允许只读命令使用未在本机确认的 .yunle-todo.json
+  --once                                 watch 模式下收到首条事件后立即退出
   -h, --help                             显示帮助信息
 `
 
@@ -345,6 +347,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         'assign-me': { type: 'boolean', default: false },
         'no-assign': { type: 'boolean', default: false },
         'install': { type: 'boolean', default: false },
+        'once': { type: 'boolean', default: false },
         'task-id': { type: 'string' },
         'mutation-id': { type: 'string' },
       },
@@ -451,6 +454,76 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         },
         `UID: ${session.uid}\nAuth: ${session.authOrigin}\nAPI: ${session.apiOrigin}\nClient: ${session.clientId}\nScopes: ${session.scope}`,
       )
+      return 0
+    }
+
+    if (command === 'watch') {
+      const client = createClientForAuth(authConfig, store, env, options.fetchImpl)
+      const controller = new AbortController()
+      const onSignal = () => controller.abort()
+      process.once('SIGINT', onSignal)
+      process.once('SIGTERM', onSignal)
+      let backoffMs = 1000
+      let emittedOnce = false
+      const fatalCodes = new Set([
+        'subject_mismatch',
+        'origin_mismatch',
+        'not_logged_in',
+        'reauth_required',
+      ])
+      try {
+        while (!controller.signal.aborted) {
+          try {
+            await client.watchEvents({
+              signal: controller.signal,
+              onEvent: (event) => {
+                if (event.type === 'connected')
+                  backoffMs = 1000
+                if (asJson) {
+                  stdout(JSON.stringify(event))
+                }
+                else {
+                  stdout(`${event.timestamp ?? new Date().toISOString()} [${event.type}]${event.reason
+                    ? ` (${event.reason})`
+                    : ''}`)
+                }
+                if (values.once) {
+                  emittedOnce = true
+                  controller.abort()
+                }
+              },
+            })
+          }
+          catch (error) {
+            if (controller.signal.aborted)
+              break
+            if (
+              error instanceof YunleTodoError
+              && (error.status === 401 || error.status === 403 || fatalCodes.has(error.code))
+            ) {
+              throw error
+            }
+            stderr(`事件流已断开，${Math.round(backoffMs / 1000)} 秒后重连: ${error instanceof Error
+              ? error.message
+              : String(error)}`)
+          }
+          if (controller.signal.aborted || emittedOnce)
+            break
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, backoffMs)
+            const abortHandler = () => {
+              clearTimeout(timer)
+              resolve()
+            }
+            controller.signal.addEventListener('abort', abortHandler, { once: true })
+          })
+          backoffMs = Math.min(backoffMs * 2, 30_000)
+        }
+      }
+      finally {
+        process.off('SIGINT', onSignal)
+        process.off('SIGTERM', onSignal)
+      }
       return 0
     }
 

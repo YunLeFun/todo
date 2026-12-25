@@ -432,6 +432,14 @@ export interface SharedCopyProjectionResult {
   }
 }
 
+export interface TodoStreamEvent {
+  type: 'connected' | 'todos_changed' | 'shared_lists_changed' | string
+  uid?: string
+  reason?: string
+  timestamp?: string
+  [key: string]: unknown
+}
+
 export const DEFAULT_AUTH_ORIGIN = 'https://auth.yunle.fun'
 export const DEFAULT_API_ORIGIN = 'https://todo-api.yunle.fun'
 export const DEFAULT_CLIENT_ID = 'todo-cli'
