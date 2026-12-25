@@ -12,7 +12,19 @@ on:
   pull_request:
     paths: *apple-paths
   workflow_dispatch:
+    inputs:
+      platform:
+        type: choice
+        options: [all, ios, macos]
+        default: all
+        required: false
+        description: Target platform(s) to build and test
   workflow_call:
+    inputs:
+      platform:
+        type: string
+        default: all
+        required: false
 
 permissions:
   contents: read
@@ -23,15 +35,11 @@ concurrency:
 
 jobs:
   test:
-    name: ${{ matrix.platform }} build and tests
+    name: Apple build and tests
     runs-on: macos-latest
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [ios, macos]
+    timeout-minutes: 45
     env:
-      PLATFORM: ${{ matrix.platform }}
+      TARGET_PLATFORM: ${{ inputs.platform || 'all' }}
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
       - uses: actions/checkout@v4
@@ -44,25 +52,35 @@ jobs:
           xcodegen --version
           printf 'CODE_SIGN_IDENTITY = -\nDEVELOPMENT_TEAM =\n' > "$RUNNER_TEMP/ci.xcconfig"
           echo "XCODE_XCCONFIG_FILE=$RUNNER_TEMP/ci.xcconfig" >> "$GITHUB_ENV"
-      - name: Build debug app and run tests
+      - name: Build macOS debug app and run tests
+        if: (inputs.platform || 'all') == 'all' || inputs.platform == 'macos'
         run: |
           set -euo pipefail
-          if [[ "$PLATFORM" == ios ]]; then
-            script=apps/ios/scripts/ios-sim.sh
-            product=Debug-iphonesimulator
-            xcrun simctl list runtimes
-            xcrun simctl list devices available
-          else
-            script=apps/macos/scripts/macos-app.sh
-            product=Debug
-          fi
-          bash "$script" build
-          app="apps/$PLATFORM/build/DerivedData/Build/Products/$product/YunTodo.app"
-          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/YunTodo-$product.zip"
-          bash "$script" test
+          bash apps/macos/scripts/macos-app.sh build
+          app="apps/macos/build/DerivedData/Build/Products/Debug/YunTodo.app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/YunTodo-Debug.zip"
+          bash apps/macos/scripts/macos-app.sh test
       - uses: actions/upload-artifact@v4
+        if: (inputs.platform || 'all') == 'all' || inputs.platform == 'macos'
         with:
-          name: yuntodo-${{ matrix.platform }}-debug
-          path: ${{ runner.temp }}/YunTodo-*.zip
+          name: yuntodo-macos-debug
+          path: ${{ runner.temp }}/YunTodo-Debug.zip
+          if-no-files-found: error
+          retention-days: 7
+      - name: Build iOS debug app and run tests
+        if: (inputs.platform || 'all') == 'all' || inputs.platform == 'ios'
+        run: |
+          set -euo pipefail
+          xcrun simctl list runtimes
+          xcrun simctl list devices available
+          bash apps/ios/scripts/ios-sim.sh build
+          app="apps/ios/build/DerivedData/Build/Products/Debug-iphonesimulator/YunTodo.app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/YunTodo-Debug-iphonesimulator.zip"
+          bash apps/ios/scripts/ios-sim.sh test
+      - uses: actions/upload-artifact@v4
+        if: (inputs.platform || 'all') == 'all' || inputs.platform == 'ios'
+        with:
+          name: yuntodo-ios-debug
+          path: ${{ runner.temp }}/YunTodo-Debug-iphonesimulator.zip
           if-no-files-found: error
           retention-days: 7

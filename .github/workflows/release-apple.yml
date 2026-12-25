@@ -94,12 +94,8 @@ jobs:
         run: |
           [[ "$NOTES" =~ [^[:space:]] ]] || { echo 'Failed to resolve release notes'; exit 1; }
 
-  tests:
-    needs: validate
-    uses: ./.github/workflows/ci-apple.yml
-
   archive:
-    needs: [validate, tests]
+    needs: [validate]
     runs-on: macos-latest
     timeout-minutes: 90
     environment: ${{ inputs.mode == 'publish' && format('apple-{0}', inputs.platform) || 'apple-verify' }}
@@ -120,6 +116,20 @@ jobs:
             command -v asc || brew install asc
             asc version
           fi
+      - name: Run platform unit tests
+        run: |
+          set -euo pipefail
+          printf 'CODE_SIGN_IDENTITY = -\nDEVELOPMENT_TEAM =\n' > "$RUNNER_TEMP/ci.xcconfig"
+          trap 'rm -f "$RUNNER_TEMP/ci.xcconfig"' EXIT
+          if [[ "$PLATFORM" == ios ]]; then
+            script=apps/ios/scripts/ios-sim.sh
+            xcrun simctl list runtimes
+            xcrun simctl list devices available
+          else
+            script=apps/macos/scripts/macos-app.sh
+          fi
+          XCODE_XCCONFIG_FILE="$RUNNER_TEMP/ci.xcconfig" bash "$script" build
+          XCODE_XCCONFIG_FILE="$RUNNER_TEMP/ci.xcconfig" bash "$script" test
       - name: Import temporary distribution credentials
         if: inputs.mode == 'publish'
         env:
