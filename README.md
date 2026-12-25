@@ -2,7 +2,7 @@
 
 离线优先的云待办跨端工作台（Monorepo：`apps/web` + `apps/android` + `apps/ios` + `apps/macos` + `apps/windows` + `apps/server`），默认接入[云乐坊官方同步与开发者文档（docs.yunle.fun/apps/todo）](https://docs.yunle.fun/apps/todo)描述的 OAuth2 PKCE 授权与增量同步服务，同时支持完整自建部署。
 
-**[统一下载入口](https://www.yunle.fun/apps/todo)** · **免编译接入自建服务**：打开自建 Web，在账号菜单复制同步服务地址，再粘贴到 Android、iOS、macOS 或 Windows 客户端的「同步服务」设置。详见[接入步骤与生效时间](docs/self-hosting.md#客户端免编译接入)。
+**[统一下载入口](https://www.yunle.fun/apps/todo)** · **[常见问题（FAQ）](docs/faq.md)** · **免编译接入自建服务**：打开自建 Web，在账号菜单复制同步服务地址，再粘贴到 Android、iOS、macOS 或 Windows 客户端的「同步服务」设置。详见[接入步骤与生效时间](docs/self-hosting.md#客户端免编译接入)。
 
 ## 仓库结构
 
