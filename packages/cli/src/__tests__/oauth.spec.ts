@@ -250,7 +250,7 @@ describe('oauth', () => {
     })).rejects.toMatchObject({ status: 401, code: 'reauth_required' })
   })
 
-  it('ignores unrelated stale callbacks and keeps waiting for the active state', async () => {
+  it.each(['success', 'failure'])('keeps waiting after stale callbacks and shows the active %s page', async (outcome) => {
     const dir = makeTempDir()
     const store = new FileCredentialStore({
       filePath: join(dir, 'creds.json'),
@@ -269,10 +269,15 @@ describe('oauth', () => {
       redirectUri,
     })
 
-    const session = await loginWithPkce({
+    let onAuthorizeUrl!: (url: string) => void
+    const authorizeUrl = new Promise<string>((resolve) => {
+      onAuthorizeUrl = resolve
+    })
+    const login = loginWithPkce({
       config,
       store,
       open: false,
+      onAuthorizeUrl,
       lockPath: join(dir, 'refresh.lock'),
       fetchImpl: async (input) => {
         const url = String(input)
@@ -288,21 +293,35 @@ describe('oauth', () => {
           headers: { 'Yunle-Todo-Subject': 'uid-ok' },
         })
       },
-      onAuthorizeUrl: async (rawUrl) => {
-        const state = new URL(rawUrl).searchParams.get('state')!
-        const stale = await fetch(`${redirectUri}?code=old&state=stale-state&iss=${encodeURIComponent('http://127.0.0.1:19999/api/auth')}`)
-        expect(stale.status).toBe(400)
-        expect(stale.headers.get('content-security-policy')).toContain('default-src \'none\'')
-        // Malformed request without matching state must also be ignored.
-        const malformed = await fetch(`${redirectUri}?foo=bar`)
-        expect(malformed.status).toBe(400)
-        const okRes = await fetch(`${redirectUri}?code=new&state=${encodeURIComponent(state)}&iss=${encodeURIComponent('http://127.0.0.1:19999/api/auth')}`)
-        expect(okRes.status).toBe(200)
-        expect(okRes.headers.get('content-security-policy')).toContain('default-src \'none\'')
-        expect(await okRes.text()).toContain('云待办 CLI 授权成功')
-      },
     })
-    expect(session.uid).toBe('uid-ok')
+    const state = new URL(await authorizeUrl).searchParams.get('state')!
+    const iss = encodeURIComponent(`${config.authOrigin}/api/auth`)
+    const stale = await fetch(`${redirectUri}?code=old&state=stale-state&iss=${iss}`)
+    expect(stale.status).toBe(400)
+    expect(stale.headers.get('content-security-policy')).toContain('default-src \'none\'')
+    const stalePage = await stale.text()
+    expect(stalePage).toContain('最新的授权链接')
+    expect(stalePage).not.toContain('ylf-todo login')
+    // Malformed request without matching state must also be ignored.
+    const malformed = await fetch(`${redirectUri}?foo=bar`)
+    expect(malformed.status).toBe(400)
+
+    const success = outcome === 'success'
+    const params = success ? 'code=mock-auth-code' : 'error=access_denied&error_description=provider-detail'
+    const [response] = await Promise.all([
+      fetch(`${redirectUri}?${params}&state=${encodeURIComponent(state)}&iss=${iss}`),
+      success
+        ? expect(login).resolves.toMatchObject({ uid: 'uid-ok' })
+        : expect(login).rejects.toMatchObject({ code: 'access_denied', message: 'provider-detail' }),
+    ])
+    expect(response.status).toBe(success ? 200 : 400)
+    expect(response.headers.get('content-security-policy')).toContain('default-src \'none\'')
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    const html = await response.text()
+    expect(html).toContain(success ? '云待办 CLI 授权成功' : '云待办 CLI 授权失败')
+    expect(html).toContain(success ? '返回终端查看登录结果' : 'ylf-todo login')
+    expect(html).not.toContain(state)
+    expect(html).not.toMatch(/mock-auth-code|provider-detail|<script\b/i)
   })
 
   it('aborts pending login write when logout happens concurrently', async () => {
