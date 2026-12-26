@@ -1080,22 +1080,12 @@ async function handleDeleteTask() {
         </div>
 
         <div v-if="taskTags.length" class="mb-2.5 flex flex-wrap gap-1.5">
-          <span
+          <TagColorMenu
             v-for="tag in taskTags"
             :key="tag"
-            class="text-xs px-2 py-0.5 border rounded-ylf-pill inline-flex gap-1.5 max-w-full items-center"
-            :class="getTagColorStyle(tag).pill"
-          >
-            <TagColorMenu :tag="tag" />
-            <button
-              type="button"
-              :aria-label="`移除标签 ${tag}`"
-              class="rounded-ylf-pill opacity-75 shrink-0 grid h-4 w-4 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft/80 hover:opacity-100"
-              @click="removeTaskTag(tag)"
-            >
-              <span class="i-lucide-x size-3" />
-            </button>
-          </span>
+            :tag="tag"
+            @remove="removeTaskTag"
+          />
         </div>
 
         <form class="flex gap-2 items-center" @submit.prevent="addTaskTag()">

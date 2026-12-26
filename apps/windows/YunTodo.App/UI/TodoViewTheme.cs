@@ -164,7 +164,12 @@ public static class TodoViewTheme
         else settings[TagColorKey(key)] = index;
 #endif
         TagColors[key] = index;
-        s_tagBadgeCache?.Clear();
+        if (s_tagBadgeCache is { } badges)
+        {
+            // Labels preserve capitalization, but both themes share the same preference.
+            foreach (var entry in badges.Keys.Where(k => string.Equals(k.Label, tag, StringComparison.OrdinalIgnoreCase)).ToArray())
+                badges.Remove(entry);
+        }
     }
 
     public static Color GetTagColor(string tagName, bool isDark)

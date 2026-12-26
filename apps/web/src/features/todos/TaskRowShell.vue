@@ -69,7 +69,10 @@ function handleRowClick(event: MouseEvent) {
 }
 
 const isVisuallyCompleted = computed(() => props.completed || props.lingeringCompleted)
-const visibleTags = computed(() => props.tags.slice(0, 3))
+const visibleTags = computed(() => props.tags.slice(0, 3).map(tag => ({
+  tag,
+  color: getTagColorStyle(tag),
+})))
 const overflowTagCount = computed(() => Math.max(0, props.tags.length - 3))
 </script>
 
@@ -159,14 +162,14 @@ const overflowTagCount = computed(() => Math.max(0, props.tags.length - 3))
         class="mt-1.5 flex flex-wrap gap-1.5 items-center"
       >
         <button
-          v-for="tag in visibleTags"
+          v-for="{ tag, color } in visibleTags"
           :key="tag"
           type="button"
           class="text-[11px] px-2 py-0.5 border rounded-ylf-pill inline-flex shrink-0 gap-1.5 max-w-120px cursor-pointer transition items-center hover:opacity-85"
-          :class="getTagColorStyle(tag).pill"
+          :class="color.pill"
           @click.stop="emit('selectTag', tag)"
         >
-          <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getTagColorStyle(tag).dot" aria-hidden="true" />
+          <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="color.dot" aria-hidden="true" />
           <span class="truncate">{{ tag }}</span>
         </button>
         <span

@@ -20,17 +20,19 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.data.model.TodoTagHelper
 
-private class TagColors(private val prefs: SharedPreferences) {
+internal class TagColors(private val prefs: SharedPreferences) {
     private val colors = mutableStateMapOf<String, Int>().apply {
         prefs.all.forEach { (key, value) ->
             if (value is Int && value in TodoTagHelper.PRESETS.indices) put(key, value)
         }
     }
 
-    fun selection(tag: String) = colors[TodoTagHelper.tagKey(tag)] ?: -1
+    fun selectionForKey(key: String) = colors[key] ?: -1
 
     fun select(tag: String, index: Int) {
+        if (index != -1 && index !in TodoTagHelper.PRESETS.indices) return
         val key = TodoTagHelper.tagKey(tag)
+        if (selectionForKey(key) == index) return
         if (index < 0) {
             colors.remove(key)
             prefs.edit().remove(key).apply()
@@ -53,17 +55,26 @@ fun ProvideTagColors(uid: String, content: @Composable () -> Unit) {
 }
 
 @Composable
-fun tagAccent(tag: String): Color {
-    val index = LocalTagColors.current?.selection(tag) ?: -1
-    return Color(TodoTagHelper.accentColorHex(TodoTagHelper.PRESETS.getOrNull(index) ?: tag))
+private fun selectedTagColor(tag: String): Int {
+    val colors = LocalTagColors.current
+    val selection by remember(colors, tag) {
+        val key = TodoTagHelper.tagKey(tag)
+        derivedStateOf { colors?.selectionForKey(key) ?: -1 }
+    }
+    return selection
 }
+
+@Composable
+fun tagAccent(tag: String, selection: Int = selectedTagColor(tag)): Color =
+    remember(tag, selection) { Color(TodoTagHelper.accentColorHex(tag, selection)) }
 
 @Composable
 fun EditableTagChip(tag: String, onRemove: () -> Unit) {
     val colors = LocalTagColors.current
     var expanded by remember(colors, tag) { mutableStateOf(false) }
     val preset = tag in TodoTagHelper.PRESETS
-    val accent = tagAccent(tag)
+    val selection = selectedTagColor(tag)
+    val accent = tagAccent(tag, selection)
     Box {
         FilterChip(
             selected = true,
@@ -81,10 +92,10 @@ fun EditableTagChip(tag: String, onRemove: () -> Unit) {
                 DropdownMenuItem(
                     text = { Text(name) },
                     leadingIcon = {
-                        val dot = Color(TodoTagHelper.accentColorHex(TodoTagHelper.PRESETS.getOrNull(index) ?: tag))
+                        val dot = Color(TodoTagHelper.accentColorHex(tag, index))
                         Box(Modifier.size(12.dp).background(dot, CircleShape))
                     },
-                    trailingIcon = { if (colors?.selection(tag) == index) Text("✓") },
+                    trailingIcon = { if (selection == index) Text("✓") },
                     onClick = {
                         colors?.select(tag, index)
                         expanded = false

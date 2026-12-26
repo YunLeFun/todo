@@ -2578,8 +2578,7 @@ public sealed partial class MainWindow : Window
                 ? TodoViewTheme.MyDayBadgeBrush(isDark)
                 : (Application.Current.Resources["TextFillColorPrimaryBrush"] as Brush ?? TodoViewTheme.MutedBrush(isDark));
 
-            if (shouldResetDraftFields)
-                RebuildInspectorTagsPreview(InspectorTagsPreviewPanel, InspectorTagsBox.Text, isDark);
+            RebuildInspectorTagsPreview(InspectorTagsPreview, InspectorTagsBox, isDark);
 
             var presetTag = ViewModel.DraftRecurrencePreset.ToString();
             foreach (var obj in InspectorRecurrenceCombo.Items)
@@ -2730,8 +2729,9 @@ public sealed partial class MainWindow : Window
                     _sharedDraftImportant = task.IsImportant;
                     _sharedDraftImportanceDirty = false;
                 }
-                PopulateSharedInspectorFields(restorePayload ?? task.Value, snapshot, isDark);
+                PopulateSharedInspectorFields(restorePayload ?? task.Value, snapshot);
             }
+            RebuildInspectorTagsPreview(SharedTagsPreview, SharedTagsBox, isDark);
 
             var displayCompleted = restorePayload is not null
                 ? restorePayload.IsCompleted
@@ -2802,15 +2802,22 @@ public sealed partial class MainWindow : Window
     private string TagColorScope =>
         $"{_app.Deployment.DeploymentKey}\0{_app.Coordinator.AuthClient.CurrentSnapshot.Subject}";
 
-    private void RebuildInspectorTagsPreview(StackPanel panel, string? rawTags, bool isDark)
+    private sealed record TagPreviewState(string Owner, string Text, bool IsDark);
+
+    private void RebuildInspectorTagsPreview(ScrollViewer preview, TextBox input, bool isDark)
     {
+        var owner = TagColorScope;
+        var state = new TagPreviewState(owner, input.Text ?? "", isDark);
+        if (state.Equals(preview.Tag)) return;
+        preview.Tag = state;
+        var panel = (StackPanel)preview.Content;
         panel.Children.Clear();
         var parsed = TodoRepository.NormalizeTags(
-            (rawTags ?? "").Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries));
-        var badges = TodoViewTheme.BuildTagBadges(parsed, isDark, maxCount: 10);
+            state.Text.Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries));
+        var badges = TodoViewTheme.BuildTagBadges(parsed, isDark, maxCount: TodoTagHelper.MaxCount);
         if (badges.Count == 0)
         {
-            panel.Visibility = Visibility.Collapsed;
+            preview.Visibility = Visibility.Collapsed;
             return;
         }
 
@@ -2836,43 +2843,54 @@ public sealed partial class MainWindow : Window
                 continue;
             }
 
-            var owner = TagColorScope;
-            var menu = new MenuFlyout();
-            string[] choices = ["自动", "红色", "橙色", "黄色", "绿色", "蓝色", "紫色"];
-            for (var i = 0; i < choices.Length; i++)
-            {
-                var index = i - 1;
-                var item = new ToggleMenuFlyoutItem
-                {
-                    Text = choices[i],
-                    IsChecked = TodoViewTheme.SelectedTagColor(tag) == index,
-                };
-                item.Click += (_, _) =>
-                {
-                    if (owner != TagColorScope) return;
-                    TodoViewTheme.SetTagColor(tag, index);
-                    _tagsStructureSignature = null;
-                    _lastTagFilterStripSignature = null;
-                    RebuildInspectorTagsPreview(panel, rawTags, isDark);
-                    FlushScopeImmediate(UiRefreshScope.SidebarStructure | UiRefreshScope.TaskList
-                        | UiRefreshScope.TagFilterStrip | UiRefreshScope.Autocomplete | UiRefreshScope.HeaderAndTheme);
-                };
-                menu.Items.Add(item);
-            }
             ToolTipService.SetToolTip(button, "设置本机同名标签的颜色");
-            button.Flyout = menu;
+            button.Click += (sender, _) => ShowTagColorMenu((Button)sender, tag, owner, preview, input);
         }
-        panel.Visibility = Visibility.Visible;
+        preview.Visibility = Visibility.Visible;
+    }
+
+    private void ShowTagColorMenu(Button anchor, string tag, string owner, ScrollViewer preview, TextBox input)
+    {
+        if (_isDetached || owner != TagColorScope) return;
+        var selected = TodoViewTheme.SelectedTagColor(tag);
+        var menu = new MenuFlyout();
+        string[] choices = ["自动", "红色", "橙色", "黄色", "绿色", "蓝色", "紫色"];
+        for (var i = 0; i < choices.Length; i++)
+        {
+            var index = i - 1;
+            var item = new ToggleMenuFlyoutItem
+            {
+                Text = choices[i],
+                IsChecked = selected == index,
+            };
+            item.Click += (_, _) =>
+            {
+                if (_isDetached || owner != TagColorScope || selected == index) return;
+                TodoViewTheme.SetTagColor(tag, index);
+                InspectorTagsPreview.Tag = null;
+                SharedTagsPreview.Tag = null;
+                _tagsStructureSignature = null;
+                _lastTagFilterStripSignature = null;
+                RebuildInspectorTagsPreview(preview, input, IsDarkTheme);
+                FlushScopeImmediate(UiRefreshScope.SidebarStructure | UiRefreshScope.TaskList
+                    | UiRefreshScope.TagFilterStrip | UiRefreshScope.Autocomplete | UiRefreshScope.HeaderAndTheme);
+            };
+            menu.Items.Add(item);
+        }
+        menu.ShowAt(anchor);
     }
 
     private void OnInspectorTagsBoxTextChanged(object sender, TextChangedEventArgs e)
     {
         if (!_suppressInspectorEvents)
-            RebuildInspectorTagsPreview(InspectorTagsPreviewPanel, InspectorTagsBox.Text, IsDarkTheme);
+            RebuildInspectorTagsPreview(InspectorTagsPreview, InspectorTagsBox, IsDarkTheme);
     }
 
-    private void OnSharedTagsBoxTextChanged(object sender, TextChangedEventArgs e) =>
-        RebuildInspectorTagsPreview(SharedTagsPreviewPanel, SharedTagsBox.Text, IsDarkTheme);
+    private void OnSharedTagsBoxTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!_suppressInspectorEvents)
+            RebuildInspectorTagsPreview(SharedTagsPreview, SharedTagsBox, IsDarkTheme);
+    }
 
     private List<string> GetVisibleSelectablePersonalTaskIds()
     {
@@ -6006,7 +6024,7 @@ public sealed partial class MainWindow : Window
         return null;
     }
 
-    private void PopulateSharedInspectorFields(SharedTaskValue? value, SharedListSnapshot snapshot, bool isDark)
+    private void PopulateSharedInspectorFields(SharedTaskValue? value, SharedListSnapshot snapshot)
     {
         var nextTitle = value?.Title ?? "";
         if (!string.Equals(SharedInspectorTitleBox.Text, nextTitle, StringComparison.Ordinal))
@@ -6029,7 +6047,6 @@ public sealed partial class MainWindow : Window
             foreach (var step in sharedSteps)
                 _sharedChecklistItems.Add(step);
         }
-        RebuildInspectorTagsPreview(SharedTagsPreviewPanel, SharedTagsBox.Text, isDark);
     }
 
     private void PreserveConflictedSharedDraftIfVisible()

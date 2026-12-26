@@ -1,6 +1,8 @@
 package `fun`.yunle.todo
 
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.remember
 import `fun`.yunle.todo.ui.ProvideTagColors
 import android.content.Intent
 import android.os.Bundle
@@ -34,9 +36,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             TodoTheme {
                 val snapshot = app.repository.snapshot.collectAsState()
-                ProvideTagColors(snapshot.value.activeUid) {
+                val activeUid by remember(snapshot) { derivedStateOf { snapshot.value.activeUid } }
+                ProvideTagColors(activeUid) {
                     TodoHomeScreen(
                         repository = app.repository,
+                        snapshotState = snapshot,
                         authManager = app.authManager,
                         sharedListsRepository = app.sharedListsRepository,
                         attachmentManager = app.attachmentManager,

@@ -1,4 +1,4 @@
-import { shallowRef } from 'vue'
+import { ref, toRaw } from 'vue'
 
 export const MAX_TASK_TAGS = 10
 export const MAX_TASK_TAG_LENGTH = 32
@@ -297,8 +297,9 @@ export function matchesTagSearch(rawTags: unknown, rawQuery: string): boolean {
   return tags.some(tag => tag.toLowerCase().includes(tagNeedle))
 }
 
-export function getTagColorIndex(name: string): number {
-  const key = normalizeTagName(name).toLowerCase() || name.trim().normalize('NFC').toLowerCase()
+function automaticTagColorIndex(lookupKey: string): number {
+  // Imported #tags share an automatic color but keep their own preference key.
+  const key = lookupKey.replace(/^[\s#＃]+/, '') || lookupKey
   if (Object.hasOwn(PRESET_COLOR_ALIASES, key))
     return PRESET_COLOR_ALIASES[key]!
   let hash = 0
@@ -308,7 +309,12 @@ export function getTagColorIndex(name: string): number {
   return hash % TAG_COLOR_STYLES.length
 }
 
-const colors = shallowRef(new Map<string, number>())
+export function getTagColorIndex(name: string): number {
+  return automaticTagColorIndex(tagLookupKey(name))
+}
+
+// Replace the map on account switch, but track individual keys while editing.
+const colors = ref(new Map<string, number>())
 let colorStorageKey = ''
 
 export function activateTagColors(deployment: string, uid: string) {
@@ -332,15 +338,18 @@ export function selectedTagColor(tag: string) {
 }
 
 export function setTagColor(tag: string, index: number) {
-  const next = new Map(colors.value)
   const key = tagLookupKey(tag)
-  if (Number.isInteger(index) && TAG_COLOR_STYLES[index])
-    next.set(key, index)
+  const next = Number.isInteger(index) && TAG_COLOR_STYLES[index]
+    ? index
+    : -1
+  if ((colors.value.get(key) ?? -1) === next)
+    return
+  if (next >= 0)
+    colors.value.set(key, next)
   else
-    next.delete(key)
-  colors.value = next
+    colors.value.delete(key)
   try {
-    localStorage.setItem(colorStorageKey, JSON.stringify(Object.fromEntries(next)))
+    localStorage.setItem(colorStorageKey, JSON.stringify(Object.fromEntries(toRaw(colors.value))))
   }
   catch {
     // Keep the preference for this session.
@@ -348,7 +357,8 @@ export function setTagColor(tag: string, index: number) {
 }
 
 export function getTagColorStyle(name: string): TagColorStyle {
-  return TAG_COLOR_STYLES[selectedTagColor(name)] ?? TAG_COLOR_STYLES[getTagColorIndex(name)]!
+  const key = tagLookupKey(name)
+  return TAG_COLOR_STYLES[colors.value.get(key) ?? automaticTagColorIndex(key)]!
 }
 
 export const MAX_SHARED_GROUP_TAGS = 50

@@ -102,7 +102,7 @@ nonisolated enum TodoColors {
     ]
 
     @MainActor static func tagAccentColor(for name: String) -> Color {
-        tagPalette[TagColorPreferences.shared.selection(name) ?? TodoTagHelper.colorIndex(for: name)]
+        tagPalette[TagColorPreferences.shared.colorIndex(for: name)]
     }
 
     static let memberAvatarPalette: [Color] = [
@@ -175,9 +175,17 @@ nonisolated enum TodoColors {
 @MainActor @Observable
 final class TagColorPreferences {
     static let shared = TagColorPreferences()
+
+    private struct Lookup {
+        let key: String
+        let automatic: Int
+        let colorPath: KeyPath<TagColorPreferences, Int?>
+    }
+
     private let defaults: UserDefaults
     private(set) var uid: String?
-    private var colors: [String: Int] = [:]
+    @ObservationIgnored private var colors: [String: Int] = [:]
+    @ObservationIgnored private var lookups: [String: Lookup] = [:]
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -186,18 +194,42 @@ final class TagColorPreferences {
     func activate(_ uid: String) {
         guard self.uid != uid else { return }
         self.uid = uid
-        colors = defaults.dictionary(forKey: "tagColors.v1.\(uid)") as? [String: Int] ?? [:]
+        lookups.removeAll()
+        let saved = defaults.dictionary(forKey: "tagColors.v1.\(uid)") as? [String: Int] ?? [:]
+        colors = saved.filter { TodoColors.tagPalette.indices.contains($0.value) }
+    }
+
+    private func lookup(_ tag: String) -> Lookup {
+        if let cached = lookups[tag] { return cached }
+        let key = TodoTagHelper.tagKey(tag)
+        let result = Lookup(key: key, automatic: TodoTagHelper.colorIndex(for: tag), colorPath: \.colors[key])
+        if lookups.count >= 512 { lookups.removeAll(keepingCapacity: true) }
+        lookups[tag] = result
+        return result
+    }
+
+    // Observe the account and just this tag, even when the tag has no override yet.
+    private func selection(_ info: Lookup) -> Int? {
+        guard uid != nil else { return nil }
+        access(keyPath: info.colorPath)
+        return colors[info.key]
+    }
+
+    func colorIndex(for tag: String) -> Int {
+        let info = lookup(tag)
+        return selection(info) ?? info.automatic
     }
 
     func selection(_ tag: String) -> Int? {
-        guard let index = colors[TodoTagHelper.tagKey(tag)],
-              TodoColors.tagPalette.indices.contains(index) else { return nil }
-        return index
+        selection(lookup(tag))
     }
 
     func set(_ index: Int?, for tag: String, owner: String?) {
         guard let uid, owner == uid else { return }
-        colors[TodoTagHelper.tagKey(tag)] = index
+        if let index, !TodoColors.tagPalette.indices.contains(index) { return }
+        let info = lookup(tag)
+        guard colors[info.key] != index else { return }
+        withMutation(keyPath: info.colorPath) { colors[info.key] = index }
         defaults.set(colors, forKey: "tagColors.v1.\(uid)")
     }
 }
@@ -234,8 +266,8 @@ struct TagColorMenu: View {
                 label
             }
             #if os(macOS)
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            // The borderless menu style drops the color dot from the custom label.
+            .menuStyle(.button)
             #endif
             .menuIndicator(.hidden)
             .buttonStyle(.plain)

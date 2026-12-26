@@ -519,7 +519,8 @@ object TodoTagHelper {
         return (unsigned % PALETTE_HEX.size).toInt()
     }
 
-    fun accentColorHex(name: String): Long = PALETTE_HEX[colorIndex(name)]
+    fun accentColorHex(name: String, selection: Int = -1): Long =
+        PALETTE_HEX.getOrNull(selection) ?: PALETTE_HEX[colorIndex(name)]
 
     fun normalizeGroupTags(rawTags: List<String>): List<String> =
         normalize(rawTags, maxItems = MAX_GROUP_TAGS, maxCodePoints = MAX_LENGTH)

@@ -1,5 +1,6 @@
 import { createPinia, setActivePinia } from 'pinia'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { createApp, h, nextTick, watchSyncEffect } from 'vue'
 import {
   activateTagColors,
   applyTagAutocomplete,
@@ -18,8 +19,84 @@ import {
   setTagColor,
 } from '@/features/sync'
 import { useTodoStore } from '../store'
+import TagColorMenu from '../TagColorMenu.vue'
+import TaskRowShell from '../TaskRowShell.vue'
 
 describe('tags', () => {
+  it('updates only the affected color and skips redundant storage writes', () => {
+    activateTagColors('test', 'scoped-updates')
+    const write = vi.spyOn(Storage.prototype, 'setItem')
+    const render = vi.fn(() => getTagColorStyle('Work').index)
+    const stop = watchSyncEffect(() => {
+      render()
+    })
+    try {
+      setTagColor('Home', 3)
+      expect(render).toHaveBeenCalledTimes(1)
+      setTagColor('WORK', 0)
+      setTagColor('work', 0)
+      expect(render).toHaveBeenCalledTimes(2)
+      expect(render).toHaveLastReturnedWith(0)
+      setTagColor('work', -1)
+      setTagColor('work', -1)
+      expect(render).toHaveBeenCalledTimes(3)
+      expect(write).toHaveBeenCalledTimes(3)
+    }
+    finally {
+      stop()
+      write.mockRestore()
+      setTagColor('Home', -1)
+      setTagColor('Work', -1)
+    }
+  })
+
+  it('keeps list and inspector dots in sync when switching colors and accounts', async () => {
+    activateTagColors('test', 'tag-menu')
+    const container = document.createElement('div')
+    const remove = vi.fn()
+    const app = createApp(() => [
+      h(TaskRowShell, {
+        taskId: '1',
+        title: 'Demo',
+        completed: false,
+        important: false,
+        selected: true,
+        tags: ['advjs'],
+      }),
+      h(TagColorMenu, { tag: 'ADVJS', onRemove: remove }),
+      h(TagColorMenu, { tag: '绿色类别' }),
+    ])
+    try {
+      app.mount(container)
+      const select = container.querySelector('select')!
+      expect(container.querySelectorAll('select')).toHaveLength(1)
+      expect(container.querySelectorAll('.bg-amber-500')).toHaveLength(2)
+      select.value = '5'
+      select.dispatchEvent(new Event('change'))
+      await nextTick()
+      expect(container.querySelectorAll('.bg-violet-500')).toHaveLength(2)
+      activateTagColors('test', 'another-account')
+      await nextTick()
+      expect(select.value).toBe('-1')
+      expect(container.querySelectorAll('.bg-amber-500')).toHaveLength(2)
+      activateTagColors('test', 'tag-menu')
+      await nextTick()
+      expect(select.value).toBe('5')
+      select.value = '-1'
+      select.dispatchEvent(new Event('change'))
+      await nextTick()
+      expect(container.querySelectorAll('.bg-amber-500')).toHaveLength(2)
+      expect(remove).not.toHaveBeenCalled()
+      container.querySelector<HTMLButtonElement>('button[aria-label="移除标签 ADVJS"]')!.click()
+      expect(remove).toHaveBeenCalledWith('ADVJS')
+    }
+    finally {
+      app.unmount()
+      activateTagColors('test', 'tag-menu')
+      setTagColor('advjs', -1)
+    }
+  })
+
   it('persists color per account and restores automatic colors without changing tag identity', () => {
     activateTagColors('test', 'a')
     const automatic = getTagColorStyle('Work').index

@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Observation
 #if os(iOS)
 import UIKit
 #endif
@@ -706,16 +707,44 @@ extension TodoJsonAndDateTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let prefs = TagColorPreferences(defaults: defaults)
         prefs.activate("a")
+        let automatic = TodoTagHelper.colorIndex(for: "Work")
+        XCTAssertEqual(prefs.colorIndex(for: "Work"), automatic)
         XCTAssertNil(prefs.selection("Work"))
+        let edited = expectation(description: "The matching tag refreshes")
+        withObservationTracking {
+            _ = prefs.colorIndex(for: "work")
+        } onChange: {
+            edited.fulfill()
+        }
         prefs.set(0, for: "Work", owner: "a")
+        wait(for: [edited], timeout: 1)
         XCTAssertEqual(prefs.selection("work"), 0)
+        XCTAssertEqual(prefs.colorIndex(for: "WORK"), 0)
+        XCTAssertNil(prefs.selection("#Work"))
+        XCTAssertEqual(prefs.colorIndex(for: "#Work"), automatic)
+        let switched = expectation(description: "Switching accounts refreshes the tag")
+        withObservationTracking {
+            _ = prefs.colorIndex(for: "Work")
+        } onChange: {
+            switched.fulfill()
+        }
         prefs.activate("b")
+        wait(for: [switched], timeout: 1)
         prefs.set(3, for: "Work", owner: "a")
         XCTAssertNil(prefs.selection("work"))
+        XCTAssertEqual(prefs.colorIndex(for: "Work"), automatic)
         prefs.activate("a")
         XCTAssertEqual(prefs.selection("WORK"), 0)
         prefs.set(nil, for: "work", owner: "a")
         XCTAssertNil(prefs.selection("Work"))
+        XCTAssertEqual(prefs.colorIndex(for: "WORK"), automatic)
+        withObservationTracking {
+            _ = prefs.colorIndex(for: "Work")
+        } onChange: {
+            XCTFail("Duplicate and unrelated changes should not invalidate the Work tag")
+        }
+        prefs.set(nil, for: "WORK", owner: "a")
+        prefs.set(1, for: "Home", owner: "a")
     }
 
     private func makeTestCGImage(width: Int, height: Int, opaque: Bool = false) throws -> CGImage {

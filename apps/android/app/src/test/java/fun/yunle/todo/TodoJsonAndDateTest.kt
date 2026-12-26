@@ -1,5 +1,6 @@
 package `fun`.yunle.todo
 
+import android.content.SharedPreferences
 import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.PlannedHorizon
 import `fun`.yunle.todo.data.TodoDateUtils
@@ -8,6 +9,7 @@ import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.model.TodoChecklistItem
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
+import `fun`.yunle.todo.ui.TagColors
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,12 +18,40 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.time.LocalDate
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class TodoJsonAndDateTest {
+    @Test
+    fun tagColorOverridesAreScopedAndOnlyPersistChanges() {
+        val context = RuntimeEnvironment.getApplication()
+        val prefs = context.getSharedPreferences("tag-colors-a", 0)
+        var edits = 0
+        val colors = TagColors(object : SharedPreferences by prefs {
+            override fun edit(): SharedPreferences.Editor {
+                edits++
+                return prefs.edit()
+            }
+        })
+        val tag = "advjs"
+        val automatic = TodoTagHelper.accentColorHex(tag)
+        assertEquals(TodoTagHelper.accentColorHex("黄色类别"), automatic)
+        colors.select("ADVJS", 5)
+        colors.select(tag, 5)
+        assertEquals(1, edits)
+        val selected = TagColors(prefs).selectionForKey(tag)
+        assertEquals(TodoTagHelper.accentColorHex("紫色类别"), TodoTagHelper.accentColorHex(tag, selected))
+        assertEquals(-1, colors.selectionForKey("#advjs"))
+        assertEquals(-1, TagColors(context.getSharedPreferences("tag-colors-b", 0)).selectionForKey(tag))
+        colors.select(tag, -1)
+        colors.select(tag, -1)
+        assertEquals(2, edits)
+        assertEquals(-1, TagColors(prefs).selectionForKey(tag))
+        assertEquals(automatic, TodoTagHelper.accentColorHex(tag, colors.selectionForKey(tag)))
+    }
 
     @Test
     fun parsesAndUpdatesChecklistItemsWhilePreservingUnknownFields() {

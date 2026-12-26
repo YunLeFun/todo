@@ -86,6 +86,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -142,6 +143,7 @@ import `fun`.yunle.todo.data.GuestMigrationOutcome
 import `fun`.yunle.todo.data.SyncUiState
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
+import `fun`.yunle.todo.data.TodoUiSnapshot
 import `fun`.yunle.todo.data.sync.TodoAttachmentManager
 import `fun`.yunle.todo.data.model.ListGroupPreferences
 import `fun`.yunle.todo.data.model.MyDayDisplayMode
@@ -211,6 +213,7 @@ enum class TodoSortMode(val key: String, val label: String) {
 @Composable
 fun TodoHomeScreen(
     repository: TodoRepository,
+    snapshotState: State<TodoUiSnapshot>,
     authManager: TodoAuthManager,
     sharedListsRepository: SharedListsRepository? = null,
     attachmentManager: TodoAttachmentManager? = null,
@@ -228,7 +231,7 @@ fun TodoHomeScreen(
     onSyncNow: () -> Unit = {},
     onSignOut: () -> Unit = {},
 ) {
-    val snapshot by repository.snapshot.collectAsState()
+    val snapshot by snapshotState
     val syncState by repository.syncState.collectAsState()
     val authSnapshot by authManager.snapshot.collectAsState()
     val guestMigrationPromptState = remember(pendingGuestMigrationPrompt) {
