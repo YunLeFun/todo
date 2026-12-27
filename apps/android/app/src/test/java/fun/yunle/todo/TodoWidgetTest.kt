@@ -117,16 +117,31 @@ class TodoWidgetTest {
     fun onlyTheMatchingWidgetRowReturnsToTheLauncher() {
         val context = RuntimeEnvironment.getApplication()
         val row = WidgetIntents.openTask(context, "row-id", "all")
-        val target = TaskDetailEntry.fromIntent(row)
-        assertEquals(TaskDetailEntry("row-id", fromWidget = true), target)
+        val target = TaskNavigation.fromIntent(row)
+        assertEquals(TaskNavigation(TaskDetailEntry("row-id", fromWidget = true), "all"), target)
         val reminder = Intent(row).setAction("fun.yunle.todo.action.OPEN_REMINDER.row-id")
-        assertEquals(TaskDetailEntry("row-id"), TaskDetailEntry.fromIntent(reminder))
-        assertNull(TaskDetailEntry.fromIntent(WidgetIntents.openFilter(context, "all", 12)))
+        assertEquals(TaskDetailEntry("row-id"), TaskNavigation.fromIntent(reminder)?.task)
+        assertEquals(TaskNavigation(null, "all"), TaskNavigation.fromIntent(WidgetIntents.openFilter(context, "all", 12)))
         assertEquals(
             TaskDetailEntry("another"),
-            TaskDetailEntry.fromIntent(Intent(row).putExtra(MainActivity.EXTRA_TASK_ID, "another")),
+            TaskNavigation.fromIntent(Intent(row).putExtra(MainActivity.EXTRA_TASK_ID, "another"))?.task,
         )
-        assertNull(TaskDetailEntry.fromIntent(Intent(row).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)))
+    }
+
+    @Test
+    fun restoredScreensAndHistoryNeverReplayThePreviousTaskOrFilter() {
+        val context = RuntimeEnvironment.getApplication()
+        val launches = listOf(
+            WidgetIntents.openTask(context, "row-id", "all"),
+            WidgetIntents.openFilter(context, "important", 12),
+            Intent(context, MainActivity::class.java).putExtra(MainActivity.EXTRA_TASK_ID, "reminder-id"),
+        )
+        for (launch in launches) {
+            assertNull(TaskNavigation.fromIntent(launch, restoring = true))
+            assertNull(TaskNavigation.fromIntent(Intent(launch).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)))
+            // A new tap delivered through onNewIntent should still navigate, even to the same task.
+            assertNotNull(TaskNavigation.fromIntent(launch))
+        }
     }
 
     @Test

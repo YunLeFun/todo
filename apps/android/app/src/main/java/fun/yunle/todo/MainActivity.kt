@@ -23,13 +23,18 @@ import `fun`.yunle.todo.widget.WidgetIntents
 import java.io.Serializable
 
 // Keep the launch origin with this detail only, including across configuration changes.
-data class TaskDetailEntry(val taskId: String, val fromWidget: Boolean = false) : Serializable {
+data class TaskDetailEntry(val taskId: String, val fromWidget: Boolean = false) : Serializable
+
+// A widget row can carry both fields. Consume them together, never replay them over restored UI.
+internal data class TaskNavigation(val task: TaskDetailEntry?, val filterKey: String?) {
     companion object {
-        fun fromIntent(intent: Intent?): TaskDetailEntry? {
-            val id = intent?.getStringExtra(MainActivity.EXTRA_TASK_ID)?.takeIf { it.isNotBlank() } ?: return null
-            val widget = intent.action == WidgetIntents.taskAction(id)
-            if (widget && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
-            return TaskDetailEntry(id.lowercase(), fromWidget = widget)
+        fun fromIntent(intent: Intent?, restoring: Boolean = false): TaskNavigation? {
+            if (intent == null || restoring || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
+            val task = intent.getStringExtra(MainActivity.EXTRA_TASK_ID)?.takeIf { it.isNotBlank() }?.let { id ->
+                TaskDetailEntry(id.lowercase(), fromWidget = intent.action == WidgetIntents.taskAction(id))
+            }
+            val filter = intent.getStringExtra(MainActivity.EXTRA_FILTER_KEY)?.takeIf { it.isNotBlank() }
+            return if (task == null && filter == null) null else TaskNavigation(task, filter)
         }
     }
 }
@@ -44,9 +49,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val app = application as TodoApplication
-        if (savedInstanceState == null || TaskDetailEntry.fromIntent(intent)?.fromWidget != true) {
-            handleIncomingIntent(intent, app)
-        }
+        handleIncomingIntent(intent, app, restoring = savedInstanceState != null)
         app.updateManager?.scheduleAutomaticCheckIfDue()
 
         setContent {
@@ -106,7 +109,7 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent, application as TodoApplication)
     }
 
-    private fun handleIncomingIntent(intent: Intent?, app: TodoApplication) {
+    private fun handleIncomingIntent(intent: Intent?, app: TodoApplication, restoring: Boolean = false) {
         val callbackUri = YunleAuthBrowser.extractCallbackUri(
             intent = intent,
             redirect = AuthRedirect.CustomScheme(TodoConfig.CALLBACK_SCHEME, TodoConfig.CALLBACK_PATH),
@@ -115,8 +118,9 @@ class MainActivity : ComponentActivity() {
             app.handleAuthCallback(callbackUri)
             return
         }
-        requestedTask = TaskDetailEntry.fromIntent(intent)
-        requestedFilterKey = intent?.getStringExtra(EXTRA_FILTER_KEY)?.takeIf { it.isNotBlank() }
+        val navigation = TaskNavigation.fromIntent(intent, restoring)
+        requestedTask = navigation?.task
+        requestedFilterKey = navigation?.filterKey
         val uri = intent?.data
         if (uri != null) {
             val extractedToken = SharedInviteTokenParser.extractTokenFromUri(uri.toString())
