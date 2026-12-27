@@ -1021,6 +1021,9 @@ nonisolated enum StartupViewOption: String, CaseIterable, Identifiable, Sendable
     }
 
     static func fromRaw(_ raw: String?) -> StartupViewOption {
+        #if os(macOS)
+        if raw == nil { return .last }
+        #endif
         guard let raw, let option = StartupViewOption(rawValue: raw) else {
             return .today
         }

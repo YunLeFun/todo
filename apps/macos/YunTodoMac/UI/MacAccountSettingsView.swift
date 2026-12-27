@@ -101,7 +101,7 @@ struct MacAccountSettingsView: View {
     @State private var copiedLoginLink = false
     @State private var copiedLoginLinkResetTask: Task<Void, Never>?
 
-    @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String = StartupViewOption.today.rawValue
+    @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String?
     @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
     private var myDayStrategyRaw: String = MyDayDisplayStrategy.includeOverdue.rawValue
     @AppStorage(TodoFeedbackPreferences.soundEnabledKey) private var completionSoundEnabled: Bool = true

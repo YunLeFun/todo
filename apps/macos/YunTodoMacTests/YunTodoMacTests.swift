@@ -479,46 +479,45 @@ nonisolated final class YunTodoMacTests: XCTestCase {
         XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles(String(repeating: "字", count: 201)), .failure(.lineTooLong))
     }
 
-    func testStartupViewPreferencesExcludeOverviewOnMacOSAndResolveFallbacks() throws {
+    func testMacStartupRestoresLastViewByDefaultAndRespectsExplicitChoice() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        XCTAssertFalse(StartupViewOption.platformOptions.contains(.overview))
-        XCTAssertEqual(StartupViewPreferences.option(defaults: defaults), .today)
-
-        StartupViewPreferences.setOption(.last, defaults: defaults)
-        StartupViewPreferences.saveLastViewKey("list:mac-work", uid: "uid-1", serverOrigin: nil, defaults: defaults)
-        XCTAssertEqual(
+        func target(uid: String = "uid-1", isAuthenticated: Bool = true) -> ResolvedStartupTarget {
             StartupViewPreferences.resolve(
                 option: StartupViewPreferences.option(defaults: defaults),
-                lastViewKey: StartupViewPreferences.loadLastViewKey(uid: "uid-1", serverOrigin: nil, defaults: defaults),
+                lastViewKey: StartupViewPreferences.loadLastViewKey(uid: uid, serverOrigin: nil, defaults: defaults),
                 validListIds: ["mac-work"],
-                isAuthenticated: true,
+                isAuthenticated: isAuthenticated,
                 supportsOverview: false
-            ),
-            ResolvedStartupTarget(filter: .customList("mac-work"), showOverview: false, pendingSharedListId: nil)
-        )
-        XCTAssertEqual(
-            StartupViewPreferences.resolve(
-                option: .last,
-                lastViewKey: "list:missing",
-                validListIds: ["mac-work"],
-                isAuthenticated: true,
-                supportsOverview: false
-            ),
-            ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
-        )
-        XCTAssertEqual(
-            StartupViewPreferences.resolve(
-                option: .last,
-                lastViewKey: "overview",
-                validListIds: [],
-                isAuthenticated: false,
-                supportsOverview: false
-            ),
-            ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
-        )
+            )
+        }
+
+        let today = ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+        XCTAssertFalse(StartupViewOption.platformOptions.contains(.overview))
+        XCTAssertEqual(StartupViewPreferences.option(defaults: defaults), .last)
+        XCTAssertEqual(target(), today)
+
+        StartupViewPreferences.saveLastViewKey("list:mac-work", uid: "uid-1", serverOrigin: nil, defaults: defaults)
+        XCTAssertEqual(target().filter, .customList("mac-work"))
+        XCTAssertEqual(target(uid: "uid-2"), today)
+
+        StartupViewPreferences.saveLastViewKey("shared:team", uid: "uid-1", serverOrigin: nil, defaults: defaults)
+        XCTAssertEqual(target().pendingSharedListId, "team")
+        XCTAssertEqual(target(isAuthenticated: false), today)
+
+        for key in ["list:missing", "overview"] {
+            StartupViewPreferences.saveLastViewKey(key, uid: "uid-1", serverOrigin: nil, defaults: defaults)
+            XCTAssertEqual(target(), today)
+        }
+
+        StartupViewPreferences.saveLastViewKey("important", uid: "uid-1", serverOrigin: nil, defaults: defaults)
+        XCTAssertEqual(target().filter, .important)
+        StartupViewPreferences.setOption(.today, defaults: defaults)
+        XCTAssertEqual(target(), today)
+        StartupViewPreferences.setOption(.inbox, defaults: defaults)
+        XCTAssertEqual(target().filter, .inbox)
     }
 
     func testMyDayDisplayStrategyPersistenceOnMac() throws {
