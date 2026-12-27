@@ -89,6 +89,12 @@ pnpm docs:openapi
 - 返回：`{ records, cursor, hasMore }`，每条记录包含 `id`、`kind`（`list` | `task`）、`version`、`value`、`updatedAt`、`deletedAt`。
 - 客户端应在**同一次本地事务**中按 `id` 合并 `records` 并持久化新 `cursor`；`deletedAt` 非空且 `value` 为 `null` 表示墓碑删除。
 
+#### 前台实时通知 `GET /v1/todos/events`
+
+使用 `todos:read` 权限订阅 `text/event-stream`。建连后会收到 `connected`，个人待办和共享清单发生变更时分别收到 `todos_changed` 和 `shared_lists_changed`。收到变更通知或重新连接后，请按各自的同步协议拉取最新数据。
+
+服务端默认每 10 秒发送一次 `: ping` 注释，空闲时也保持连接。客户端忽略注释，不触发同步。反向代理应禁用响应缓冲，并将空闲读取超时设得比心跳间隔长，为网络和调度延迟留出余量。
+
 ### 4.2 幂等写入：`POST /v1/todos/mutations`
 
 - 请求体：`{ mutationId, id, kind, version, value, removeGroup? }`

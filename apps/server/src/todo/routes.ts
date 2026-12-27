@@ -30,7 +30,8 @@ export interface CreateTodoRoutesOptions {
   onTasksCleanedUp?: (uid: string, deletedAttachmentCount: number, waitUntil?: (promise: Promise<unknown>) => void) => Promise<void> | void
 }
 
-const DEFAULT_SSE_HEARTBEAT_MS = 25_000
+// EdgeOne closes idle origin responses after 15 seconds. Leave room for scheduling and transport delays.
+const DEFAULT_SSE_HEARTBEAT_MS = 10_000
 const sseEncoder = new TextEncoder()
 
 function formatSseFrame(eventName: string, payload: unknown): Uint8Array {

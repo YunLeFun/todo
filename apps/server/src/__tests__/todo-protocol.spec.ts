@@ -66,6 +66,47 @@ function makeTestApp(driver: 'node-sqlite' | 'd1') {
 }
 
 describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', (driver) => {
+  it('keeps an idle SSE stream alive through a 15-second proxy timeout and cleans up on abort', async () => {
+    const { app, cleanup } = makeTestApp(driver)
+    const controller = new AbortController()
+    vi.useFakeTimers()
+    try {
+      const response = await app.request('/v1/todos/events', {
+        headers: { Authorization: 'Bearer u-sse.todo-web.token123' },
+        signal: controller.signal,
+      })
+      expect(response.status).toBe(200)
+      const reader = response.body!.getReader()
+      const decoder = new TextDecoder()
+      expect(decoder.decode((await reader.read()).value)).toContain('event: connected')
+
+      // Like the edge proxy, reset the idle deadline only when bytes arrive.
+      const frames: string[] = []
+      const consume = async () => {
+        while (true) {
+          const timeout = setTimeout(() => controller.abort(), 15_000)
+          const { done, value } = await reader.read()
+          clearTimeout(timeout)
+          if (done)
+            return
+          frames.push(decoder.decode(value))
+        }
+      }
+      const finished = consume()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(controller.signal.aborted).toBe(false)
+      expect(frames).toEqual(Array.from({ length: 6 }).fill(': ping\n\n'))
+      controller.abort()
+      await finished
+      expect(vi.getTimerCount()).toBe(0)
+    }
+    finally {
+      controller.abort()
+      vi.useRealTimers()
+      cleanup()
+    }
+  })
+
   it('sets Yunle-Todo-Subject and CORS headers on sync, preflight, and error responses', async () => {
     const { app, cleanup } = makeTestApp(driver)
     try {

@@ -227,7 +227,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           ],
           responses: {
             200: {
-              description: 'SSE 实时事件流（`event: connected` / `event: todos_changed` / `event: shared_lists_changed` / `: ping` 心跳）',
+              description: 'SSE 实时事件流（`event: connected` / `event: todos_changed` / `event: shared_lists_changed`）。服务端默认每 10 秒发送 `: ping` 心跳注释，客户端应忽略注释。',
               headers: subjectHeaderRef,
               content: {
                 'text/event-stream': {
