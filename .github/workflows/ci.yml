@@ -32,6 +32,11 @@ jobs:
       - name: Run lint, typecheck, tests, and builds
         run: pnpm check
 
+      - name: Verify standalone server image and boot check
+        run: |
+          pnpm server:artifact --skip-build
+          docker build --tag todo-server:ci apps/server/.docker-artifact
+
       - name: Upload Web build
         uses: actions/upload-artifact@v4
         with:

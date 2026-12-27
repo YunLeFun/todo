@@ -4,11 +4,14 @@ import { isBuiltin } from 'node:module'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import ts from 'typescript'
 
 const rootDir = path.resolve(fileURLToPath(new URL('..', import.meta.url)))
 const serverDir = path.join(rootDir, 'apps', 'server')
 const targetDir = path.join(serverDir, '.docker-artifact')
+const deployLock = path.join(serverDir, 'deploy', 'package-lock.json')
+const registry = 'https://registry.npmjs.org/'
 
 /**
  * Extract the npm package name from a module specifier, or return null for
@@ -144,10 +147,48 @@ export function verifyArtifactRuntimeDependencies(distDir, dependencies) {
   }
 }
 
-/**
- * Build the standalone Docker deployment artifact for the Todo API server.
- */
-export function buildServerArtifact({ skipBuild = false, skipLockfile = false } = {}) {
+/** Reject accidental dependency drift and lockfiles pointing to developer-local mirrors. */
+export function verifyDeploymentLock(lock, dependencies) {
+  const packages = lock?.packages
+  if (lock?.lockfileVersion !== 3 || !isDeepStrictEqual(packages?.['']?.dependencies, dependencies)
+    || Object.entries(dependencies).some(([name, version]) => packages[`node_modules/${name}`]?.version !== version)) {
+    throw new Error('Server deployment lock is stale. Run pnpm server:artifact:lock and review the diff.')
+  }
+
+  for (const [name, pkg] of Object.entries(packages)) {
+    if (name && (!pkg.resolved?.startsWith(registry) || !pkg.integrity?.startsWith('sha512-')))
+      throw new Error(`Unexpected deployment package source or integrity for ${name}`)
+  }
+}
+
+function includeDeploymentLock(dependencies, refresh) {
+  const output = path.join(targetDir, 'package-lock.json')
+  if (existsSync(deployLock))
+    cpSync(deployLock, output)
+  if (refresh) {
+    execFileSync('npm', [
+      'install',
+      '--package-lock-only',
+      '--ignore-scripts',
+      '--no-audit',
+      '--no-fund',
+      `--registry=${registry}`,
+      '--replace-registry-host=never',
+    ], { cwd: targetDir, stdio: 'inherit' })
+  }
+  if (!existsSync(output))
+    throw new Error('Missing server deployment lock. Run pnpm server:artifact:lock.')
+  verifyDeploymentLock(JSON.parse(readFileSync(output, 'utf8')), dependencies)
+  if (refresh) {
+    mkdirSync(path.dirname(deployLock), { recursive: true })
+    cpSync(output, deployLock)
+  }
+}
+
+/** Build the standalone Docker deployment artifact without resolving npm versions at release time. */
+export function buildServerArtifact({ skipBuild = false, skipLockfile = false, refreshLockfile = false } = {}) {
+  if (skipLockfile && refreshLockfile)
+    throw new Error('Cannot skip and refresh the deployment lock in the same build.')
   const nodeVersion = readFileSync(path.join(rootDir, '.node-version'), 'utf8').trim() || '24'
 
   if (!skipBuild)
@@ -194,7 +235,7 @@ ENV AUTH_MODE=external
 ENV REQUIRE_DATABASE_URL=true
 ENV EXPECTED_AUTH_ISSUER=https://auth.yunle.fun/api/auth
 COPY package*.json ./
-RUN npm ci --omit=dev --ignore-scripts
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund --registry=${registry} --replace-registry-host=never
 COPY dist ./dist
 COPY migrations ./migrations
 RUN chown -R node:node /app
@@ -207,12 +248,8 @@ CMD ["node", "dist/entry-node.js"]
 `,
     )
 
-    if (!skipLockfile) {
-      execFileSync('npm', ['install', '--package-lock-only', '--ignore-scripts'], {
-        cwd: targetDir,
-        stdio: 'inherit',
-      })
-    }
+    if (!skipLockfile)
+      includeDeploymentLock(dependencies, refreshLockfile)
   }
   catch (error) {
     rmSync(targetDir, { recursive: true, force: true })
@@ -228,6 +265,7 @@ const isDirectEntry = process.argv[1]
 if (isDirectEntry) {
   const skipLockfile = process.argv.includes('--skip-lockfile')
   const skipBuild = process.argv.includes('--skip-build')
-  const outDir = buildServerArtifact({ skipBuild, skipLockfile })
+  const refreshLockfile = process.argv.includes('--refresh-lockfile')
+  const outDir = buildServerArtifact({ skipBuild, skipLockfile, refreshLockfile })
   process.stdout.write(`${outDir}\n`)
 }

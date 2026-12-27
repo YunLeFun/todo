@@ -227,6 +227,10 @@ pnpm server:artifact
 # 产物输出到 apps/server/.docker-artifact/（含 dist/、精简 package.json、package-lock.json 与锁定仓库 .node-version 的 Alpine Dockerfile）
 ```
 
+仓库的 `.npmrc` 只将 `@yunlefun` 指向 npm 官方源。日常打包直接校验并复制 `apps/server/deploy/package-lock.json`，无需重新查询镜像版本。镜像构建使用官方源和锁定的完整性校验值执行 `npm ci`，需要能下载相应 tarball。CI 会构建同一 Dockerfile 并执行容器内的启动检查。
+
+服务端运行时依赖变动后，运行 `pnpm server:artifact:lock` 刷新部署锁，核对直接和间接依赖的版本、来源及校验值，连同 `pnpm-lock.yaml` 一起提交。普通构建遇到版本不一致会停止并提示刷新，不会自动降级或改写锁文件。
+
 该产物默认设置 `PORT=9000`、`AUTH_MODE=external`、`REQUIRE_DATABASE_URL=true`、`EXPECTED_AUTH_ISSUER=https://auth.yunle.fun/api/auth`，兼容现有官方变量名（`TODO_SYNC_DATABASE_URL`、`TODO_SYNC_DATABASE_CA`、`TODO_SYNC_BIND`、`TODO_SYNC_CORS_ORIGINS`、`TODO_SYNC_ALLOWED_UIDS`、`AUTH_ISSUER` / `TODO_AUTH_ISSUER`、`AUTH_STATUS_URL` / `TODO_AUTH_STATUS_URL`、`AUTH_STATUS_SECRET` / `TODO_AUTH_STATUS_SECRET`）与统一别名（`DATABASE_URL`、`EXTERNAL_AUTH_ISSUER`、`ALLOWED_SUBJECTS` 等）。
 
 > **外部集成（Dot. 墨水屏）加密密钥**：`AUTH_MODE=self-hosted` 会默认复用 `JWT_SECRET` 加密保存外部集成密钥；在 `AUTH_MODE=external` 模式下，需额外配置 `INTEGRATION_ENCRYPTION_KEY`（建议至少 32 字节随机密钥）并执行新增迁移脚本（SQLite/D1 为 `apps/server/migrations/0002_integrations.sql`，PostgreSQL 为 `apps/server/migrations/postgres/20261207170000_todo_integrations.sql`）后才可在网页端持久化保存 Dot. API Key。

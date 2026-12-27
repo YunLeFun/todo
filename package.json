@@ -21,6 +21,7 @@
     "docs:openapi": "pnpm server:build && node scripts/generate-openapi.mjs",
     "docs:openapi:check": "node scripts/generate-openapi.mjs --check",
     "server:artifact": "node scripts/build-server-artifact.mjs",
+    "server:artifact:lock": "node scripts/build-server-artifact.mjs --refresh-lockfile",
     "server:test": "pnpm -C apps/server test",
     "server:typecheck": "pnpm -C apps/server typecheck",
     "cli:build": "pnpm -C packages/cli build",
