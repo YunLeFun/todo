@@ -401,9 +401,15 @@ nonisolated enum TodoTagHelper {
         return prefix.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func normalizeSingle(_ raw: String, maxCodePoints: Int? = nil) -> String {
+    private static func singleLineTag(_ raw: String) -> String {
         let nfc = stripUnsafeCharacters(raw).precomposedStringWithCanonicalMapping
-        let collapsed = nfc.replacingOccurrences(of: "[\\r\\n\\t]+", with: " ", options: .regularExpression)
+        // Most stored tags already fit on one line. Avoid a regex search on every list render.
+        guard nfc.utf8.contains(where: { $0 == 9 || $0 == 10 || $0 == 13 }) else { return nfc }
+        return nfc.replacingOccurrences(of: "[\\r\\n\\t]+", with: " ", options: .regularExpression)
+    }
+
+    static func normalizeSingle(_ raw: String, maxCodePoints: Int? = nil) -> String {
+        let collapsed = singleLineTag(raw)
         let strippedLeading = collapsed.drop(while: { ch in
             ch == "#" || ch == "＃" || ch.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }
         })
@@ -420,10 +426,7 @@ nonisolated enum TodoTagHelper {
         var result: [String] = []
         var seen: Set<String> = []
         for item in raw {
-            let nfc = stripUnsafeCharacters(item).precomposedStringWithCanonicalMapping
-            let cleaned = nfc
-                .replacingOccurrences(of: "[\\r\\n\\t]+", with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleaned = singleLineTag(item).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
             let key = cleaned.lowercased()
             guard !seen.contains(key) else { continue }
@@ -456,11 +459,7 @@ nonisolated enum TodoTagHelper {
 
     /// Exact lowercase key for stored/legacy tags without stripping leading '#'.
     static func tagKey(_ raw: String) -> String {
-        stripUnsafeCharacters(raw)
-            .precomposedStringWithCanonicalMapping
-            .replacingOccurrences(of: "[\\r\\n\\t]+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
+        singleLineTag(raw).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     static func canonicalKey(_ raw: String) -> String {

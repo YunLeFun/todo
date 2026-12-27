@@ -109,6 +109,24 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
 
     // MARK: - TodoLocalStore
 
+    #if os(macOS)
+    /// Only compare revisions from the same connection. data_version covers commits
+    /// by other connections, while total_changes covers writes through this one.
+    struct Revision: Equatable {
+        let dataVersion: Int64
+        let totalChanges: Int64
+    }
+
+    func revision() -> Revision? {
+        withLockedDatabase { db in
+            guard let stmt = try? prepare("PRAGMA data_version") else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            return Revision(dataVersion: sqlite3_column_int64(stmt, 0), totalChanges: sqlite3_total_changes64(db))
+        }
+    }
+    #endif
+
     func tryListRecords(uid: String) throws -> [TodoRecord] {
         try withLockedDatabase { _ in
             let sql = "SELECT id, kind, version, value_json, created_at, updated_at, deleted_at FROM todo_records WHERE uid = ?;"

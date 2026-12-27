@@ -12,7 +12,7 @@ import Network
 import Observation
 import SwiftUI
 import YunleAuth
-#if canImport(WidgetKit)
+#if os(iOS) && canImport(WidgetKit)
 import WidgetKit
 #endif
 
@@ -104,6 +104,9 @@ final class TodoAppContainer {
     #endif
     private let isXCTest: Bool
     private let macBadgeSnapshotURL: URL?
+    #if os(macOS)
+    @ObservationIgnored private var launchSnapshot: (revision: SqliteTodoLocalStore.Revision, auth: AuthSnapshot, day: String)?
+    #endif
     private let sharedHintStore: any YunleSharedAccountHintStorage
     private let onNetworkRouteChanged: @Sendable () async -> Void
 
@@ -185,8 +188,10 @@ final class TodoAppContainer {
         }
         let authManager = TodoAuthManager(storage: resolvedAuthStorage, oauthClient: oauthClient)
         self.authManager = authManager
-        self.authSnapshot = authManager.snapshot
-        self.sharedHint = resolvedSharedHintStore.readHint()
+        let initialAuth = authManager.snapshot
+        self.authSnapshot = initialAuth
+        // Guest and authenticated sessions read or publish their hint in syncSharedHint.
+        self.sharedHint = initialAuth.status == .reauthRequired ? resolvedSharedHintStore.readHint() : nil
 
         let initResult = Self.openDurableStore(
             authManager: authManager,
@@ -234,17 +239,21 @@ final class TodoAppContainer {
         var notifyReconcileHandler: (@MainActor () -> Void)?
 
         if let store = initResult.store, let engine = initResult.engine {
+            #if os(macOS)
+            // Sample before the first read so a write during initialization also invalidates it.
+            if let revision = store.revision() {
+                launchSnapshot = (revision, initialAuth, TodoDateUtils.todayKey(today: nowProvider()))
+            }
+            #endif
             self.repository = TodoRepository(
                 localStore: store,
                 syncEngine: engine,
                 activeUidDefaults: isolatedDefaults,
                 publishInitialActiveUid: false,
                 onDataChanged: {
-                    if !isXCTest {
-                        #if canImport(WidgetKit)
-                        WidgetCenter.shared.reloadAllTimelines()
-                        #endif
-                    }
+                    #if os(iOS) && canImport(WidgetKit)
+                    if !isXCTest { WidgetCenter.shared.reloadAllTimelines() }
+                    #endif
                     notifyReconcileHandler?()
                 },
                 onSyncRequested: {
@@ -274,13 +283,6 @@ final class TodoAppContainer {
         syncHandler = { [weak self] in
             self?.scheduleSync(debounced: true)
         }
-        notifyReconcileHandler = { [weak self] in
-            self?.reconcileLocalReminders()
-            #if os(macOS)
-            self?.publishMacBadgeSnapshot()
-            #endif
-        }
-
         notificationScheduler.activeUidProvider = { [weak self] in
             self?.repository.activeUid ?? TodoConfig.localUid
         }
@@ -319,12 +321,21 @@ final class TodoAppContainer {
         }
         #endif
 
-        applyAuthSnapshotToRepository(authManager.snapshot)
-        syncSharedHint(for: authManager.snapshot)
+        applyAuthSnapshotToRepository(initialAuth)
+        syncSharedHint(for: initialAuth)
+
+        // Applying the initial session already reconciled the first snapshot.
+        notifyReconcileHandler = { [weak self] in
+            self?.reconcileLocalReminders()
+            #if os(macOS)
+            self?.publishMacBadgeSnapshot()
+            #endif
+        }
 
         self.authObserverId = authManager.observeSnapshot { [weak self] snapshot in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                // observeSnapshot immediately replays the current session on registration.
+                guard let self, self.authSnapshot != snapshot else { return }
                 self.authSnapshot = snapshot
                 self.applyAuthSnapshotToRepository(snapshot)
                 self.syncSharedHint(for: snapshot)
@@ -335,9 +346,6 @@ final class TodoAppContainer {
             startNetworkMonitor()
             startExternalStoreObserver()
         }
-        #if os(macOS)
-        publishMacBadgeSnapshot()
-        #endif
     }
 
     deinit {
@@ -348,6 +356,9 @@ final class TodoAppContainer {
     }
 
     func retryOpenStorage() {
+        #if os(macOS)
+        launchSnapshot = nil
+        #endif
         let isXCTest = TodoConfig.isRunningUnderXCTest
         let reopened = Self.openDurableStore(authManager: authManager, isXCTest: isXCTest)
         self.localStore = reopened.store
@@ -361,7 +372,7 @@ final class TodoAppContainer {
             syncEngine: engine,
             publishInitialActiveUid: false,
             onDataChanged: { [weak self] in
-                #if canImport(WidgetKit)
+                #if os(iOS) && canImport(WidgetKit)
                 WidgetCenter.shared.reloadAllTimelines()
                 #endif
                 self?.reconcileLocalReminders()
@@ -523,16 +534,27 @@ final class TodoAppContainer {
         #endif
     }
 
+    private func refreshOnActivation() {
+        #if os(macOS)
+        if let launch = launchSnapshot {
+            launchSnapshot = nil
+            if launch.auth == authSnapshot, repository.lastActionError == nil,
+               launch.day == TodoDateUtils.todayKey(today: nowProvider()),
+               launch.revision == localStore?.revision() {
+                return
+            }
+        }
+        #endif
+        // The data-change callback reconciles reminders and publishes the Dock badge.
+        repository.refreshSnapshot(notifyWidgets: true)
+    }
+
     func onBecomeActive() {
         if authSnapshot.status == .reauthRequired && authSnapshot.uid == nil {
             authManager.reloadSessionFromStorage()
         }
         guard storageUnavailableError == nil else { return }
-        repository.refreshSnapshot(notifyWidgets: true)
-        reconcileLocalReminders()
-        #if os(macOS)
-        publishMacBadgeSnapshot()
-        #endif
+        refreshOnActivation()
         if !isXCTest && authSnapshot.status == .authenticated {
             if shouldScheduleForegroundSync() {
                 scheduleSync(debounced: false)

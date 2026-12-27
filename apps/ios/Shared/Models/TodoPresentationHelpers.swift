@@ -65,60 +65,62 @@ nonisolated extension TodoFilter {
 }
 
 nonisolated extension TodoSortMode {
-    private static func compareTimestampDescending(_ lhs: TodoTaskItem, _ rhs: TodoTaskItem, lhsTs: String?, rhsTs: String?) -> Bool {
-        let lDate = CompletedCleanupTimestampHelper.parseIsoTimestamp(lhsTs ?? lhs.updatedAt) ?? Date(timeIntervalSince1970: 0)
-        let rDate = CompletedCleanupTimestampHelper.parseIsoTimestamp(rhsTs ?? rhs.updatedAt) ?? Date(timeIntervalSince1970: 0)
-        if lDate != rDate { return lDate > rDate }
-        return lhs.id < rhs.id
+    private struct SortKey {
+        let index: Int
+        let important: Bool
+        let due: String
+        let order: Double
+        let timestamp: Int64
+    }
+
+    private static func timestampMillis(_ raw: String) -> Int64 {
+        // Wire values are UTC with seconds or milliseconds. Check yyyy-MM-ddTHH:mm:ss
+        // because ISO8601FormatStyle can silently roll invalid times into the next day.
+        let length = raw.utf8.count
+        if (length == 20 || length == 24), raw.hasSuffix("Z"),
+           let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: length == 24).parse(raw),
+           date.formatted(.iso8601).prefix(19) == raw.prefix(19) {
+            return TodoDateUtils.currentEpochMillis(from: date)
+        }
+        // Preserve legacy validation and sub-millisecond truncation for imports.
+        guard let date = CompletedCleanupTimestampHelper.parseIsoTimestamp(raw) else { return 0 }
+        return TodoDateUtils.currentEpochMillis(from: date)
     }
 
     func sortTasks(_ tasks: [TodoTaskItem]) -> [TodoTaskItem] {
-        switch self {
-        case .default:
-            return tasks.sorted { lhs, rhs in
-                if lhs.value.isImportant != rhs.value.isImportant {
-                    return lhs.value.isImportant
-                }
-                let lDate = lhs.value.dueDateKey ?? "9999-99-99"
-                let rDate = rhs.value.dueDateKey ?? "9999-99-99"
-                if lDate != rDate { return lDate < rDate }
-                return Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.updatedAt, rhsTs: rhs.updatedAt)
-            }
-        case .manual:
-            return tasks.sorted { lhs, rhs in
-                let lOrder = lhs.value.sortOrder.flatMap { $0.isFinite ? $0 : nil } ?? Double.infinity
-                let rOrder = rhs.value.sortOrder.flatMap { $0.isFinite ? $0 : nil } ?? Double.infinity
-                if lOrder != rOrder {
-                    return lOrder < rOrder
-                }
-                return Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.updatedAt, rhsTs: rhs.updatedAt)
-            }
-        case .dueDate:
-            return tasks.sorted { lhs, rhs in
-                let lDate = lhs.value.dueDateKey ?? "9999-99-99"
-                let rDate = rhs.value.dueDateKey ?? "9999-99-99"
-                if lDate != rDate { return lDate < rDate }
-                if lhs.value.isImportant != rhs.value.isImportant {
-                    return lhs.value.isImportant
-                }
-                return Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.updatedAt, rhsTs: rhs.updatedAt)
-            }
-        case .importance:
-            return tasks.sorted { lhs, rhs in
-                if lhs.value.isImportant != rhs.value.isImportant {
-                    return lhs.value.isImportant
-                }
-                return Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.updatedAt, rhsTs: rhs.updatedAt)
-            }
-        case .updated:
-            return tasks.sorted { lhs, rhs in
-                Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.updatedAt, rhsTs: rhs.updatedAt)
-            }
-        case .created:
-            return tasks.sorted { lhs, rhs in
-                Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.createdAt, rhsTs: rhs.createdAt)
-            }
+        guard tasks.count > 1 else { return tasks }
+        let needsDue = self == .default || self == .dueDate
+        // Parse each key just once and sort indices instead of moving full task payloads.
+        var keys = tasks.indices.map { index in
+            let task = tasks[index]
+            let timestamp = self == .created ? (task.createdAt ?? task.updatedAt) : task.updatedAt
+            return SortKey(
+                index: index,
+                important: task.value.isImportant,
+                due: needsDue ? (task.value.dueDateKey ?? "9999-99-99") : "",
+                order: task.value.sortOrder.flatMap { $0.isFinite ? $0 : nil } ?? .infinity,
+                timestamp: Self.timestampMillis(timestamp)
+            )
         }
+        keys.sort { lhs, rhs in
+            switch self {
+            case .default:
+                if lhs.important != rhs.important { return lhs.important }
+                if lhs.due != rhs.due { return lhs.due < rhs.due }
+            case .manual:
+                if lhs.order != rhs.order { return lhs.order < rhs.order }
+            case .dueDate:
+                if lhs.due != rhs.due { return lhs.due < rhs.due }
+                if lhs.important != rhs.important { return lhs.important }
+            case .importance:
+                if lhs.important != rhs.important { return lhs.important }
+            case .updated, .created:
+                break
+            }
+            if lhs.timestamp != rhs.timestamp { return lhs.timestamp > rhs.timestamp }
+            return tasks[lhs.index].id < tasks[rhs.index].id
+        }
+        return keys.map { tasks[$0.index] }
     }
 }
 
@@ -254,6 +256,7 @@ nonisolated struct TodoBadgeSnapshot: Codable, Equatable, Sendable {
     let updatedAt: String
 
     static func compute(tasks: [TodoTaskItem], today: Date = Date()) -> TodoBadgeSnapshot {
+        let todayKey = TodoDateUtils.todayKey(today: today)
         var myDayOpenCount = 0
         var overdueCount = 0
         var dockBadgeCount = 0
@@ -261,7 +264,7 @@ nonisolated struct TodoBadgeSnapshot: Codable, Equatable, Sendable {
 
         for item in tasks where !item.value.isCompleted {
             totalOpenCount += 1
-            let isMyDay = item.value.isInMyDay(today: today)
+            let isMyDay = item.value.myDayDate == todayKey
             let isOverdue = TodoDateUtils.bucketForDueDate(item.value.dueDateKey, today: today) == .overdue
             if isMyDay {
                 myDayOpenCount += 1
@@ -280,7 +283,7 @@ nonisolated struct TodoBadgeSnapshot: Codable, Equatable, Sendable {
             myDayOpenCount: myDayOpenCount,
             overdueCount: overdueCount,
             totalOpenCount: totalOpenCount,
-            todayKey: TodoDateUtils.todayKey(today: today),
+            todayKey: todayKey,
             updatedAt: TodoDateUtils.iso8601NowString(from: today)
         )
     }
