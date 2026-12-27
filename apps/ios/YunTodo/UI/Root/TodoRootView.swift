@@ -7,6 +7,7 @@ struct TodoRootView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var activeRoute: WorkspaceRoute
+    @State private var routeUid: String
     @State private var sortMode: TodoSortMode = .default
     @State private var compactPath: [WorkspaceRoute]
     @State private var pendingStartupSharedListId: String?
@@ -23,6 +24,7 @@ struct TodoRootView: View {
             supportsOverview: true
         )
         _activeRoute = State(initialValue: .personal(initial.filter))
+        _routeUid = State(initialValue: uid)
         _compactPath = State(initialValue: initial.showOverview ? [] : [.personal(initial.filter)])
         _pendingStartupSharedListId = State(initialValue: initial.pendingSharedListId)
     }
@@ -105,6 +107,7 @@ struct TodoRootView: View {
             container.pendingSharedInviteInput = nil
         }
         .onChange(of: compactPath) { _, path in
+            guard routeUid == snapshot.activeUid else { return }
             if let last = path.last {
                 activeRoute = last
             }
@@ -119,11 +122,15 @@ struct TodoRootView: View {
             StartupViewPreferences.saveLastViewKey(key, uid: container.repository.activeUid)
         }
         .onChange(of: snapshot.lists) { _, lists in
+            // A session change can replace the lists before its route is restored.
+            // Never save a fallback for the previous account under the new uid.
+            guard routeUid == snapshot.activeUid else { return }
             if case let .personal(.customList(id)) = activeRoute, !lists.contains(where: { $0.id == id }) {
                 selectRoute(.personal(.all))
             }
         }
         .onChange(of: container.sharedListsStore.lists) { _, sharedLists in
+            guard routeUid == snapshot.activeUid else { return }
             resolvePendingStartupSharedList()
             if case let .shared(listId) = activeRoute,
                !sharedLists.contains(where: { $0.id == listId }),
@@ -169,6 +176,7 @@ struct TodoRootView: View {
             quickCopyBannerListId = nil
         }
         .onChange(of: activeRoute) { _, route in
+            guard routeUid == snapshot.activeUid else { return }
             selectedTaskForDetail = nil
             if horizontalSizeClass == .regular {
                 let key = route.storageKey
@@ -1029,6 +1037,7 @@ struct TodoRootView: View {
     }
 
     private func applyStartupTarget(uid: String, lists: [TodoListItem]) {
+        routeUid = uid
         let target = StartupViewPreferences.resolve(
             option: StartupViewPreferences.option(),
             lastViewKey: StartupViewPreferences.loadLastViewKey(uid: uid),
@@ -1048,10 +1057,11 @@ struct TodoRootView: View {
         if horizontalSizeClass != .regular {
             compactPath = nextPath
         }
+        resolvePendingStartupSharedList()
     }
 
     private func resolvePendingStartupSharedList() {
-        guard let targetId = pendingStartupSharedListId else { return }
+        guard routeUid == container.repository.activeUid, let targetId = pendingStartupSharedListId else { return }
         guard container.authSnapshot.status == .authenticated else {
             pendingStartupSharedListId = nil
             return

@@ -38,7 +38,7 @@ struct AccountSyncSheet: View {
     @State private var selectedAccount: YunleSharedAccountHint?
     @State private var migrationToast: String?
     @State private var isCleanupSheetPresented = false
-    @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String = StartupViewOption.today.rawValue
+    @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String?
     @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
     private var myDayStrategyRaw: String = MyDayDisplayStrategy.includeOverdue.rawValue
     @AppStorage(TodoFeedbackPreferences.soundEnabledKey) private var completionSoundEnabled: Bool = true

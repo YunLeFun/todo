@@ -314,7 +314,7 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        XCTAssertEqual(StartupViewPreferences.option(defaults: defaults), .today)
+        XCTAssertEqual(StartupViewPreferences.option(defaults: defaults), .last)
         XCTAssertEqual(StartupViewOption.fromRaw("invalid"), .today)
         #if os(iOS)
         XCTAssertTrue(StartupViewOption.platformOptions.contains(.overview))
@@ -322,14 +322,29 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
         XCTAssertFalse(StartupViewOption.platformOptions.contains(.overview))
         #endif
 
-        StartupViewPreferences.setOption(.last, defaults: defaults)
-        XCTAssertEqual(StartupViewPreferences.option(defaults: defaults), .last)
-
         StartupViewPreferences.saveLastViewKey("list:WORK", uid: "uid-a", serverOrigin: nil, defaults: defaults)
         StartupViewPreferences.saveLastViewKey("shared:s-1", uid: "uid-a", serverOrigin: "https://self.example", defaults: defaults)
         XCTAssertEqual(StartupViewPreferences.loadLastViewKey(uid: "uid-a", serverOrigin: nil, defaults: defaults), "list:WORK")
         XCTAssertEqual(StartupViewPreferences.loadLastViewKey(uid: "uid-a", serverOrigin: "https://self.example", defaults: defaults), "shared:s-1")
         XCTAssertNil(StartupViewPreferences.loadLastViewKey(uid: "uid-b", serverOrigin: nil, defaults: defaults))
+
+        func startup(_ uid: String) -> ResolvedStartupTarget {
+            StartupViewPreferences.resolve(
+                option: StartupViewPreferences.option(defaults: defaults),
+                lastViewKey: StartupViewPreferences.loadLastViewKey(uid: uid, serverOrigin: nil, defaults: defaults),
+                validListIds: ["work"],
+                isAuthenticated: true,
+                supportsOverview: true
+            )
+        }
+        XCTAssertEqual(startup("uid-a").filter, .customList("work"))
+        XCTAssertEqual(startup("uid-b").filter, .today)
+        StartupViewPreferences.saveLastViewKey("overview", uid: "uid-a", serverOrigin: nil, defaults: defaults)
+        XCTAssertTrue(startup("uid-a").showOverview)
+        StartupViewPreferences.setOption(.today, defaults: defaults)
+        XCTAssertEqual(startup("uid-a"), ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil))
+        StartupViewPreferences.setOption(.last, defaults: defaults)
+        XCTAssertTrue(startup("uid-a").showOverview)
 
         XCTAssertEqual(
             StartupViewPreferences.resolve(
