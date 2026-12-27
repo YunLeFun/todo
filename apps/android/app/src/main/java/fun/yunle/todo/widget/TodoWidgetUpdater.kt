@@ -704,6 +704,7 @@ object TodoWidgetUpdater {
                     snapshot = snapshot,
                     filterKey = config.filterKey,
                     showCompleted = config.showCompleted,
+                    sortMode = config.sortMode,
                     today = today,
                     myDayDisplayMode = myDayDisplayMode,
                 )
@@ -747,6 +748,7 @@ object TodoWidgetUpdater {
                     snapshot = snapshot,
                     filterKey = "today",
                     showCompleted = config.showCompleted,
+                    sortMode = config.sortMode,
                     today = today,
                     myDayDisplayMode = myDayDisplayMode,
                 )

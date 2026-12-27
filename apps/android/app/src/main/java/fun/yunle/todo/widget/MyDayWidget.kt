@@ -119,6 +119,7 @@ class MyDayWidget internal constructor(
                 snapshot = snapshot,
                 filterKey = "today",
                 showCompleted = config.showCompleted,
+                sortMode = config.sortMode,
                 today = today,
                 myDayDisplayMode = myDayDisplayMode,
             )

@@ -6,7 +6,9 @@ import `fun`.yunle.todo.data.DueDisplay
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoUiSnapshot
 import `fun`.yunle.todo.data.model.MyDayDisplayMode
+import `fun`.yunle.todo.data.model.TodoSortMode
 import `fun`.yunle.todo.data.model.TodoTaskItem
+import `fun`.yunle.todo.data.model.sortActiveTasks
 import java.time.LocalDate
 
 data class ResolvedWidgetView(
@@ -137,6 +139,7 @@ fun queryTasksForWidget(
     maxActive: Int = 30,
     maxCompleted: Int = 10,
     myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
+    sortMode: TodoSortMode = TodoSortMode.DEFAULT,
 ): WidgetTaskQueryResult {
     val view = resolveWidgetView(snapshot = snapshot, filterKey = filterKey, today = today)
     val predicate: (TodoTaskItem) -> Boolean = when {
@@ -154,18 +157,24 @@ fun queryTasksForWidget(
     }
 
     val matching = snapshot.tasks.filter(predicate)
-    val comparator = if (view.filterKey == "planned") {
-        compareBy<TodoTaskItem> { it.value.dueDateKey ?: "9999-99-99" }
-            .thenByDescending { it.value.isImportant }
-            .thenByDescending { it.updatedAt }
+    val active = matching.filterNot { it.value.isCompleted }
+    val activeAll = if (sortMode != TodoSortMode.DEFAULT) {
+        sortActiveTasks(active, sortMode, today, myDayDisplayMode)
+    } else if (view.filterKey == "planned") {
+        active.sortedWith(
+            compareBy<TodoTaskItem> { it.value.dueDateKey ?: "9999-99-99" }
+                .thenByDescending { it.value.isImportant }
+                .thenByDescending { it.updatedAt },
+        )
     } else {
-        compareByDescending<TodoTaskItem> { it.value.matchesMyDayMode(myDayDisplayMode, today) }
-            .thenBy { it.value.dueDateKey ?: "9999-99-99" }
-            .thenByDescending { it.value.isImportant }
-            .thenByDescending { it.updatedAt }
+        active.sortedWith(
+            compareByDescending<TodoTaskItem> { it.value.matchesMyDayMode(myDayDisplayMode, today) }
+                .thenBy { it.value.dueDateKey ?: "9999-99-99" }
+                .thenByDescending { it.value.isImportant }
+                .thenByDescending { it.updatedAt },
+        )
     }
 
-    val activeAll = matching.filter { !it.value.isCompleted }.sortedWith(comparator)
     val completed = if (showCompleted) {
         matching.filter { it.value.isCompleted }
             .sortedByDescending { it.updatedAt }

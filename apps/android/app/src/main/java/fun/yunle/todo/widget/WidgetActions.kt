@@ -76,6 +76,8 @@ class SyncNowAction : ActionCallback {
 }
 
 object WidgetIntents {
+    internal fun taskAction(taskId: String): String = "fun.yunle.todo.action.WIDGET_OPEN_TASK.$taskId"
+
     fun openFilter(context: Context, filterKey: String, appWidgetId: Int): Intent =
         Intent(context, MainActivity::class.java).apply {
             action = "fun.yunle.todo.action.WIDGET_OPEN_FILTER.$appWidgetId.$filterKey"
@@ -85,7 +87,7 @@ object WidgetIntents {
 
     fun openTask(context: Context, taskId: String, filterKey: String): Intent =
         Intent(context, MainActivity::class.java).apply {
-            action = "fun.yunle.todo.action.WIDGET_OPEN_TASK.$taskId"
+            action = taskAction(taskId)
             putExtra(MainActivity.EXTRA_TASK_ID, taskId)
             putExtra(MainActivity.EXTRA_FILTER_KEY, filterKey)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP

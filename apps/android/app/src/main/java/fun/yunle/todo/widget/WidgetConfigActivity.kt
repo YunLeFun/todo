@@ -15,6 +15,8 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -47,6 +49,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,6 +68,7 @@ import `fun`.yunle.todo.TodoApplication
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoUiSnapshot
 import `fun`.yunle.todo.data.model.StartupViewPreferences
+import `fun`.yunle.todo.data.model.TodoSortMode
 import `fun`.yunle.todo.ui.theme.ImportantAmber
 import `fun`.yunle.todo.ui.theme.TodoTheme
 import kotlinx.coroutines.launch
@@ -159,7 +164,7 @@ private data class ListChoice(
     val activeCount: Int,
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun WidgetConfigScreen(
     kind: WidgetKind,
@@ -179,6 +184,9 @@ private fun WidgetConfigScreen(
                 WidgetKind.QUICK_ADD -> initialQuickAddConfig.filterKey
             },
         )
+    }
+    var sortMode by rememberSaveable {
+        mutableStateOf(if (kind == WidgetKind.MY_DAY) initialMyDayConfig.sortMode else initialListConfig.sortMode)
     }
     var showCompleted by remember {
         mutableStateOf(
@@ -314,11 +322,13 @@ private fun WidgetConfigScreen(
                             onSave(
                                 TodoListWidgetConfig(
                                     filterKey = effectiveFilterKey,
+                                    sortMode = sortMode,
                                     showCompleted = showCompleted,
                                     themeMode = themeMode,
                                     opacity = opacity,
                                 ),
                                 MyDayWidgetConfig(
+                                    sortMode = sortMode,
                                     showCompleted = showCompleted,
                                     themeMode = themeMode,
                                     opacity = opacity,
@@ -421,6 +431,26 @@ private fun WidgetConfigScreen(
             if (kind == WidgetKind.LIST || kind == WidgetKind.MY_DAY) {
                 item(key = "completed_toggle") {
                     SectionCard(title = "显示选项") {
+                        Text(
+                            text = "未完成待办排序",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            TodoSortMode.entries.forEach { mode ->
+                                FilterChip(
+                                    modifier = Modifier.testTag("widget_sort_${mode.key}"),
+                                    selected = sortMode == mode,
+                                    onClick = { sortMode = mode },
+                                    label = { Text(mode.label) },
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

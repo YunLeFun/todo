@@ -124,6 +124,7 @@ class TodoListWidget internal constructor(
                 snapshot = snapshot,
                 filterKey = config.filterKey,
                 showCompleted = config.showCompleted,
+                sortMode = config.sortMode,
                 today = today,
                 myDayDisplayMode = myDayDisplayMode,
             )

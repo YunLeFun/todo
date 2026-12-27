@@ -3,6 +3,7 @@ package `fun`.yunle.todo
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
 import android.content.ComponentName
+import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
@@ -22,6 +23,7 @@ import `fun`.yunle.todo.data.model.TodoDateTime
 import `fun`.yunle.todo.data.model.TodoImportance
 import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.data.model.TodoListValue
+import `fun`.yunle.todo.data.model.TodoSortMode
 import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.data.model.TodoTaskValue
@@ -37,6 +39,7 @@ import `fun`.yunle.todo.widget.TodoListWidget
 import `fun`.yunle.todo.widget.TodoListWidgetConfig
 import `fun`.yunle.todo.widget.TodoListWidgetReceiver
 import `fun`.yunle.todo.widget.TodoWidgetUpdater
+import `fun`.yunle.todo.widget.WidgetIntents
 import `fun`.yunle.todo.widget.WidgetKind
 import `fun`.yunle.todo.widget.WidgetOpacity
 import `fun`.yunle.todo.widget.WidgetPinFeedback
@@ -111,12 +114,29 @@ class TodoWidgetTest {
     )
 
     @Test
+    fun onlyTheMatchingWidgetRowReturnsToTheLauncher() {
+        val context = RuntimeEnvironment.getApplication()
+        val row = WidgetIntents.openTask(context, "row-id", "all")
+        val target = TaskDetailEntry.fromIntent(row)
+        assertEquals(TaskDetailEntry("row-id", fromWidget = true), target)
+        val reminder = Intent(row).setAction("fun.yunle.todo.action.OPEN_REMINDER.row-id")
+        assertEquals(TaskDetailEntry("row-id"), TaskDetailEntry.fromIntent(reminder))
+        assertNull(TaskDetailEntry.fromIntent(WidgetIntents.openFilter(context, "all", 12)))
+        assertEquals(
+            TaskDetailEntry("another"),
+            TaskDetailEntry.fromIntent(Intent(row).putExtra(MainActivity.EXTRA_TASK_ID, "another")),
+        )
+        assertNull(TaskDetailEntry.fromIntent(Intent(row).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)))
+    }
+
+    @Test
     fun widgetPrefsStoreIsolatesAndClearsInstancesAndBumpsRevision() {
         val context = RuntimeEnvironment.getApplication()
         val startRev = WidgetPrefsStore.revision.value
 
         val listCfg1 = TodoListWidgetConfig(
             filterKey = "list:work",
+            sortMode = TodoSortMode.UPDATED,
             showCompleted = true,
             themeMode = WidgetThemeMode.DARK,
             opacity = WidgetOpacity.HIGH,
@@ -128,6 +148,7 @@ class TodoWidgetTest {
             opacity = WidgetOpacity.LOW,
         )
         val myDayCfg = MyDayWidgetConfig(
+            sortMode = TodoSortMode.DUE_DATE,
             showCompleted = true,
             themeMode = WidgetThemeMode.LIGHT,
             opacity = WidgetOpacity.MEDIUM,
@@ -154,6 +175,29 @@ class TodoWidgetTest {
         assertEquals(startRev + 5L, WidgetPrefsStore.revision.value)
         assertEquals(TodoListWidgetConfig(), WidgetPrefsStore.getListConfig(context, 101))
         assertEquals(listCfg2, WidgetPrefsStore.getListConfig(context, 102))
+        assertEquals(TodoSortMode.DEFAULT, WidgetPrefsStore.getListConfig(context, 101).sortMode)
+        assertEquals(TodoSortMode.DUE_DATE, WidgetPrefsStore.getMyDayConfig(context, 103).sortMode)
+    }
+
+    @Test
+    fun recentlyUpdatedWidgetSortsBeforeLimitingWithoutChangingTheDefaultOrCompletedSection() {
+        val snapshot = TodoUiSnapshot(
+            tasks = listOf(
+                makeTask("yearly", "年检", dueDateKey = "2026-12-04", important = true, updatedAt = "2025-12-04T01:00:00Z"),
+                makeTask("older", "之前的修改", updatedAt = "2026-12-04T16:00:00+08:00"),
+                makeTask("new", "刚刚修改", updatedAt = "2026-12-04T09:00:00Z"),
+                makeTask("done", "已完成", completed = true, updatedAt = "2026-12-04T10:00:00Z"),
+            ),
+        )
+        val original = queryTasksForWidget(snapshot, "all", true, today, maxActive = 1)
+        val updated = queryTasksForWidget(
+            snapshot, "all", true, today, maxActive = 1, sortMode = TodoSortMode.UPDATED,
+        )
+
+        assertEquals("yearly", original.activeTasks.single().id)
+        assertEquals("new", updated.activeTasks.single().id)
+        assertEquals(3, updated.totalActiveCount)
+        assertEquals("done", updated.completedTasks.single().id)
     }
 
     @Test

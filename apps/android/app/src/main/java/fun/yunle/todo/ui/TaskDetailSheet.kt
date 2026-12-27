@@ -295,7 +295,7 @@ fun TaskDetailSheet(
     task: TodoTaskItem,
     lists: List<TodoListItem>,
     availableTags: List<String> = emptyList(),
-    onDismiss: () -> Unit,
+    onDismiss: (returnToSource: Boolean) -> Unit,
     onSave: (
         title: String?,
         completed: Boolean?,
@@ -732,7 +732,7 @@ fun TaskDetailSheet(
 
     val safeLinks = remember(task.id, task.version) { task.value.safeLinkedResources }
 
-    fun dismissAndFlush() {
+    fun dismissAndFlush(returnToSource: Boolean) {
         if (!didDelete && !didFlushOnClose) {
             if (!flushPendingEdits()) {
                 coroutineScope.launch { sheetState.show() }
@@ -741,7 +741,7 @@ fun TaskDetailSheet(
             didFlushOnClose = true
         }
         TaskDetailDraftStore.remove(draftKey)
-        onDismiss()
+        onDismiss(returnToSource)
     }
 
     fun deleteAndClear() {
@@ -773,7 +773,7 @@ fun TaskDetailSheet(
     }
 
     ModalBottomSheet(
-        onDismissRequest = ::dismissAndFlush,
+        onDismissRequest = { dismissAndFlush(returnToSource = true) },
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
     ) {
@@ -842,7 +842,7 @@ fun TaskDetailSheet(
                         )
                     }
                     IconButton(
-                        onClick = ::dismissAndFlush,
+                        onClick = { dismissAndFlush(returnToSource = false) },
                         modifier = Modifier.testTag("task_detail_close_button"),
                     ) {
                         Icon(
@@ -871,7 +871,7 @@ fun TaskDetailSheet(
                         onClick = {
                             didFlushOnClose = true
                             TaskDetailDraftStore.remove(draftKey)
-                            onDismiss()
+                            onDismiss(false)
                         },
                     ) {
                         Text("放弃修改并关闭")

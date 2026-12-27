@@ -132,9 +132,9 @@ import `fun`.yunle.todo.ui.shared.JoinSharedListDialog
 import `fun`.yunle.todo.ui.shared.SharedHelpDialog
 import `fun`.yunle.todo.ui.shared.SharedListPane
 import `fun`.yunle.todo.auth.AuthStatus
+import `fun`.yunle.todo.TaskDetailEntry
 import `fun`.yunle.todo.auth.TodoAuthManager
 import `fun`.yunle.todo.config.TodoConfig
-import `fun`.yunle.todo.data.model.CompletedCleanupTimestampHelper
 import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.PlannedHorizon
 import `fun`.yunle.todo.data.BackupImportOutcome
@@ -156,7 +156,9 @@ import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
 import `fun`.yunle.todo.data.model.TodoListItem
+import `fun`.yunle.todo.data.model.TodoSortMode
 import `fun`.yunle.todo.data.model.TodoTaskItem
+import `fun`.yunle.todo.data.model.sortActiveTasks
 import `fun`.yunle.todo.ui.theme.ImportantAmber
 import `fun`.yunle.todo.widget.MyDayWidgetReceiver
 import `fun`.yunle.todo.widget.QuickAddWidgetReceiver
@@ -195,20 +197,6 @@ sealed interface TodoFilter {
     data class SharedList(val listId: String) : TodoFilter
 }
 
-enum class TodoSortMode(val key: String, val label: String) {
-    DEFAULT("default", "默认排序"),
-    MANUAL("manual", "自定义排序"),
-    DUE_DATE("due", "按截止日期"),
-    IMPORTANCE("importance", "按重要性"),
-    UPDATED("updated", "按最近更新"),
-    CREATED("created", "按创建时间"),
-    ;
-
-    companion object {
-        fun fromKey(key: String): TodoSortMode = entries.firstOrNull { it.key == key } ?: DEFAULT
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TodoHomeScreen(
@@ -219,8 +207,9 @@ fun TodoHomeScreen(
     attachmentManager: TodoAttachmentManager? = null,
     updateManager: `fun`.yunle.todo.update.AppUpdateController? = null,
     pendingGuestMigrationPrompt: StateFlow<GuestMigrationPrompt?>? = null,
-    initialTaskId: String? = null,
+    initialTask: TaskDetailEntry? = null,
     onConsumedInitialTask: () -> Unit = {},
+    onReturnToWidget: () -> Unit = {},
     initialFilterKey: String? = null,
     onConsumedInitialFilter: () -> Unit = {},
     initialSharedInviteInput: String? = null,
@@ -286,7 +275,7 @@ fun TodoHomeScreen(
     var isShowingListsOverview by rememberSaveable { mutableStateOf(initialStartup.showListsOverview) }
     var pendingStartupSharedListId by rememberSaveable {
         mutableStateOf(
-            if (initialFilterKey.isNullOrBlank() && initialTaskId.isNullOrBlank()) {
+            if (initialFilterKey.isNullOrBlank() && initialTask == null) {
                 initialStartup.pendingSharedListId
             } else {
                 null
@@ -309,10 +298,10 @@ fun TodoHomeScreen(
     var viewMode by remember(viewModeStorageKey) {
         mutableStateOf(TodoTagHelper.TaskViewMode.fromWire(viewModePrefs.getString(viewModeStorageKey, null)))
     }
-    var editingTaskId by rememberSaveable { mutableStateOf<String?>(null) }
+    var detailEntry by rememberSaveable { mutableStateOf<TaskDetailEntry?>(null) }
     fun switchFilter(key: String) {
         if (key != filterKey) {
-            editingTaskId = null
+            detailEntry = null
             filterKey = key
         }
     }
@@ -453,7 +442,7 @@ fun TodoHomeScreen(
                 validListIds = snapshot.lists.map { it.id }.toSet(),
                 isAuthenticated = authSnapshot.status == AuthStatus.AUTHENTICATED,
             )
-            editingTaskId = null
+            detailEntry = null
             pendingDeleteListId = null
             pendingDeleteOriginUid = null
             managingListId = null
@@ -500,21 +489,22 @@ fun TodoHomeScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(initialTaskId, initialFilterKey) {
+    LaunchedEffect(initialTask, initialFilterKey) {
         if (!initialFilterKey.isNullOrBlank()) {
             pendingStartupSharedListId = null
+            detailEntry = null
             switchFilter(initialFilterKey)
             isShowingListsOverview = false
             isSearchOpen = false
             searchQuery = ""
             onConsumedInitialFilter()
         }
-        if (!initialTaskId.isNullOrBlank()) {
+        if (initialTask != null) {
             pendingStartupSharedListId = null
             if (initialFilterKey.isNullOrBlank()) {
                 switchFilter("all")
             }
-            editingTaskId = initialTaskId.lowercase()
+            detailEntry = initialTask
             isShowingListsOverview = false
             onConsumedInitialTask()
         }
@@ -900,7 +890,7 @@ fun TodoHomeScreen(
                         onOpenSyncSheet = { showSyncSheet = true },
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
-                        onClickTask = { taskId -> editingTaskId = taskId },
+                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -1078,7 +1068,7 @@ fun TodoHomeScreen(
                             repository.deleteTask(task.id)
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
-                        onClickTask = { taskId -> editingTaskId = taskId },
+                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -1165,7 +1155,7 @@ fun TodoHomeScreen(
                         onOpenSyncSheet = { showSyncSheet = true },
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
-                        onClickTask = { taskId -> editingTaskId = taskId },
+                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -1336,7 +1326,7 @@ fun TodoHomeScreen(
                             repository.deleteTask(task.id)
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
-                        onClickTask = { taskId -> editingTaskId = taskId },
+                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -1371,8 +1361,9 @@ fun TodoHomeScreen(
             }
         }
 
-        val editingTask = editingTaskId?.let { id -> snapshot.tasks.firstOrNull { it.id == id } }
-        if (editingTask != null) {
+        val entry = detailEntry
+        val editingTask = entry?.let { target -> snapshot.tasks.firstOrNull { it.id == target.taskId } }
+        if (entry != null && editingTask != null) {
             val sheetUid = snapshot.activeUid
             key(editingTask.id, sheetUid) {
                 val activeAuthUid = authSnapshot.uid
@@ -1385,7 +1376,12 @@ fun TodoHomeScreen(
                 task = editingTask,
                 lists = snapshot.lists,
                 availableTags = availableTags,
-                onDismiss = { editingTaskId = null },
+                onDismiss = { returnToSource ->
+                    if (detailEntry == entry && repository.activeUid == sheetUid) {
+                        detailEntry = null
+                        if (returnToSource && entry.fromWidget) onReturnToWidget()
+                    }
+                },
                 onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, tags, noteText, checklistItems, checklistChanges ->
                     if (repository.activeUid != sheetUid) {
                         "账号会话已切换，已取消保存"
@@ -1417,7 +1413,7 @@ fun TodoHomeScreen(
                     if (repository.activeUid == sheetUid) {
                         repository.deleteTask(editingTask.id)
                     }
-                    editingTaskId = null
+                    detailEntry = null
                 },
                 attachmentManager = attachmentManager,
                 canUploadAttachments = canUploadAttachments,
@@ -2998,55 +2994,6 @@ internal fun matchesSearch(task: TodoTaskItem, listTitle: String?, query: String
     if (note.isNotEmpty() && note.contains(query, ignoreCase = true)) return true
     if (TodoTagHelper.matchesSearch(task.value.tags, query)) return true
     return task.value.checklistItems.any { it.displayName.contains(query, ignoreCase = true) }
-}
-
-private fun updatedEpochDescKey(task: TodoTaskItem): Long =
-    CompletedCleanupTimestampHelper.parseEpochMillis(task.updatedAt) ?: 0L
-
-private fun createdEpochDescKey(task: TodoTaskItem): Long =
-    CompletedCleanupTimestampHelper.parseEpochMillis(task.createdAt ?: task.updatedAt)
-        ?: updatedEpochDescKey(task)
-
-private fun sortActiveTasks(
-    tasks: List<TodoTaskItem>,
-    sortMode: TodoSortMode,
-    today: LocalDate,
-    myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
-): List<TodoTaskItem> = when (sortMode) {
-    TodoSortMode.DEFAULT -> tasks.sortedWith(
-        compareByDescending<TodoTaskItem> { it.value.matchesMyDayMode(myDayDisplayMode, today) }
-            .thenBy { it.value.dueDateKey ?: "9999-99-99" }
-            .thenByDescending { it.value.isImportant }
-            .thenByDescending { updatedEpochDescKey(it) }
-            .thenBy { it.id },
-    )
-    TodoSortMode.MANUAL -> tasks.sortedWith(
-        compareBy<TodoTaskItem> {
-            it.value.sortOrder?.takeIf { order -> order.isFinite() } ?: Double.POSITIVE_INFINITY
-        }
-            .thenByDescending { updatedEpochDescKey(it) }
-            .thenBy { it.id },
-    )
-    TodoSortMode.DUE_DATE -> tasks.sortedWith(
-        compareBy<TodoTaskItem> { it.value.dueDateKey ?: "9999-99-99" }
-            .thenByDescending { it.value.isImportant }
-            .thenByDescending { updatedEpochDescKey(it) }
-            .thenBy { it.id },
-    )
-    TodoSortMode.IMPORTANCE -> tasks.sortedWith(
-        compareByDescending<TodoTaskItem> { it.value.isImportant }
-            .thenBy { it.value.dueDateKey ?: "9999-99-99" }
-            .thenByDescending { updatedEpochDescKey(it) }
-            .thenBy { it.id },
-    )
-    TodoSortMode.UPDATED -> tasks.sortedWith(
-        compareByDescending<TodoTaskItem> { updatedEpochDescKey(it) }
-            .thenBy { it.id },
-    )
-    TodoSortMode.CREATED -> tasks.sortedWith(
-        compareByDescending<TodoTaskItem> { createdEpochDescKey(it) }
-            .thenBy { it.id },
-    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)

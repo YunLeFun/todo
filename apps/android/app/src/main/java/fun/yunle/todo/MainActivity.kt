@@ -19,9 +19,23 @@ import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.shared.SharedInviteTokenParser
 import `fun`.yunle.todo.ui.TodoHomeScreen
 import `fun`.yunle.todo.ui.theme.TodoTheme
+import `fun`.yunle.todo.widget.WidgetIntents
+import java.io.Serializable
+
+// Keep the launch origin with this detail only, including across configuration changes.
+data class TaskDetailEntry(val taskId: String, val fromWidget: Boolean = false) : Serializable {
+    companion object {
+        fun fromIntent(intent: Intent?): TaskDetailEntry? {
+            val id = intent?.getStringExtra(MainActivity.EXTRA_TASK_ID)?.takeIf { it.isNotBlank() } ?: return null
+            val widget = intent.action == WidgetIntents.taskAction(id)
+            if (widget && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
+            return TaskDetailEntry(id.lowercase(), fromWidget = widget)
+        }
+    }
+}
 
 class MainActivity : ComponentActivity() {
-    private var requestedTaskId by mutableStateOf<String?>(null)
+    private var requestedTask by mutableStateOf<TaskDetailEntry?>(null)
     private var requestedFilterKey by mutableStateOf<String?>(null)
     private var requestedSharedInviteInput by mutableStateOf<String?>(null)
 
@@ -30,7 +44,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val app = application as TodoApplication
-        handleIncomingIntent(intent, app)
+        if (savedInstanceState == null || TaskDetailEntry.fromIntent(intent)?.fromWidget != true) {
+            handleIncomingIntent(intent, app)
+        }
         app.updateManager?.scheduleAutomaticCheckIfDue()
 
         setContent {
@@ -46,8 +62,9 @@ class MainActivity : ComponentActivity() {
                         attachmentManager = app.attachmentManager,
                         updateManager = app.updateManager,
                         pendingGuestMigrationPrompt = app.pendingGuestMigrationPrompt,
-                        initialTaskId = requestedTaskId,
-                        onConsumedInitialTask = { requestedTaskId = null },
+                        initialTask = requestedTask,
+                        onConsumedInitialTask = { requestedTask = null },
+                        onReturnToWidget = { moveTaskToBack(true) },
                         initialFilterKey = requestedFilterKey,
                         onConsumedInitialFilter = { requestedFilterKey = null },
                         initialSharedInviteInput = requestedSharedInviteInput,
@@ -98,12 +115,8 @@ class MainActivity : ComponentActivity() {
             app.handleAuthCallback(callbackUri)
             return
         }
-        intent?.getStringExtra(EXTRA_FILTER_KEY)?.takeIf { it.isNotBlank() }?.let { filterKey ->
-            requestedFilterKey = filterKey
-        }
-        intent?.getStringExtra(EXTRA_TASK_ID)?.takeIf { it.isNotBlank() }?.let { taskId ->
-            requestedTaskId = taskId
-        }
+        requestedTask = TaskDetailEntry.fromIntent(intent)
+        requestedFilterKey = intent?.getStringExtra(EXTRA_FILTER_KEY)?.takeIf { it.isNotBlank() }
         val uri = intent?.data
         if (uri != null) {
             val extractedToken = SharedInviteTokenParser.extractTokenFromUri(uri.toString())

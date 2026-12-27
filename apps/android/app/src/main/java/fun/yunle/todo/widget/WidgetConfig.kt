@@ -1,6 +1,7 @@
 package `fun`.yunle.todo.widget
 
 import android.content.Context
+import `fun`.yunle.todo.data.model.TodoSortMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -62,6 +63,7 @@ data class TodoListWidgetConfig(
     val showCompleted: Boolean = false,
     val themeMode: WidgetThemeMode = WidgetThemeMode.SYSTEM,
     val opacity: WidgetOpacity = WidgetOpacity.SOLID,
+    val sortMode: TodoSortMode = TodoSortMode.DEFAULT,
 )
 
 data class MyDayWidgetConfig(
@@ -69,6 +71,7 @@ data class MyDayWidgetConfig(
     val themeMode: WidgetThemeMode = WidgetThemeMode.SYSTEM,
     val opacity: WidgetOpacity = WidgetOpacity.SOLID,
     val accentPreset: MyDayAccentPreset = MyDayAccentPreset.BLUE,
+    val sortMode: TodoSortMode = TodoSortMode.DEFAULT,
 )
 
 data class QuickAddWidgetConfig(
@@ -92,6 +95,7 @@ object WidgetPrefsStore {
         val prefix = "list_${appWidgetId}_"
         return TodoListWidgetConfig(
             filterKey = p.getString("${prefix}filter", "today") ?: "today",
+            sortMode = TodoSortMode.fromKey(p.getString("${prefix}sort", null).orEmpty()),
             showCompleted = p.getBoolean("${prefix}show_completed", false),
             themeMode = WidgetThemeMode.fromKey(p.getString("${prefix}theme", null)),
             opacity = WidgetOpacity.fromKey(p.getString("${prefix}opacity", null)),
@@ -103,6 +107,7 @@ object WidgetPrefsStore {
         val prefix = "list_${appWidgetId}_"
         prefs(context).edit()
             .putString("${prefix}filter", config.filterKey)
+            .putString("${prefix}sort", config.sortMode.key)
             .putBoolean("${prefix}show_completed", config.showCompleted)
             .putString("${prefix}theme", config.themeMode.key)
             .putString("${prefix}opacity", config.opacity.key)
@@ -115,6 +120,7 @@ object WidgetPrefsStore {
         val p = prefs(context)
         val prefix = "myday_${appWidgetId}_"
         return MyDayWidgetConfig(
+            sortMode = TodoSortMode.fromKey(p.getString("${prefix}sort", null).orEmpty()),
             showCompleted = p.getBoolean("${prefix}show_completed", false),
             themeMode = WidgetThemeMode.fromKey(p.getString("${prefix}theme", null)),
             opacity = WidgetOpacity.fromKey(p.getString("${prefix}opacity", null)),
@@ -126,6 +132,7 @@ object WidgetPrefsStore {
         if (appWidgetId <= 0) return
         val prefix = "myday_${appWidgetId}_"
         prefs(context).edit()
+            .putString("${prefix}sort", config.sortMode.key)
             .putBoolean("${prefix}show_completed", config.showCompleted)
             .putString("${prefix}theme", config.themeMode.key)
             .putString("${prefix}opacity", config.opacity.key)
@@ -162,6 +169,7 @@ object WidgetPrefsStore {
         for (prefix in listOf("list_${appWidgetId}_", "myday_${appWidgetId}_", "quickadd_${appWidgetId}_")) {
             editor
                 .remove("${prefix}filter")
+                .remove("${prefix}sort")
                 .remove("${prefix}show_completed")
                 .remove("${prefix}theme")
                 .remove("${prefix}opacity")
