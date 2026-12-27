@@ -87,6 +87,7 @@ final class TodoRepository {
     private(set) var lastActionError: String?
 
     @ObservationIgnored private var syncGeneration = 0
+    @ObservationIgnored private var hasResolvedSession: Bool
 
     private var isLocalOnly: Bool {
         activeUid == TodoConfig.localUid
@@ -96,7 +97,7 @@ final class TodoRepository {
         localStore: TodoLocalStore,
         syncEngine: TodoSyncEngine,
         activeUidDefaults: UserDefaults? = nil,
-        publishInitialActiveUid: Bool = false,
+        waitForSession: Bool = false,
         onDataChanged: @escaping () -> Void = {
             #if canImport(WidgetKit)
             WidgetCenter.shared.reloadAllTimelines()
@@ -113,13 +114,14 @@ final class TodoRepository {
         self.onDataChanged = onDataChanged
         self.onSyncRequested = onSyncRequested
         self.onReauthRequired = onReauthRequired
-        if publishInitialActiveUid {
-            TodoConfig.writeSharedActiveUid(TodoConfig.localUid, defaults: self.activeUidDefaults)
-        }
-        refreshSnapshot(notifyWidgets: false)
+        // The app resolves auth immediately. Avoid decoding the guest partition
+        // before we know which account (if any) is allowed to display its data.
+        self.hasResolvedSession = !waitForSession
+        if !waitForSession { refreshSnapshot() }
     }
 
     func setUnresolvedSession() {
+        hasResolvedSession = false
         TodoConfig.writeSharedActiveUidUnresolved(defaults: activeUidDefaults)
         activeUid = TodoConfig.localUid
         activeSessionId = nil
@@ -140,9 +142,10 @@ final class TodoRepository {
         let targetUid = uid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? TodoConfig.localUid : uid
         let normalizedSessionId = targetUid == TodoConfig.localUid ? nil : sessionId
         TodoConfig.writeSharedActiveUid(targetUid, defaults: activeUidDefaults)
-        if activeUid == targetUid && activeSessionId == normalizedSessionId {
+        if hasResolvedSession && activeUid == targetUid && activeSessionId == normalizedSessionId {
             return
         }
+        hasResolvedSession = true
         activeUid = targetUid
         activeSessionId = normalizedSessionId
         #if os(iOS) && TODO_FEEDBACK
@@ -155,6 +158,7 @@ final class TodoRepository {
     }
 
     func refreshSnapshot(notifyWidgets: Bool = false) {
+        guard hasResolvedSession else { return }
         snapshot = buildSnapshot(uid: activeUid)
         if notifyWidgets {
             onDataChanged()

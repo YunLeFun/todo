@@ -92,14 +92,8 @@ nonisolated struct TodoListGroupBucket: Equatable, Identifiable, Sendable {
     let lists: [TodoListItem]
     let isCollapsed: Bool
 
-    func openTaskCount(activeTasks: [TodoTaskItem]) -> Int {
-        let listIds = Set(lists.map(\.id))
-        return activeTasks.reduce(0) { partial, task in
-            guard let listId = task.value.listId, listIds.contains(listId) else {
-                return partial
-            }
-            return partial + 1
-        }
+    func openTaskCount(listCounts: [String: Int]) -> Int {
+        lists.reduce(0) { $0 + listCounts[$1.id, default: 0] }
     }
 }
 

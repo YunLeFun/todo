@@ -37,7 +37,7 @@ struct MacTodoTaskListView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(MacSettingsNavigation.self) private var settingsNavigation: MacSettingsNavigation?
 
-    @State private var listCache = MacTaskListState.Cache()
+    @State private var listCache = TodoTaskListState.Cache()
 
     private var batchDeleteDialogTitle: String {
         "删除选中的 \(selectedTaskIds.count) 条待办？"
@@ -65,12 +65,13 @@ struct MacTodoTaskListView: View {
         "personal:\(filter.storageKey)"
     }
 
-    private func buildViewState() -> MacTaskListState {
-        let repo = container.repository
-        return listCache.state(for: .init(
-            snapshot: repo.snapshot,
-            syncState: repo.syncState,
-            authSnapshot: container.authSnapshot,
+    private var hasBanners: Bool {
+        !container.repository.syncState.notices.isEmpty || container.authSnapshot.status == .reauthRequired
+    }
+
+    private func buildViewState() -> TodoTaskListState {
+        listCache.state(for: .init(
+            snapshot: container.repository.snapshot,
             filter: filter,
             sortMode: sortMode,
             searchText: searchText,
@@ -91,7 +92,7 @@ struct MacTodoTaskListView: View {
         return applyPresentationModifiers(to: withLifecycle, state: state)
     }
 
-    private func mainContent(_ state: MacTaskListState) -> some View {
+    private func mainContent(_ state: TodoTaskListState) -> some View {
         let showsTagBar = !state.currentViewTags.isEmpty || tagFilter != .all
         return VStack(spacing: 0) {
             if isMultiSelectMode {
@@ -116,14 +117,14 @@ struct MacTodoTaskListView: View {
         }
     }
 
-    private func taskListView(_ state: MacTaskListState, showsTagBar: Bool) -> some View {
+    private func taskListView(_ state: TodoTaskListState, showsTagBar: Bool) -> some View {
         List(selection: $selection) {
             taskListSections(state)
         }
         .macTaskListStyle(showsTagBar: showsTagBar)
         .focused($isTaskListFocused)
         .overlay {
-            if state.isEmpty && !state.hasBanners {
+            if state.isEmpty && !hasBanners {
                 emptyState
             }
         }
@@ -140,12 +141,12 @@ struct MacTodoTaskListView: View {
     }
 
     @ViewBuilder
-    private func taskListSections(_ state: MacTaskListState) -> some View {
-        if state.hasBanners {
+    private func taskListSections(_ state: TodoTaskListState) -> some View {
+        if hasBanners {
             Section {
                 bannersSection(
-                    authSnapshot: state.authSnapshot,
-                    syncState: state.syncState
+                    authSnapshot: container.authSnapshot,
+                    syncState: container.repository.syncState
                 )
                 .listRowSeparator(.hidden)
             }
@@ -177,7 +178,7 @@ struct MacTodoTaskListView: View {
         }
 
         if state.isEmpty {
-            if state.hasBanners {
+            if hasBanners {
                 emptyState
                     .padding(.vertical, 28)
                     .listRowSeparator(.hidden)
@@ -227,7 +228,7 @@ struct MacTodoTaskListView: View {
     }
 
     @ToolbarContentBuilder
-    private func listToolbar(_ state: MacTaskListState) -> some ToolbarContent {
+    private func listToolbar(_ state: TodoTaskListState) -> some ToolbarContent {
         let repo = container.repository
         ToolbarItemGroup(placement: .primaryAction) {
             if filter == .today {
@@ -284,7 +285,7 @@ struct MacTodoTaskListView: View {
                         .accessibilityIdentifier("mac_add_existing_button")
                     Divider()
                     Button("重命名清单") { onRenameList(currentCustomList) }
-                    if state.authSnapshot.status == .authenticated {
+                    if container.authSnapshot.status == .authenticated {
                         Button("复制为共享清单…") { onCopyListToShared(currentCustomList) }
                     }
                     Divider()
@@ -319,8 +320,8 @@ struct MacTodoTaskListView: View {
             }
             .help("排序方式：\(sortMode.label)")
 
-            if state.authSnapshot.status == .authenticated,
-               let issue = MacSyncIssue(offline: container.isOffline, state: state.syncState, snapshot: state.snapshot) {
+            if container.authSnapshot.status == .authenticated,
+               let issue = MacSyncIssue(offline: container.isOffline, state: container.repository.syncState, snapshot: state.snapshot) {
                 MacSyncStatusButton(issue: issue, pendingCount: state.snapshot.pendingMutationCount) {
                     Task { await container.syncNow() }
                 }
@@ -336,7 +337,7 @@ struct MacTodoTaskListView: View {
         }
     }
 
-    private func applyLifecycleModifiers<Content: View>(to content: Content, state: MacTaskListState) -> some View {
+    private func applyLifecycleModifiers<Content: View>(to content: Content, state: TodoTaskListState) -> some View {
         content
             .onChange(of: quickAddFocusTrigger) { _, _ in
                 isQuickAddFocused = true
@@ -380,7 +381,7 @@ struct MacTodoTaskListView: View {
             }
     }
 
-    private func applyPresentationModifiers<Content: View>(to content: Content, state: MacTaskListState) -> some View {
+    private func applyPresentationModifiers<Content: View>(to content: Content, state: TodoTaskListState) -> some View {
         let repo = container.repository
         return content
             .confirmationDialog(
@@ -615,7 +616,7 @@ struct MacTodoTaskListView: View {
 
     @ViewBuilder
     private func plannedBucketSection(
-        _ bucket: MacTaskListState.PlannedBucket,
+        _ bucket: TodoTaskListState.PlannedBucket,
         listTitlesById: [String: String],
         showListChip: Bool,
         deferredTaskErrors: [String: String]

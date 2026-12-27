@@ -109,7 +109,6 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
 
     // MARK: - TodoLocalStore
 
-    #if os(macOS)
     /// Only compare revisions from the same connection. data_version covers commits
     /// by other connections, while total_changes covers writes through this one.
     struct Revision: Equatable {
@@ -125,7 +124,6 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             return Revision(dataVersion: sqlite3_column_int64(stmt, 0), totalChanges: sqlite3_total_changes64(db))
         }
     }
-    #endif
 
     func tryListRecords(uid: String) throws -> [TodoRecord] {
         try withLockedDatabase { _ in

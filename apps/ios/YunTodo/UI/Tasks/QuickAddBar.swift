@@ -10,7 +10,6 @@ struct QuickAddBar: View {
     let activeFilter: TodoFilter
     let lists: [TodoListItem]
     var selectedTag: String? = nil
-    var availableTags: [String] = []
     let onSubmit: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?, _ tags: [String]) -> Bool
 
     @Environment(TodoAppContainer.self) private var container
@@ -32,7 +31,7 @@ struct QuickAddBar: View {
             guard isFocused, let trailingQuery else { return [] }
             return TodoTagHelper.autocompleteCandidates(
                 query: trailingQuery.query,
-                existingTags: availableTags,
+                existingTags: TodoTagHelper.availableTags(from: container.repository.snapshot.tasks),
                 excludeTags: prefixTags
             )
         }()

@@ -104,9 +104,7 @@ final class TodoAppContainer {
     #endif
     private let isXCTest: Bool
     private let macBadgeSnapshotURL: URL?
-    #if os(macOS)
     @ObservationIgnored private var launchSnapshot: (revision: SqliteTodoLocalStore.Revision, auth: AuthSnapshot, day: String)?
-    #endif
     private let sharedHintStore: any YunleSharedAccountHintStorage
     private let onNetworkRouteChanged: @Sendable () async -> Void
 
@@ -239,17 +237,15 @@ final class TodoAppContainer {
         var notifyReconcileHandler: (@MainActor () -> Void)?
 
         if let store = initResult.store, let engine = initResult.engine {
-            #if os(macOS)
             // Sample before the first read so a write during initialization also invalidates it.
             if let revision = store.revision() {
                 launchSnapshot = (revision, initialAuth, TodoDateUtils.todayKey(today: nowProvider()))
             }
-            #endif
             self.repository = TodoRepository(
                 localStore: store,
                 syncEngine: engine,
                 activeUidDefaults: isolatedDefaults,
-                publishInitialActiveUid: false,
+                waitForSession: true,
                 onDataChanged: {
                     #if os(iOS) && canImport(WidgetKit)
                     if !isXCTest { WidgetCenter.shared.reloadAllTimelines() }
@@ -274,7 +270,7 @@ final class TodoAppContainer {
                 localStore: noopStore,
                 syncEngine: TodoSyncEngine(localStore: noopStore, apiClient: noopApi),
                 activeUidDefaults: isolatedDefaults,
-                publishInitialActiveUid: false,
+                waitForSession: true,
                 onDataChanged: {},
                 onSyncRequested: {}
             )
@@ -356,9 +352,7 @@ final class TodoAppContainer {
     }
 
     func retryOpenStorage() {
-        #if os(macOS)
         launchSnapshot = nil
-        #endif
         let isXCTest = TodoConfig.isRunningUnderXCTest
         let reopened = Self.openDurableStore(authManager: authManager, isXCTest: isXCTest)
         self.localStore = reopened.store
@@ -370,7 +364,7 @@ final class TodoAppContainer {
         self.repository = TodoRepository(
             localStore: store,
             syncEngine: engine,
-            publishInitialActiveUid: false,
+            waitForSession: true,
             onDataChanged: { [weak self] in
                 #if os(iOS) && canImport(WidgetKit)
                 WidgetCenter.shared.reloadAllTimelines()
@@ -535,7 +529,6 @@ final class TodoAppContainer {
     }
 
     private func refreshOnActivation() {
-        #if os(macOS)
         if let launch = launchSnapshot {
             launchSnapshot = nil
             if launch.auth == authSnapshot, repository.lastActionError == nil,
@@ -544,8 +537,7 @@ final class TodoAppContainer {
                 return
             }
         }
-        #endif
-        // The data-change callback reconciles reminders and publishes the Dock badge.
+        // Applying the launch session already notified widgets and reconciled reminders.
         repository.refreshSnapshot(notifyWidgets: true)
     }
 

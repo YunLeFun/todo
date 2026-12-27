@@ -34,6 +34,7 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
 
     @MainActor
     private func makeRepo(
+        waitForSession: Bool = false,
         onChanged: @escaping @MainActor () -> Void = {}
     ) throws -> (TodoRepository, SqliteTodoLocalStore, UserDefaults, String, URL) {
         let url = FileManager.default.temporaryDirectory
@@ -59,9 +60,45 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
             localStore: store,
             syncEngine: TodoSyncEngine(localStore: store, apiClient: noopApi),
             activeUidDefaults: defaults,
+            waitForSession: waitForSession,
             onDataChanged: onChanged
         )
         return (repo, store, defaults, suiteName, url)
+    }
+
+    @MainActor
+    func testLaunchLoadsOnlyResolvedPartitionAndNotifiesWidgetsOnce() throws {
+        var changes = 0
+        let (repo, store, defaults, suite, url) = try makeRepo(waitForSession: true) { changes += 1 }
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+        for uid in [TodoConfig.localUid, "signed-in"] {
+            let record = TodoRecord(
+                id: uid, kind: .task, version: 1, valueJson: #"{"title":"Test"}"#,
+                updatedAt: "2026-04-01T00:00:00Z"
+            )
+            try store.putRecords(uid: uid, records: [record])
+        }
+        repo.refreshSnapshot(notifyWidgets: true)
+        XCTAssertTrue(repo.snapshot.tasks.isEmpty)
+        XCTAssertEqual(changes, 0)
+
+        repo.setActiveSession(uid: "signed-in", sessionId: "session")
+        repo.setActiveSession(uid: "signed-in", sessionId: "session")
+        XCTAssertEqual(repo.snapshot.tasks.map(\.id), ["signed-in"])
+        XCTAssertEqual(TodoConfig.readSharedActiveUidStrict(defaults: defaults), "signed-in")
+        XCTAssertEqual(changes, 1)
+
+        repo.setUnresolvedSession()
+        repo.refreshSnapshot(notifyWidgets: true)
+        XCTAssertTrue(repo.snapshot.tasks.isEmpty)
+        XCTAssertNil(TodoConfig.readSharedActiveUidStrict(defaults: defaults))
+        XCTAssertEqual(changes, 2)
+        repo.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
+        XCTAssertEqual(repo.snapshot.tasks.map(\.id), [TodoConfig.localUid])
+        XCTAssertEqual(changes, 3)
     }
 
     @MainActor

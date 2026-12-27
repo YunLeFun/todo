@@ -85,14 +85,13 @@ nonisolated final class MacStartupTests: XCTestCase {
 
     @MainActor
     func testListCacheFollowsChangesToDayRouteFiltersAndAccount() throws {
-        let cache = MacTaskListState.Cache()
+        let cache = TodoTaskListState.Cache()
         let time = "2026-04-10T00:00:00Z"
         var first = task("first", updated: time, due: "2026-04-10", order: 2)
         first.value.tags = ["Work", "Next"]
         let next = task("next", updated: time, due: "2026-04-11", order: 1)
-        var input = MacTaskListState.Input(
+        var input = TodoTaskListState.Input(
             snapshot: TodoUiSnapshot(tasks: [first, next]),
-            syncState: SyncUiState(), authSnapshot: AuthSnapshot(),
             filter: .today, sortMode: .default, searchText: "", tagFilter: .all,
             viewMode: .flat, myDayStrategy: .todayOnly,
             today: try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-04-10")),

@@ -66,8 +66,6 @@ struct ListsOverviewView: View {
     @State private var searchCelebrationTriggers: [String: Int] = [:]
 
     var body: some View {
-        let today = Date()
-        let activeTasks = snapshot.tasks.filter { !$0.value.isCompleted }
         let listTitlesById = Dictionary(snapshot.lists.map { ($0.id, $0.value.title) }, uniquingKeysWith: { _, latest in latest })
         let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches: [TodoTaskItem] = trimmedQuery.isEmpty ? [] : snapshot.tasks.filter { task in
@@ -86,8 +84,6 @@ struct ListsOverviewView: View {
             } else if isSidebarMode {
                 List(selection: sidebarSelection) {
                     listContent(
-                        today: today,
-                        activeTasks: activeTasks,
                         listTitlesById: listTitlesById,
                         trimmedQuery: trimmedQuery,
                         matches: matches,
@@ -99,8 +95,6 @@ struct ListsOverviewView: View {
             } else {
                 List {
                     listContent(
-                        today: today,
-                        activeTasks: activeTasks,
                         listTitlesById: listTitlesById,
                         trimmedQuery: trimmedQuery,
                         matches: matches,
@@ -406,8 +400,6 @@ struct ListsOverviewView: View {
 
     @ViewBuilder
     private func listContent(
-        today: Date,
-        activeTasks: [TodoTaskItem],
         listTitlesById: [String: String],
         trimmedQuery: String,
         matches: [TodoTaskItem],
@@ -456,6 +448,7 @@ struct ListsOverviewView: View {
                 }
             }
         } else {
+            let counts = TodoOverviewCounts(tasks: snapshot.tasks, today: Date(), myDayStrategy: myDayStrategy)
             let hasSharedLists = authSnapshot.status == .authenticated && !sharedStore.lists.isEmpty
 
             if authSnapshot.status == .reauthRequired {
@@ -471,40 +464,40 @@ struct ListsOverviewView: View {
                         title: "我的一天",
                         systemImage: "sun.max.fill",
                         tint: TodoColors.accent,
-                        count: activeTasks.filter { $0.value.matchesMyDayStrategy(myDayStrategy, today: today) }.count
+                        count: counts.today
                     )
                     smartViewRow(
                         filter: .important,
                         title: "重要",
                         systemImage: "star.fill",
                         tint: TodoColors.importantAmber,
-                        count: activeTasks.filter(\.value.isImportant).count
+                        count: counts.important
                     )
                     smartViewRow(
                         filter: .planned,
                         title: "已计划",
                         systemImage: "calendar",
                         tint: TodoColors.plannedPurple,
-                        count: activeTasks.filter { $0.value.dueDateKey != nil }.count
+                        count: counts.planned
                     )
                     smartViewRow(
                         filter: .inbox,
                         title: "收集箱",
                         systemImage: "tray.fill",
                         tint: TodoColors.inboxTeal,
-                        count: activeTasks.filter { $0.value.listId == nil }.count
+                        count: counts.inbox
                     )
                     smartViewRow(
                         filter: .all,
                         title: "全部",
                         systemImage: "checklist",
                         tint: TodoColors.todayGreen,
-                        count: activeTasks.count
+                        count: counts.all
                     )
                 }
             } else {
                 Section {
-                    smartViewsGridSection(today: today, activeTasks: activeTasks)
+                    smartViewsGridSection(counts: counts)
                         .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -516,7 +509,7 @@ struct ListsOverviewView: View {
             }
 
             personalListsSection(
-                activeTasks: activeTasks,
+                listCounts: counts.byList,
                 groupBuckets: groupBuckets,
                 ungroupedLists: ungroupedLists
             )
@@ -607,14 +600,8 @@ struct ListsOverviewView: View {
         .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
     }
 
-    private func smartViewsGridSection(today: Date, activeTasks: [TodoTaskItem]) -> some View {
-        let todayCount = activeTasks.filter { $0.value.matchesMyDayStrategy(myDayStrategy, today: today) }.count
-        let importantCount = activeTasks.filter(\.value.isImportant).count
-        let plannedCount = activeTasks.filter { $0.value.dueDateKey != nil }.count
-        let allCount = activeTasks.count
-        let inboxCount = activeTasks.filter { $0.value.listId == nil }.count
-
-        return VStack(spacing: 10) {
+    private func smartViewsGridSection(counts: TodoOverviewCounts) -> some View {
+        VStack(spacing: 10) {
             LazyVGrid(
                 columns: [
                     GridItem(.flexible(), spacing: 10),
@@ -627,32 +614,32 @@ struct ListsOverviewView: View {
                     title: "我的一天",
                     systemImage: "sun.max.fill",
                     tint: TodoColors.accent,
-                    count: todayCount
+                    count: counts.today
                 )
                 smartGridTile(
                     filter: .important,
                     title: "重要",
                     systemImage: "star.fill",
                     tint: TodoColors.importantAmber,
-                    count: importantCount
+                    count: counts.important
                 )
                 smartGridTile(
                     filter: .planned,
                     title: "已计划",
                     systemImage: "calendar",
                     tint: TodoColors.plannedPurple,
-                    count: plannedCount
+                    count: counts.planned
                 )
                 smartGridTile(
                     filter: .all,
                     title: "全部",
                     systemImage: "checklist",
                     tint: TodoColors.todayGreen,
-                    count: allCount
+                    count: counts.all
                 )
             }
 
-            inboxOverviewCard(count: inboxCount)
+            inboxOverviewCard(count: counts.inbox)
         }
     }
 
@@ -739,7 +726,7 @@ struct ListsOverviewView: View {
 
     @ViewBuilder
     private func personalListsSection(
-        activeTasks: [TodoTaskItem],
+        listCounts: [String: Int],
         groupBuckets: [TodoListGroupBucket],
         ungroupedLists: [TodoListItem]
     ) -> some View {
@@ -758,17 +745,17 @@ struct ListsOverviewView: View {
                         bucket: bucket,
                         index: index,
                         allBuckets: groupBuckets,
-                        activeTasks: activeTasks
+                        listCounts: listCounts
                     )
                     if !bucket.isCollapsed {
                         ForEach(bucket.lists) { list in
-                            customListRow(list, activeTasks: activeTasks, indented: true)
+                            customListRow(list, listCounts: listCounts, indented: true)
                         }
                     }
                 }
 
                 ForEach(ungroupedLists) { list in
-                    customListRow(list, activeTasks: activeTasks, indented: false)
+                    customListRow(list, listCounts: listCounts, indented: false)
                 }
             }
         } header: {
@@ -804,10 +791,10 @@ struct ListsOverviewView: View {
         bucket: TodoListGroupBucket,
         index: Int,
         allBuckets: [TodoListGroupBucket],
-        activeTasks: [TodoTaskItem]
+        listCounts: [String: Int]
     ) -> some View {
         let collapsed = bucket.isCollapsed
-        let openCount = collapsed ? bucket.openTaskCount(activeTasks: activeTasks) : 0
+        let openCount = collapsed ? bucket.openTaskCount(listCounts: listCounts) : 0
 
         HStack(spacing: 10) {
             Button {
@@ -1206,9 +1193,9 @@ struct ListsOverviewView: View {
         }
     }
 
-    private func customListRow(_ list: TodoListItem, activeTasks: [TodoTaskItem], indented: Bool) -> some View {
+    private func customListRow(_ list: TodoListItem, listCounts: [String: Int], indented: Bool) -> some View {
         let filter = TodoFilter.customList(list.id)
-        let count = activeTasks.filter { $0.value.listId == list.id }.count
+        let count = listCounts[list.id, default: 0]
 
         let content = HStack(spacing: 12) {
             Image(systemName: "list.bullet")

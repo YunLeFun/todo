@@ -37,7 +37,7 @@ struct MacTodoSidebarView: View {
         let snapshot = container.repository.snapshot
         let authSnapshot = container.authSnapshot
         let today = Date()
-        let counts = SidebarCounts(tasks: snapshot.tasks, today: today, myDayStrategy: myDayStrategy)
+        let counts = TodoOverviewCounts(tasks: snapshot.tasks, today: today, myDayStrategy: myDayStrategy)
         let groupBuckets = ListGroupPreferencesStore.buildBuckets(
             lists: snapshot.lists,
             prefs: snapshot.groupPreferences
@@ -318,7 +318,7 @@ struct MacTodoSidebarView: View {
         listCounts: [String: Int]
     ) -> some View {
         let collapsed = bucket.isCollapsed
-        let openCount = collapsed ? bucket.lists.reduce(0) { $0 + listCounts[$1.id, default: 0] } : 0
+        let openCount = collapsed ? bucket.openTaskCount(listCounts: listCounts) : 0
         Button {
             withAnimation(.easeInOut(duration: 0.18)) {
                 container.repository.toggleListGroupCollapsed(groupId: bucket.group.id)
@@ -728,36 +728,6 @@ struct MacTodoSidebarView: View {
                 return "待同步 \(snapshot.pendingMutationCount) 项"
             }
             return "云同步已就绪"
-        }
-    }
-}
-
-private struct SidebarCounts {
-    var today = 0
-    var important = 0
-    var planned = 0
-    var hasOverdue = false
-    var inbox = 0
-    var all = 0
-    var byList: [String: Int] = [:]
-
-    init(tasks: [TodoTaskItem], today date: Date, myDayStrategy: MyDayDisplayStrategy = .includeOverdue) {
-        for item in tasks where !item.value.isCompleted {
-            let task = item.value
-            all += 1
-            if task.matchesMyDayStrategy(myDayStrategy, today: date) { today += 1 }
-            if task.isImportant { important += 1 }
-            if let due = task.dueDateKey {
-                planned += 1
-                if !hasOverdue {
-                    hasOverdue = TodoDateUtils.bucketForDueDate(due, today: date) == .overdue
-                }
-            }
-            if let id = task.listId {
-                byList[id, default: 0] += 1
-            } else {
-                inbox += 1
-            }
         }
     }
 }

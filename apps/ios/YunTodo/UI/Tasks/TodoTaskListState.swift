@@ -1,7 +1,7 @@
 import Foundation
 
 /// The derived task list is independent of layout, focus and the quick-add draft.
-struct MacTaskListState {
+struct TodoTaskListState {
     struct PlannedBucket: Identifiable {
         let horizon: PlannedHorizon
         let tasks: [TodoTaskItem]
@@ -10,8 +10,7 @@ struct MacTaskListState {
     }
 
     let snapshot: TodoUiSnapshot
-    let syncState: SyncUiState
-    let authSnapshot: AuthSnapshot
+    let today: Date
     let listTitlesById: [String: String]
     let currentViewTags: [TodoTagCount]
     let uncategorizedCount: Int
@@ -24,7 +23,6 @@ struct MacTaskListState {
     let plannedBuckets: [PlannedBucket]
     let todayOverdueTargets: [TodoTaskItem]
     let isEmpty: Bool
-    let hasBanners: Bool
     let showListChip: Bool
     let currentCustomList: TodoListItem?
     let hasSelectableTasks: Bool
@@ -36,8 +34,6 @@ struct MacTaskListState {
 
     struct Input: Equatable {
         var snapshot: TodoUiSnapshot
-        var syncState: SyncUiState
-        var authSnapshot: AuthSnapshot
         var filter: TodoFilter
         var sortMode: TodoSortMode
         var searchText: String
@@ -51,11 +47,11 @@ struct MacTaskListState {
         var selectedTaskIds: Set<String>
     }
 
-    /// Keep one result per window. Arrays in an unchanged snapshot share their storage.
+    /// Keep one result per list view. Arrays in an unchanged snapshot share their storage.
     final class Cache {
-        private var last: (input: Input, state: MacTaskListState)?
+        private var last: (input: Input, state: TodoTaskListState)?
 
-        func state(for input: Input) -> MacTaskListState {
+        func state(for input: Input) -> TodoTaskListState {
             if let last, last.input == input { return last.state }
             let state = input.makeState()
             last = (input, state)
@@ -64,9 +60,9 @@ struct MacTaskListState {
     }
 }
 
-private extension MacTaskListState.Input {
-    func makeState() -> MacTaskListState {
-        typealias PlannedBucket = MacTaskListState.PlannedBucket
+private extension TodoTaskListState.Input {
+    func makeState() -> TodoTaskListState {
+        typealias PlannedBucket = TodoTaskListState.PlannedBucket
         let listTitlesById = Dictionary(snapshot.lists.map { ($0.id, $0.value.title) }, uniquingKeysWith: { _, latest in latest })
 
         let filteredByRoute = filter.filterTasks(snapshot.tasks, today: today, myDayStrategy: myDayStrategy)
@@ -102,7 +98,7 @@ private extension MacTaskListState.Input {
             baseActive: activeTasks,
             allTasksById: allTasksById
         )
-        let displayedCompleted = lingering.displayedCompletedTasks(baseCompleted: completedTasks)
+        let displayedCompleted = lingering.isEmpty ? completedTasks : lingering.displayedCompletedTasks(baseCompleted: completedTasks)
         let isTagGrouped = filter != .planned && viewMode == .byTag
         let groupedTagBuckets: [TodoTagGroupBucket<TodoTaskItem>] = isTagGrouped
             ? TodoTagHelper.groupTasksByTag(
@@ -112,10 +108,11 @@ private extension MacTaskListState.Input {
                 searchQuery: searchText
             )
             : []
+        var dates = TodoTaskDateLookup(today: today, strategy: myDayStrategy)
         let plannedBuckets: [PlannedBucket] = {
             guard filter == .planned else { return [] }
             let buckets = Dictionary(grouping: activeTasks) {
-                TodoDateUtils.bucketForDueDate($0.value.dueDateKey, today: today)
+                dates.horizon(for: $0.value.dueDateKey)
             }
             return PlannedHorizon.allCases.compactMap { horizon in
                 let bucket = buckets[horizon] ?? []
@@ -136,13 +133,12 @@ private extension MacTaskListState.Input {
         let todayOverdueTargets: [TodoTaskItem] = (filter == .today && myDayStrategy == .includeOverdue)
             ? activeTasks.filter {
                 !lingering.contains($0.id)
-                    && TodoDateUtils.bucketForDueDate($0.value.dueDateKey, today: today) == .overdue
+                    && dates.horizon(for: $0.value.dueDateKey) == .overdue
             }
             : []
 
         let hasVisibleActive = filter == .planned ? !plannedBuckets.isEmpty : !displayedActive.isEmpty
         let isEmpty = !hasVisibleActive && displayedCompleted.isEmpty
-        let hasBanners = !syncState.notices.isEmpty || authSnapshot.status == .reauthRequired
         let showListChip: Bool = {
             if case .customList = filter { return false }
             return true
@@ -177,10 +173,9 @@ private extension MacTaskListState.Input {
         let batchWillAddMyDay = selectedTaskObjects.contains { !$0.value.isInMyDay(today: today) }
         let batchWillMarkImportant = selectedTaskObjects.contains { !$0.value.isImportant }
 
-        return MacTaskListState(
+        return TodoTaskListState(
             snapshot: snapshot,
-            syncState: syncState,
-            authSnapshot: authSnapshot,
+            today: today,
             listTitlesById: listTitlesById,
             currentViewTags: currentViewTags,
             uncategorizedCount: uncategorizedCount,
@@ -193,7 +188,6 @@ private extension MacTaskListState.Input {
             plannedBuckets: plannedBuckets,
             todayOverdueTargets: todayOverdueTargets,
             isEmpty: isEmpty,
-            hasBanners: hasBanners,
             showListChip: showListChip,
             currentCustomList: currentCustomList,
             hasSelectableTasks: hasVisibleActive || (showCompleted && !displayedCompleted.isEmpty),

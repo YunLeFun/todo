@@ -9,6 +9,22 @@ import struct YunleAuth.YunleSharedAccountHint
 
 nonisolated final class TodoAppContainerTests: XCTestCase {
     @MainActor
+    func testFirstAndLaterActivationsPickUpStoreChanges() throws {
+        let container = TodoAppContainer(isXCTest: true)
+        let store = try XCTUnwrap(container.localStore)
+        for index in 1...2 {
+            let record = TodoRecord(
+                id: "extension-\(index)", kind: .task, version: 1,
+                valueJson: #"{"title":"Shared change"}"#, updatedAt: "2026-04-01T00:00:00Z"
+            )
+            try store.putRecords(uid: TodoConfig.localUid, records: [record])
+            XCTAssertEqual(container.repository.snapshot.tasks.count, index - 1)
+            container.onBecomeActive()
+            XCTAssertEqual(container.repository.snapshot.tasks.count, index)
+        }
+    }
+
+    @MainActor
     func testOfficialUsageHistoryAndSessionBoundary() async throws {
         XCTAssertFalse(TodoUsageHistory.isOfficial(deployment: "private", origin: "https://api.yunle.fun"))
         XCTAssertFalse(TodoUsageHistory.isOfficial(deployment: TodoConfig.officialDeploymentId, origin: "https://private.example"))
