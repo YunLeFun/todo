@@ -1238,15 +1238,13 @@ struct MacTodoTaskListView: View {
         }
         .padding(.vertical, 5)
         .contentShape(Rectangle())
-        .onTapGesture {
-            if isMultiSelectMode {
-                if isSelectedForBatch {
-                    selectedTaskIds.remove(task.id)
-                } else {
-                    selectedTaskIds.insert(task.id)
-                }
+        .gesture(TapGesture().onEnded {
+            if isSelectedForBatch {
+                selectedTaskIds.remove(task.id)
+            } else {
+                selectedTaskIds.insert(task.id)
             }
-        }
+        }, isEnabled: isMultiSelectMode)
         .modifier(MacTaskRowHighlight(
             selected: isMultiSelectMode ? isSelectedForBatch : (selection == .personalTask(task.id)),
             focused: isTaskListFocused
