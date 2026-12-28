@@ -1382,7 +1382,7 @@ fun TodoHomeScreen(
                         if (returnToSource && entry.fromWidget) onReturnToWidget()
                     }
                 },
-                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, tags, noteText, checklistItems, checklistChanges ->
+                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, reminders, recurrence, myDayDate, tags, noteText, checklistItems, checklistChanges ->
                     if (repository.activeUid != sheetUid) {
                         "账号会话已切换，已取消保存"
                     } else {
@@ -1395,6 +1395,7 @@ fun TodoHomeScreen(
                             dueDateKey = dueDateKey,
                             reminderDateTime = reminderDateTime,
                             isReminderOn = isReminderOn,
+                            reminders = reminders,
                             recurrence = recurrence,
                             myDayDate = myDayDate,
                             tags = tags,
@@ -3032,18 +3033,15 @@ internal fun TaskRowCard(
     val reminderLabel = remember(
         task.value.isReminderOn,
         task.value.reminderDateTime,
+        task.value.additionalReminders,
         task.value.dueDateKey,
         dueDisplay,
         today,
     ) {
-        if (task.value.isReminderOn) {
-            TodoDateUtils.formatReminderDisplay(
-                task.value.reminderDateTime,
-                omitDateMatchingDueKey = if (dueDisplay != null) task.value.dueDateKey else null,
-            )
-        } else {
-            null
-        }
+        TodoDateUtils.formatTaskRemindersDisplay(
+            task = task.value,
+            omitDateMatchingDueKey = if (dueDisplay != null) task.value.dueDateKey else null,
+        )
     }
     val recurrenceLabel = task.value.recurrence?.displayLabel
 

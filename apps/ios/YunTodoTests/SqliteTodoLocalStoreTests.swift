@@ -296,6 +296,49 @@ nonisolated final class SqliteTodoLocalStoreTests: XCTestCase {
         )
     }
 
+    func testRecurringCompletionShiftsMultipleRemindersPreservingAdditionalIds() throws {
+        let dbURL = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+        let store = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let parentJson = TodoJson.buildNewTaskJson(
+            title: "吃药",
+            dueDateKey: "2027-01-14",
+            reminderDateTime: TodoDateTime(dateTime: "2027-01-14T12:30:00", timeZone: "Asia/Shanghai"),
+            isReminderOn: true,
+            additionalReminders: [
+                TodoReminderEntry(id: "rem-eve", dateTime: "2027-01-14T18:30:00", timeZone: "Asia/Shanghai"),
+            ],
+            recurrence: TodoRecurrenceEngine.buildRecurrence(preset: .monthly, baseDateKey: "2027-01-14")
+        )
+        _ = try store.mutateRecordAndEnqueue(
+            uid: "u-multi",
+            id: "task-multi-rem",
+            kind: .task,
+            localOnly: false,
+            createdAt: 10,
+            nowIso: "2027-01-14T00:00:00Z"
+        ) { _ in .apply(valueJson: parentJson) }
+
+        let outcome = try XCTUnwrap(
+            store.applyTaskCompletionTransition(
+                uid: "u-multi",
+                taskId: "task-multi-rem",
+                localOnly: false,
+                targetStatus: .completed,
+                createdAt: 20,
+                nowIso: "2027-01-14T12:00:00Z",
+                today: TodoDateUtils.date(fromKey: "2027-01-14")!
+            )
+        )
+        let child = try XCTUnwrap(outcome.spawnedSuccessor)
+        let parsedChild = try XCTUnwrap(TodoJson.parseTaskValue(try XCTUnwrap(child.valueJson)))
+        XCTAssertTrue(parsedChild.isReminderOn)
+        XCTAssertEqual(parsedChild.reminderDateTime?.dateTime, "2027-02-14T12:30:00")
+        XCTAssertEqual(parsedChild.additionalReminders.count, 1)
+        XCTAssertEqual(parsedChild.additionalReminders[0].id, "rem-eve")
+        XCTAssertEqual(parsedChild.additionalReminders[0].dateTime, "2027-02-14T18:30:00")
+    }
+
     func testAtomicListDeleteMovesTasksAndShareValidatesDeletedList() throws {
         let dbURL = makeTempDBURL()
         defer { try? FileManager.default.removeItem(at: dbURL) }

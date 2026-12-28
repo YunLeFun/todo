@@ -15,6 +15,12 @@ export interface TodoDateTime {
   timeZone?: string
 }
 
+export interface TodoReminderEntry {
+  id: string
+  dateTime: string
+  timeZone?: string
+}
+
 export interface TodoBody {
   content: string
   contentType: 'text' | 'html'
@@ -103,6 +109,7 @@ export interface TodoTaskValue {
   startDateTime?: TodoDateTime
   reminderDateTime?: TodoDateTime
   isReminderOn?: boolean
+  additionalReminders?: TodoReminderEntry[]
   myDayDate?: string
   tags?: string[]
   recurrence?: TodoRecurrence | Record<string, unknown>

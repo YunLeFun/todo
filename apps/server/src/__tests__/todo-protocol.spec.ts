@@ -107,6 +107,95 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
     }
   })
 
+  it('validates optional additionalReminders on personal tasks', async () => {
+    const { app, cleanup } = makeTestApp(driver)
+    const headers = {
+      'Authorization': 'Bearer u-rem.todo-web.token123',
+      'Content-Type': 'application/json',
+    }
+    try {
+      const okRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          id: crypto.randomUUID(),
+          kind: 'task',
+          version: 0,
+          value: {
+            title: '多提醒任务',
+            status: 'notStarted',
+            isReminderOn: true,
+            reminderDateTime: { dateTime: '2027-01-14T12:30:00', timeZone: 'Asia/Shanghai' },
+            additionalReminders: [
+              { id: 'rem-2', dateTime: '2027-01-14T18:30:00', timeZone: 'Asia/Shanghai' },
+            ],
+          },
+        }),
+      })
+      expect(okRes.status).toBe(200)
+      const okBody = await okRes.json() as { record: { value: { additionalReminders: unknown[] } } }
+      expect(okBody.record.value.additionalReminders).toHaveLength(1)
+
+      const invalidCases = [
+        'not-an-array',
+        [
+          { id: 'r1', dateTime: '2027-01-14T13:00:00' },
+          { id: 'r2', dateTime: '2027-01-14T14:00:00' },
+          { id: 'r3', dateTime: '2027-01-14T15:00:00' },
+          { id: 'r4', dateTime: '2027-01-14T16:00:00' },
+          { id: 'r5', dateTime: '2027-01-14T17:00:00' },
+        ],
+        [
+          { id: 'primary', dateTime: '2027-01-14T18:30:00' },
+        ],
+        [
+          { id: '', dateTime: '2027-01-14T18:30:00' },
+        ],
+        [
+          { id: 'rem-bad\0id', dateTime: '2027-01-14T18:30:00' },
+        ],
+        [
+          { id: 'dup', dateTime: '2027-01-14T18:30:00' },
+          { id: 'dup', dateTime: '2027-01-14T19:30:00' },
+        ],
+        [
+          { id: 'r1', dateTime: '' },
+        ],
+        [
+          {
+            id: 'r1',
+            dateTime: '2027-01-14T18:30:00',
+            timeZone: 'x'.repeat(129),
+          },
+        ],
+      ]
+      for (const bad of invalidCases) {
+        const res = await app.request('/v1/todos/mutations', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            mutationId: crypto.randomUUID(),
+            id: crypto.randomUUID(),
+            kind: 'task',
+            version: 0,
+            value: {
+              title: '非法提醒',
+              status: 'notStarted',
+              additionalReminders: bad,
+            },
+          }),
+        })
+        expect(res.status).toBe(400)
+        const body = await res.json() as { error: string }
+        expect(body.error).toBe('invalid_reminders')
+      }
+    }
+    finally {
+      cleanup()
+    }
+  })
+
   it('sets Yunle-Todo-Subject and CORS headers on sync, preflight, and error responses', async () => {
     const { app, cleanup } = makeTestApp(driver)
     try {

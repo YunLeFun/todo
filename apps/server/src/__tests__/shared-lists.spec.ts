@@ -439,6 +439,13 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
             pattern: { type: 'daily' },
           },
         },
+        {
+          title: 't',
+          status: 'notStarted',
+          additionalReminders: [
+            { id: 'rem-2', dateTime: '2027-01-14T18:30:00', timeZone: 'Asia/Shanghai' },
+          ],
+        },
         { title: 't', status: 'notStarted', myDayDate: '2026-12-14' },
         { title: 't', status: 'notStarted', attachments: [] },
         { title: 't', status: 'notStarted', sortOrder: 1 },

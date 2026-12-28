@@ -174,4 +174,45 @@ describe('createReminderScheduler', () => {
     tabB.dispose()
     reloadedTab.dispose()
   })
+
+  it('fires multiple reminders for the same task independently', () => {
+    vi.useFakeTimers()
+    const base = new Date(2026, 11, 4, 12, 0, 0)
+    vi.setSystemTime(base)
+
+    const fired: string[] = []
+    const scheduler = createReminderScheduler({
+      onFire: task => fired.push(`${task.id}@${Date.now()}`),
+    })
+
+    const tasks: ReminderTaskEntry[] = [
+      {
+        id: 't-med',
+        value: {
+          title: '吃药',
+          status: 'notStarted',
+          isReminderOn: true,
+          reminderDateTime: { dateTime: '2026-12-04T12:30:00' },
+          additionalReminders: [
+            { id: 'rem-eve', dateTime: '2026-12-04T18:30:00' },
+          ],
+        },
+      },
+    ]
+
+    scheduler.reconcile(tasks)
+    expect(fired).toEqual([])
+
+    vi.advanceTimersByTime(30 * 60_000)
+    expect(fired).toHaveLength(1)
+
+    // Reconcile again between reminders: first must not re-fire, second must still fire.
+    scheduler.reconcile(tasks)
+    expect(fired).toHaveLength(1)
+
+    vi.advanceTimersByTime(6 * 3_600_000)
+    expect(fired).toHaveLength(2)
+
+    scheduler.dispose()
+  })
 })

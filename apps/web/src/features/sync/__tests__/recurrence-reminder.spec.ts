@@ -231,7 +231,7 @@ describe('recurrence & reminder parity with iOS', () => {
     })).toBe(false)
   })
 
-  it('parses, formats, encodes, and shifts reminders across Windows/IANA timezones', () => {
+  it('parses, formats, encodes, and shifts reminders across Windows/IANA timezones', async () => {
     const shanghaiReminder = {
       dateTime: '2026-12-02T09:30:00',
       timeZone: 'China Standard Time',
@@ -269,6 +269,56 @@ describe('recurrence & reminder parity with iOS', () => {
       omitDateMatchingDueKey: '2027-01-15',
     })
     expect(diffDueDisplay).toEqual({ label: '2027/1/14 12:30', isPast: false })
+
+    const { getEffectiveReminders, normalizeTaskReminders, formatTaskRemindersDisplay, shiftTaskReminders } = await import('../reminder')
+    const multiTask = {
+      isReminderOn: true,
+      reminderDateTime: { dateTime: '2027-01-14T18:30:00', timeZone: 'Asia/Shanghai' },
+      additionalReminders: [
+        { id: 'rem-noon', dateTime: '2027-01-14T12:30:00', timeZone: 'Asia/Shanghai' },
+        { id: 'rem-dup', dateTime: '2027-01-14T12:30:00', timeZone: 'Asia/Shanghai' },
+      ],
+    }
+    const effective = getEffectiveReminders(multiTask)
+    expect(effective).toHaveLength(2)
+    expect(effective[0].dateTime).toBe('2027-01-14T12:30:00')
+    expect(effective[1].dateTime).toBe('2027-01-14T18:30:00')
+
+    expect(formatTaskRemindersDisplay(multiTask, '2026-12-28', new Date(2026, 11, 28, 10, 0, 0).getTime(), {
+      omitDateMatchingDueKey: '2027-01-14',
+    })).toEqual({ label: '12:30 +1', isPast: false, totalCount: 2 })
+
+    // Promoting second reminder when primary is removed leaves no additionalReminders key
+    const singleNorm = normalizeTaskReminders([effective[1]])
+    expect(singleNorm.isReminderOn).toBe(true)
+    expect(singleNorm.reminderDateTime?.dateTime).toBe('2027-01-14T18:30:00')
+    expect(singleNorm.additionalReminders).toBeUndefined()
+
+    // Shifting preserves additional reminder IDs and day offsets
+    const shiftedMulti = shiftTaskReminders({
+      isReminderOn: true,
+      reminderDateTime: { dateTime: '2027-01-13T20:00:00', timeZone: 'Asia/Shanghai' },
+      additionalReminders: [
+        { id: 'rem-1230', dateTime: '2027-01-14T12:30:00', timeZone: 'Asia/Shanghai' },
+        { id: 'rem-1830', dateTime: '2027-01-14T18:30:00', timeZone: 'Asia/Shanghai' },
+      ],
+    }, '2027-01-14', '2027-02-14')
+    expect(shiftedMulti.isReminderOn).toBe(true)
+    expect(shiftedMulti.reminderDateTime).toEqual({ dateTime: '2027-02-13T20:00:00', timeZone: 'Asia/Shanghai' })
+    expect(shiftedMulti.additionalReminders).toEqual([
+      { id: 'rem-1230', dateTime: '2027-02-14T12:30:00', timeZone: 'Asia/Shanghai' },
+      { id: 'rem-1830', dateTime: '2027-02-14T18:30:00', timeZone: 'Asia/Shanghai' },
+    ])
+
+    // Cap at 5 reminders
+    const capped = normalizeTaskReminders(
+      Array.from({ length: 7 }, (_, i) => ({
+        id: `r-${i}`,
+        dateTime: `2027-01-14T0${i + 1}:00:00`,
+        timeZone: 'Asia/Shanghai',
+      })),
+    )
+    expect(capped.additionalReminders).toHaveLength(4)
 
     expect(isReminderActive({ isReminderOn: true, reminderDateTime: encoded! })).toBe(true)
     expect(isReminderActive({ isReminderOn: false, reminderDateTime: encoded! })).toBe(false)

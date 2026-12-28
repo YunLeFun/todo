@@ -1,4 +1,7 @@
-import type { TodoDateTime, TodoTaskValue } from './types'
+import type { TodoDateTime, TodoReminderEntry, TodoTaskValue } from './types'
+
+export const MAX_REMINDERS_PER_TASK = 5
+export const PRIMARY_REMINDER_ID = 'primary'
 
 const DATE_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
 const LOCAL_DATE_TIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d+))?$/
@@ -173,14 +176,217 @@ function zonedWallClockToDate(
 }
 
 /**
- * Determine whether a task currently has an active reminder configured.
+ * Return sorted, deduplicated effective reminders for a task (up to 5).
+ * Returns an empty array when `isReminderOn === false`.
  */
-export function isReminderActive(task: Pick<TodoTaskValue, 'isReminderOn' | 'reminderDateTime'>): boolean {
-  if (typeof task.reminderDateTime?.dateTime !== 'string' || !task.reminderDateTime.dateTime.trim())
-    return false
-  return typeof task.isReminderOn === 'boolean'
-    ? task.isReminderOn
-    : true
+export function getEffectiveReminders(
+  task: Pick<TodoTaskValue, 'isReminderOn' | 'reminderDateTime' | 'additionalReminders'>,
+): TodoReminderEntry[] {
+  if (task.isReminderOn === false)
+    return []
+
+  const candidates: Array<{ entry: TodoReminderEntry, order: number, instantMs: number | null, fallbackKey: string }> = []
+  let order = 0
+
+  if (typeof task.reminderDateTime?.dateTime === 'string' && task.reminderDateTime.dateTime.trim()) {
+    const dt = task.reminderDateTime.dateTime.trim()
+    const tz = task.reminderDateTime.timeZone?.trim() || undefined
+    const parsed = parseReminderDate({ dateTime: dt, timeZone: tz })
+    candidates.push({
+      entry: {
+        id: PRIMARY_REMINDER_ID,
+        dateTime: dt,
+        ...(tz
+          ? { timeZone: tz }
+          : {}),
+      },
+      order: order++,
+      instantMs: parsed
+        ? parsed.getTime()
+        : null,
+      fallbackKey: `${dt}|${tz ?? ''}`,
+    })
+  }
+
+  if (Array.isArray(task.additionalReminders)) {
+    for (const raw of task.additionalReminders) {
+      if (!raw || typeof raw.dateTime !== 'string' || !raw.dateTime.trim())
+        continue
+      const dt = raw.dateTime.trim()
+      const tz = raw.timeZone?.trim() || undefined
+      const rawId = typeof raw.id === 'string'
+        ? raw.id.trim()
+        : ''
+      const id = rawId && rawId.toLowerCase() !== PRIMARY_REMINDER_ID
+        ? rawId
+        : `rem-${order + 1}`
+      const parsed = parseReminderDate({ dateTime: dt, timeZone: tz })
+      candidates.push({
+        entry: {
+          id,
+          dateTime: dt,
+          ...(tz
+            ? { timeZone: tz }
+            : {}),
+        },
+        order: order++,
+        instantMs: parsed
+          ? parsed.getTime()
+          : null,
+        fallbackKey: `${dt}|${tz ?? ''}`,
+      })
+    }
+  }
+
+  if (candidates.length === 0)
+    return []
+
+  const deduped: typeof candidates = []
+  const seenInstants = new Set<number>()
+  const seenFallback = new Set<string>()
+  for (const item of candidates) {
+    if (item.instantMs !== null) {
+      if (seenInstants.has(item.instantMs))
+        continue
+      seenInstants.add(item.instantMs)
+    }
+    else {
+      if (seenFallback.has(item.fallbackKey))
+        continue
+      seenFallback.add(item.fallbackKey)
+    }
+    deduped.push(item)
+  }
+
+  deduped.sort((a, b) => {
+    if (a.instantMs !== null && b.instantMs !== null && a.instantMs !== b.instantMs)
+      return a.instantMs - b.instantMs
+    if (a.instantMs !== null && b.instantMs === null)
+      return -1
+    if (a.instantMs === null && b.instantMs !== null)
+      return 1
+    return a.order - b.order
+  })
+
+  return deduped.slice(0, MAX_REMINDERS_PER_TASK).map(item => item.entry)
+}
+
+function generateAdditionalReminderId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+    return crypto.randomUUID().toLowerCase()
+  return `rem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+/**
+ * Normalize a list of reminder entries into wire fields (`isReminderOn`, `reminderDateTime`, `additionalReminders`).
+ * Omits `additionalReminders` whenever there are 0 or 1 reminders for full legacy compatibility.
+ */
+export function normalizeTaskReminders(
+  entries: ReadonlyArray<{ id?: string, dateTime: string, timeZone?: string }>,
+): {
+  isReminderOn: boolean
+  reminderDateTime?: TodoDateTime
+  additionalReminders?: TodoReminderEntry[]
+} {
+  const candidates: Array<{ rawId: string, dateTime: string, timeZone?: string, order: number, instantMs: number | null, fallbackKey: string }> = []
+  let order = 0
+  for (const raw of entries) {
+    if (!raw || typeof raw.dateTime !== 'string' || !raw.dateTime.trim())
+      continue
+    const dateTime = raw.dateTime.trim()
+    const timeZone = raw.timeZone?.trim() || undefined
+    const parsed = parseReminderDate({ dateTime, timeZone })
+    candidates.push({
+      rawId: typeof raw.id === 'string'
+        ? raw.id.trim()
+        : '',
+      dateTime,
+      ...(timeZone
+        ? { timeZone }
+        : {}),
+      order: order++,
+      instantMs: parsed
+        ? parsed.getTime()
+        : null,
+      fallbackKey: `${dateTime}|${timeZone ?? ''}`,
+    })
+  }
+
+  const deduped: typeof candidates = []
+  const seenInstants = new Set<number>()
+  const seenFallback = new Set<string>()
+  for (const item of candidates) {
+    if (item.instantMs !== null) {
+      if (seenInstants.has(item.instantMs))
+        continue
+      seenInstants.add(item.instantMs)
+    }
+    else {
+      if (seenFallback.has(item.fallbackKey))
+        continue
+      seenFallback.add(item.fallbackKey)
+    }
+    deduped.push(item)
+  }
+
+  deduped.sort((a, b) => {
+    if (a.instantMs !== null && b.instantMs !== null && a.instantMs !== b.instantMs)
+      return a.instantMs - b.instantMs
+    if (a.instantMs !== null && b.instantMs === null)
+      return -1
+    if (a.instantMs === null && b.instantMs !== null)
+      return 1
+    return a.order - b.order
+  })
+
+  const limited = deduped.slice(0, MAX_REMINDERS_PER_TASK)
+  if (limited.length === 0)
+    return { isReminderOn: false }
+
+  const primary = limited[0]
+  const reminderDateTime: TodoDateTime = {
+    dateTime: primary.dateTime,
+    ...(primary.timeZone
+      ? { timeZone: primary.timeZone }
+      : {}),
+  }
+
+  if (limited.length === 1) {
+    return {
+      isReminderOn: true,
+      reminderDateTime,
+    }
+  }
+
+  const usedIds = new Set<string>([PRIMARY_REMINDER_ID])
+  const additionalReminders: TodoReminderEntry[] = limited.slice(1).map((item) => {
+    let id = item.rawId
+    if (!id || id.toLowerCase() === PRIMARY_REMINDER_ID || usedIds.has(id) || id.length > 64)
+      id = generateAdditionalReminderId()
+    usedIds.add(id)
+    return {
+      id,
+      dateTime: item.dateTime,
+      ...(item.timeZone
+        ? { timeZone: item.timeZone }
+        : {}),
+    }
+  })
+
+  return {
+    isReminderOn: true,
+    reminderDateTime,
+    additionalReminders,
+  }
+}
+
+/**
+ * Determine whether a task currently has at least one active reminder configured.
+ */
+export function isReminderActive(
+  task: Pick<TodoTaskValue, 'isReminderOn' | 'reminderDateTime' | 'additionalReminders'>,
+): boolean {
+  return getEffectiveReminders(task).length > 0
 }
 
 /**
@@ -328,6 +534,38 @@ export function formatReminderDisplay(
 }
 
 /**
+ * Format a task's effective reminders for compact list display:
+ * picks the soonest upcoming reminder (or the latest one if all are past) and appends ` +N` when multiple exist.
+ */
+export function formatTaskRemindersDisplay(
+  task: Pick<TodoTaskValue, 'isReminderOn' | 'reminderDateTime' | 'additionalReminders'>,
+  todayKey: string,
+  nowMs: number = Date.now(),
+  options?: { omitDateMatchingDueKey?: string | null },
+): { label: string, isPast: boolean, totalCount: number } | null {
+  const reminders = getEffectiveReminders(task)
+  if (reminders.length === 0)
+    return null
+
+  const upcoming = reminders.find((rem) => {
+    const parsed = parseReminderDate(rem)
+    return parsed !== null && parsed.getTime() > nowMs
+  })
+  const chosen = upcoming ?? reminders[reminders.length - 1]
+  const display = formatReminderDisplay(chosen, todayKey, nowMs, options)
+  if (!display)
+    return null
+
+  return {
+    label: reminders.length > 1
+      ? `${display.label} +${reminders.length - 1}`
+      : display.label,
+    isPast: display.isPast,
+    totalCount: reminders.length,
+  }
+}
+
+/**
  * Shift a reminder to align with a recurring task's next due date, preserving day offset and wall-clock time.
  */
 export function shiftReminderDateTime(
@@ -394,4 +632,36 @@ export function shiftReminderDateTime(
     dateTime: `${resolvedParts.year}-${pad2(resolvedParts.month)}-${pad2(resolvedParts.day)}T${pad2(resolvedParts.hour)}:${pad2(resolvedParts.minute)}:${pad2(resolvedParts.second)}`,
     timeZone: resolvedTzLabel,
   }
+}
+
+/**
+ * Shift all effective reminders for a recurring task to the next occurrence while preserving additional reminder IDs.
+ */
+export function shiftTaskReminders(
+  task: Pick<TodoTaskValue, 'isReminderOn' | 'reminderDateTime' | 'additionalReminders'>,
+  oldDueKey: string | null | undefined,
+  nextDueKey: string,
+): {
+  isReminderOn: boolean
+  reminderDateTime?: TodoDateTime
+  additionalReminders?: TodoReminderEntry[]
+} {
+  const reminders = getEffectiveReminders(task)
+  if (reminders.length === 0)
+    return { isReminderOn: false }
+
+  const shifted: Array<{ id?: string, dateTime: string, timeZone?: string }> = []
+  for (const rem of reminders) {
+    const nextDt = shiftReminderDateTime(rem, oldDueKey, nextDueKey)
+    if (!nextDt)
+      continue
+    shifted.push({
+      id: rem.id,
+      dateTime: nextDt.dateTime,
+      ...(nextDt.timeZone
+        ? { timeZone: nextDt.timeZone }
+        : {}),
+    })
+  }
+  return normalizeTaskReminders(shifted)
 }

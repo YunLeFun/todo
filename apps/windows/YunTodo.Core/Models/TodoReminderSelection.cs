@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using YunTodo.Core.Repository;
 
@@ -9,7 +11,8 @@ public sealed record ScheduledReminderEntry(
     string Title,
     DateTimeOffset FireAtUtc,
     bool IsGroupedSummary = false,
-    IReadOnlyList<string>? CoveredTaskIds = null
+    IReadOnlyList<string>? CoveredTaskIds = null,
+    string ReminderId = TodoReminderEntry.PrimaryId
 );
 
 public sealed record ReminderSchedulePlan(
@@ -26,7 +29,8 @@ public sealed record ExistingScheduledToastInfo(
     DateTimeOffset DeliveryTimeUtc,
     string? PartitionToken,
     string XmlText,
-    IReadOnlyList<string>? CoveredTaskIds = null
+    IReadOnlyList<string>? CoveredTaskIds = null,
+    string? ReminderId = null
 );
 
 public sealed record DesiredScheduledToastInfo(
@@ -130,18 +134,39 @@ public static class TodoReminderSelection
         return TimeZoneInfo.Local;
     }
 
-    public static string BuildTaskTag(string taskId)
+    public static string BuildReminderSlotKey(string taskId, string? reminderId)
     {
-        var compact = new string(taskId.Where(char.IsLetterOrDigit).ToArray());
-        if (compact.Length > 12)
-            compact = compact[..12];
-        return $"{ReminderTagPrefix}{compact}";
+        var normalizedRemId = string.IsNullOrWhiteSpace(reminderId)
+            ? TodoReminderEntry.PrimaryId
+            : reminderId.Trim();
+        return string.Equals(normalizedRemId, TodoReminderEntry.PrimaryId, StringComparison.OrdinalIgnoreCase)
+            ? taskId
+            : $"{taskId}|{normalizedRemId}";
+    }
+
+    public static string BuildTaskTag(string taskId, string reminderId = TodoReminderEntry.PrimaryId)
+    {
+        var normalizedRemId = string.IsNullOrWhiteSpace(reminderId)
+            ? TodoReminderEntry.PrimaryId
+            : reminderId.Trim();
+        if (string.Equals(normalizedRemId, TodoReminderEntry.PrimaryId, StringComparison.OrdinalIgnoreCase))
+        {
+            var compact = new string(taskId.Where(char.IsLetterOrDigit).ToArray());
+            if (compact.Length > 12)
+                compact = compact[..12];
+            return $"{ReminderTagPrefix}{compact}";
+        }
+
+        // Keep total <= 16 chars (WinRT ScheduledToastNotification.Tag limit) and collision-resistant across reminders.
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"{taskId.ToLowerInvariant()}|{normalizedRemId}"));
+        var hex = Convert.ToHexString(hash).ToLowerInvariant()[..12];
+        return $"{ReminderTagPrefix}{hex}";
     }
 
     public static string BuildNotificationTag(ScheduledReminderEntry entry)
     {
         if (!entry.IsGroupedSummary)
-            return BuildTaskTag(entry.TaskId);
+            return BuildTaskTag(entry.TaskId, entry.ReminderId);
 
         // Keep total <= 16 chars (WinRT ScheduledToastNotification.Tag limit).
         var ms = (ulong)Math.Max(0L, entry.FireAtUtc.ToUnixTimeMilliseconds()) & 0xFFFFFFFFFFUL;
@@ -161,16 +186,19 @@ public static class TodoReminderSelection
 
         foreach (var task in tasks)
         {
-            if (task.IsCompleted || !task.IsReminderOn || task.ReminderDateTime is null)
+            if (task.IsCompleted)
                 continue;
 
-            if (!TryParseReminderUtc(task.ReminderDateTime, out var fireAt))
-                continue;
+            foreach (var rem in task.EffectiveReminders)
+            {
+                if (!TryParseReminderUtc(rem.AsDateTime(), out var fireAt))
+                    continue;
 
-            if (fireAt <= threshold)
-                continue;
+                if (fireAt <= threshold)
+                    continue;
 
-            upcoming.Add(new ScheduledReminderEntry(task.Id, task.Title, fireAt));
+                upcoming.Add(new ScheduledReminderEntry(task.Id, task.Title, fireAt, ReminderId: rem.Id));
+            }
         }
 
         if (upcoming.Count == 0)
@@ -179,6 +207,7 @@ public static class TodoReminderSelection
         return upcoming
             .OrderBy(x => x.FireAtUtc)
             .ThenBy(x => x.TaskId, StringComparer.Ordinal)
+            .ThenBy(x => x.ReminderId, StringComparer.Ordinal)
             .Take(maxCount)
             .ToArray();
     }
@@ -207,27 +236,32 @@ public static class TodoReminderSelection
 
         foreach (var task in tasks)
         {
-            if (task.IsCompleted || !task.IsReminderOn || task.ReminderDateTime is null)
+            if (task.IsCompleted)
                 continue;
 
-            if (!TryParseReminderUtc(task.ReminderDateTime, out var fireAt))
-                continue;
+            foreach (var rem in task.EffectiveReminders)
+            {
+                if (!TryParseReminderUtc(rem.AsDateTime(), out var fireAt))
+                    continue;
 
-            var utc = fireAt;
-            activeIds.Add(task.Id);
-            activeFireTimes[task.Id] = utc;
-            if (utc > imminentStart && utc <= imminentEnd)
-                imminentCount++;
+                var slotKey = BuildReminderSlotKey(task.Id, rem.Id);
+                var utc = fireAt;
+                activeIds.Add(slotKey);
+                activeFireTimes[slotKey] = utc;
+                if (utc > imminentStart && utc <= imminentEnd)
+                    imminentCount++;
 
-            if (utc <= threshold)
-                continue;
+                if (utc <= threshold)
+                    continue;
 
-            future.Add(new ScheduledReminderEntry(
-                task.Id,
-                task.Title,
-                utc,
-                IsGroupedSummary: false,
-                CoveredTaskIds: [task.Id]));
+                future.Add(new ScheduledReminderEntry(
+                    task.Id,
+                    task.Title,
+                    utc,
+                    IsGroupedSummary: false,
+                    CoveredTaskIds: [slotKey],
+                    ReminderId: rem.Id));
+            }
         }
 
         if (imminentCount >= 2)
@@ -239,6 +273,7 @@ public static class TodoReminderSelection
         var sorted = future
             .OrderBy(x => x.FireAtUtc)
             .ThenBy(x => x.TaskId, StringComparer.Ordinal)
+            .ThenBy(x => x.ReminderId, StringComparer.Ordinal)
             .ToList();
 
         if (sorted.Count <= maxScheduledToasts)
@@ -262,7 +297,7 @@ public static class TodoReminderSelection
             {
                 if (sorted[i].FireAtUtc <= groupCutoff)
                 {
-                    coveredTaskIds.Add(sorted[i].TaskId);
+                    coveredTaskIds.Add(BuildReminderSlotKey(sorted[i].TaskId, sorted[i].ReminderId));
                 }
                 else
                 {
@@ -306,7 +341,7 @@ public static class TodoReminderSelection
         {
             desiredByTag.TryAdd(desired.Tag, desired);
             if (!desired.Entry.IsGroupedSummary)
-                desiredIndividualByTaskId.TryAdd(desired.Entry.TaskId, desired);
+                desiredIndividualByTaskId.TryAdd(BuildReminderSlotKey(desired.Entry.TaskId, desired.Entry.ReminderId), desired);
         }
 
         var imminentStart = nowUtc.AddSeconds(-5);
@@ -326,7 +361,7 @@ public static class TodoReminderSelection
                 preservedTags.Add(existing.Tag);
                 if (!desired.Entry.IsGroupedSummary)
                 {
-                    coveredIndividualTasks.Add(desired.Entry.TaskId);
+                    coveredIndividualTasks.Add(BuildReminderSlotKey(desired.Entry.TaskId, desired.Entry.ReminderId));
                 }
                 else if (desired.Entry.CoveredTaskIds is { Count: > 0 })
                 {
@@ -348,8 +383,11 @@ public static class TodoReminderSelection
             if (!existing.IsGroupedSummary)
             {
                 var taskId = existing.TaskId;
-                if (!string.IsNullOrEmpty(taskId)
-                    && desiredIndividualByTaskId.TryGetValue(taskId, out var desiredSingle)
+                var slotKey = string.IsNullOrEmpty(taskId)
+                    ? null
+                    : BuildReminderSlotKey(taskId, existing.ReminderId);
+                if (!string.IsNullOrEmpty(slotKey)
+                    && desiredIndividualByTaskId.TryGetValue(slotKey, out var desiredSingle)
                     && Math.Abs((desiredSingle.Entry.FireAtUtc - existing.DeliveryTimeUtc).TotalSeconds) > 2.0)
                 {
                     tagsToRemove.Add(existing.Tag);
@@ -366,17 +404,17 @@ public static class TodoReminderSelection
                 if (activeReminderFireTimesUtc is null)
                 {
                     preservedTags.Add(existing.Tag);
-                    if (!string.IsNullOrEmpty(taskId))
-                        coveredIndividualTasks.Add(taskId);
+                    if (!string.IsNullOrEmpty(slotKey))
+                        coveredIndividualTasks.Add(slotKey);
                     continue;
                 }
 
-                if (!string.IsNullOrEmpty(taskId)
-                    && activeReminderFireTimesUtc.TryGetValue(taskId, out var activeFireAtUtc)
+                if (!string.IsNullOrEmpty(slotKey)
+                    && activeReminderFireTimesUtc.TryGetValue(slotKey, out var activeFireAtUtc)
                     && Math.Abs((activeFireAtUtc - existing.DeliveryTimeUtc).TotalSeconds) <= 2.0)
                 {
                     preservedTags.Add(existing.Tag);
-                    coveredIndividualTasks.Add(taskId);
+                    coveredIndividualTasks.Add(slotKey);
                     continue;
                 }
 
@@ -476,8 +514,8 @@ public static class TodoReminderSelection
             {
                 var covered = entry.CoveredTaskIds is { Count: > 0 }
                     ? string.Join(',', entry.CoveredTaskIds)
-                    : entry.TaskId;
-                return $"{entry.TaskId}|{entry.Title}|{entry.FireAtUtc.ToUnixTimeMilliseconds()}|{(entry.IsGroupedSummary ? 1 : 0)}|{covered}";
+                    : BuildReminderSlotKey(entry.TaskId, entry.ReminderId);
+                return $"{BuildReminderSlotKey(entry.TaskId, entry.ReminderId)}|{entry.Title}|{entry.FireAtUtc.ToUnixTimeMilliseconds()}|{(entry.IsGroupedSummary ? 1 : 0)}|{covered}";
             }));
     }
 }

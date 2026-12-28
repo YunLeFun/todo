@@ -215,6 +215,25 @@ pnpm docs:openapi
 
 iOS 开启「同步到系统日历」并授权后，保存或同步到本机的未完成待办会联动到「云待办」日历。有提醒时间的显示为 30 分钟日程，只有截止日期的显示为全天，无日期的不写入。提醒通知由云待办安排，需另行允许通知。建议同一日历账户仅在一台设备开启。
 
+### 个人待办多提醒契约
+
+个人待办在保留现有主提醒字段（`isReminderOn`、`reminderDateTime`，逻辑 ID 为 `"primary"`）以兼容旧客户端与微软 To Do 导入的前提下，支持通过可选字段 `additionalReminders` 挂载最多 **4** 条附加提醒（单条待办合计最多 **5** 条）：
+
+```json
+{
+  "isReminderOn": true,
+  "reminderDateTime": { "dateTime": "2027-01-14T12:30:00", "timeZone": "Asia/Shanghai" },
+  "additionalReminders": [
+    { "id": "rem-2", "dateTime": "2027-01-14T18:30:00", "timeZone": "Asia/Shanghai" }
+  ]
+}
+```
+
+- **字段校验**：`additionalReminders` 元素必须包含唯一非空 `id`（1~64 字符，不得为 `"primary"`）、`dateTime`（1~64 字符）及可选 `timeZone`（≤ 128 字符），均禁止 NUL 与孤立代理项；非法或超过 4 条返回 `400 invalid_reminders`。
+- **归一化与兼容**：单条任务仅 1 个提醒时客户端省略 `additionalReminders`；删除主提醒后第 2 条自动提升为 `reminderDateTime`；关闭总开关（`isReminderOn: false`）同步清除全部提醒。
+- **重复推进与通知**：完成重复任务时，全部有效提醒分别按相对截止日期的天数偏移独立平移到下一期，并保留原 `additionalReminders` 的 `id`；通知操作「推迟 15 分钟」仅推迟触发当前通知的那一条提醒，「标记完成」撤销该任务名下全部提醒。
+- **共享清单隔离**：共享清单继续拒绝 `additionalReminders`，复制投影时会剥离全部提醒并计入剥离统计。
+
 
 ### 共享清单管理员
 

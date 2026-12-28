@@ -148,7 +148,7 @@ struct MacTodoInspectorView: View {
                 }
 
                 Toggle("到点提醒", isOn: Binding(
-                    get: { task.value.isReminderOn && task.value.reminderDateTime != nil },
+                    get: { task.value.hasActiveReminder },
                     set: { enable in
                         if enable {
                             enableReminder()
@@ -156,30 +156,26 @@ struct MacTodoInspectorView: View {
                             notificationDeniedHint = nil
                             _ = repo.updateTask(
                                 taskId: task.id,
-                                reminderDateTime: .set(nil),
-                                isReminderOn: .set(false)
+                                reminders: .set([])
                             )
                         }
                     }
                 ))
 
-                if task.value.isReminderOn && task.value.reminderDateTime != nil {
-                    let reminderDateBinding = Binding<Date>(
-                        get: { reminderDateDraft },
-                        set: { applyReminderDate($0) }
-                    )
+                let currentReminders = task.value.effectiveReminders
+                if !currentReminders.isEmpty {
                     let eveningPreset = TodoDateUtils.nextEveningReminderPreset(now: today)
                     VStack(alignment: .leading, spacing: 8) {
                         FlowLayout(spacing: 6, lineSpacing: 6) {
                             Button("1小时后") {
-                                applyReminderDate(Date().addingTimeInterval(3600))
+                                addOrReplaceReminderDate(Date().addingTimeInterval(3600))
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .accessibilityIdentifier("mac_inspector_reminder_1h")
 
                             Button(eveningPreset.label) {
-                                applyReminderDate(eveningPreset.date)
+                                addOrReplaceReminderDate(eveningPreset.date)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -187,28 +183,58 @@ struct MacTodoInspectorView: View {
 
                             Button("明早 09:00") {
                                 let cal = MacCalendarGrid.displayCalendar()
-                                applyReminderDate(MacCalendarGrid.presetDate(daysFromToday: 1, hour: 9, minute: 0, calendar: cal))
+                                addOrReplaceReminderDate(MacCalendarGrid.presetDate(daysFromToday: 1, hour: 9, minute: 0, calendar: cal))
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .accessibilityIdentifier("mac_inspector_reminder_tomorrow_morning")
                         }
 
-                        HStack(spacing: 8) {
-                            MacDatePickerButton(
-                                selection: reminderDateBinding,
-                                usesRelativeLabels: true,
-                                presetMode: .standard,
-                                preservesTimeOfDay: true,
-                                arrowEdge: .leading,
-                                dismissToken: task.id,
-                                accessibilityIdentifier: "mac_inspector_reminder_date_button"
+                        ForEach(Array(currentReminders.enumerated()), id: \.element.id) { idx, entry in
+                            let entryDate = TodoDateUtils.parseLocalDateTime(entry.asDateTime) ?? reminderDateDraft
+                            let entryBinding = Binding<Date>(
+                                get: { entryDate },
+                                set: { next in updateReminderEntry(id: entry.id, date: next) }
                             )
-                            Spacer(minLength: 4)
-                            DatePicker("提醒时刻", selection: reminderDateBinding, displayedComponents: .hourAndMinute)
-                                .labelsHidden()
-                                .datePickerStyle(.stepperField)
-                                .accessibilityIdentifier("mac_inspector_reminder_time_picker")
+                            HStack(spacing: 6) {
+                                MacDatePickerButton(
+                                    selection: entryBinding,
+                                    usesRelativeLabels: true,
+                                    presetMode: .standard,
+                                    preservesTimeOfDay: true,
+                                    arrowEdge: .leading,
+                                    dismissToken: "\(task.id)-\(entry.id)",
+                                    accessibilityIdentifier: idx == 0 ? "mac_inspector_reminder_date_button" : "mac_inspector_reminder_date_button_\(idx)"
+                                )
+                                Spacer(minLength: 4)
+                                DatePicker("提醒时刻", selection: entryBinding, displayedComponents: .hourAndMinute)
+                                    .labelsHidden()
+                                    .datePickerStyle(.stepperField)
+                                    .accessibilityIdentifier(idx == 0 ? "mac_inspector_reminder_time_picker" : "mac_inspector_reminder_time_picker_\(idx)")
+                                Button {
+                                    removeReminderEntry(id: entry.id)
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("删除此提醒")
+                                .accessibilityIdentifier("mac_inspector_remove_reminder_\(idx)")
+                            }
+                        }
+
+                        if currentReminders.count < TodoReminderEntry.maxPerTask {
+                            Button {
+                                addNextReminderEntry()
+                            } label: {
+                                Label(
+                                    "添加提醒（\(currentReminders.count)/\(TodoReminderEntry.maxPerTask)）",
+                                    systemImage: "plus.circle"
+                                )
+                                .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("mac_inspector_add_reminder")
                         }
                     }
                 }
@@ -912,9 +938,47 @@ struct MacTodoInspectorView: View {
         let encoded = TodoDateUtils.encodeLocalReminderDateTime(nextDate)
         _ = repo.updateTask(
             taskId: task.id,
-            reminderDateTime: .set(encoded),
-            isReminderOn: .set(true)
+            reminders: .set([
+                TodoReminderEntry(id: TodoReminderEntry.primaryId, dateTime: encoded.dateTime, timeZone: encoded.timeZone),
+            ])
         )
+    }
+
+    private func addOrReplaceReminderDate(_ nextDate: Date) {
+        reminderDateDraft = nextDate
+        let encoded = TodoDateUtils.encodeLocalReminderDateTime(nextDate)
+        var nextList = task.value.effectiveReminders
+        let newEntry = TodoReminderEntry(id: UUID().uuidString.lowercased(), dateTime: encoded.dateTime, timeZone: encoded.timeZone)
+        if nextList.count < TodoReminderEntry.maxPerTask {
+            nextList.append(newEntry)
+        } else {
+            nextList[nextList.count - 1] = newEntry
+        }
+        _ = repo.updateTask(taskId: task.id, reminders: .set(nextList))
+    }
+
+    private func addNextReminderEntry() {
+        let current = task.value.effectiveReminders
+        guard current.count < TodoReminderEntry.maxPerTask else { return }
+        let lastDate = current.last.flatMap { TodoDateUtils.parseLocalDateTime($0.asDateTime) }
+        let baseDate = (lastDate.map { $0 > Date() ? $0 : Date() } ?? Date()).addingTimeInterval(3600)
+        addOrReplaceReminderDate(baseDate)
+    }
+
+    private func updateReminderEntry(id: String, date: Date) {
+        reminderDateDraft = date
+        let encoded = TodoDateUtils.encodeLocalReminderDateTime(date)
+        let nextList = task.value.effectiveReminders.map { entry in
+            entry.id == id
+                ? TodoReminderEntry(id: entry.id, dateTime: encoded.dateTime, timeZone: encoded.timeZone)
+                : entry
+        }
+        _ = repo.updateTask(taskId: task.id, reminders: .set(nextList))
+    }
+
+    private func removeReminderEntry(id: String) {
+        let nextList = task.value.effectiveReminders.filter { $0.id != id }
+        _ = repo.updateTask(taskId: task.id, reminders: .set(nextList))
     }
 
     private func enableReminder() {

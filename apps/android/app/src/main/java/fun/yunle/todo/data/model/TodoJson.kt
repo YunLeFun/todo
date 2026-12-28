@@ -94,10 +94,11 @@ object TodoJson {
         val obj = JSONObject(rawJson)
         val body = parseBody(obj.opt("body"))
         val reminderDateTime = parseDateTime(obj.optJSONObject("reminderDateTime"))
+        val additionalReminders = parseAdditionalReminders(obj.optJSONArray("additionalReminders"))
         val isReminderOn = if (obj.has("isReminderOn") && !obj.isNull("isReminderOn")) {
             obj.optBoolean("isReminderOn", false)
         } else {
-            reminderDateTime != null
+            reminderDateTime != null || additionalReminders.isNotEmpty()
         }
         val checklistItems = parseChecklistItems(obj.optJSONArray("checklistItems"))
         val linkedResources = parseLinkedResources(obj.optJSONArray("linkedResources"))
@@ -121,6 +122,7 @@ object TodoJson {
             completedDateTime = parseDateTime(obj.optJSONObject("completedDateTime")),
             reminderDateTime = reminderDateTime,
             isReminderOn = isReminderOn,
+            additionalReminders = additionalReminders,
             recurrence = parseRecurrence(obj.optJSONObject("recurrence")),
             myDayDate = obj.optString("myDayDate", "").trim().takeIf { it.isNotEmpty() },
             tags = tags,
@@ -171,6 +173,7 @@ object TodoJson {
         dueDateKey: String? = null,
         reminderDateTime: TodoDateTime? = null,
         isReminderOn: Boolean = false,
+        additionalReminders: List<TodoReminderEntry> = emptyList(),
         recurrence: TodoRecurrence? = null,
         myDayDate: String? = null,
         tags: List<String> = emptyList(),
@@ -188,9 +191,21 @@ object TodoJson {
         if (!dueDateKey.isNullOrBlank()) {
             obj.put("dueDateTime", encodeDueDate(dueDateKey))
         }
-        if (isReminderOn && reminderDateTime != null) {
-            obj.put("isReminderOn", true)
-            obj.put("reminderDateTime", encodeDateTime(reminderDateTime))
+        if (isReminderOn && (reminderDateTime != null || additionalReminders.isNotEmpty())) {
+            val inputs = buildList {
+                if (reminderDateTime != null) {
+                    add(TodoReminderEntry(TodoReminderEntry.PRIMARY_ID, reminderDateTime.dateTime, reminderDateTime.timeZone))
+                }
+                addAll(additionalReminders)
+            }
+            val normalized = TodoReminderNormalizer.normalize(inputs)
+            if (normalized.isReminderOn && normalized.primary != null) {
+                obj.put("isReminderOn", true)
+                obj.put("reminderDateTime", encodeDateTime(normalized.primary))
+                if (normalized.additional.isNotEmpty()) {
+                    obj.put("additionalReminders", encodeAdditionalReminders(normalized.additional))
+                }
+            }
         }
         if (recurrence != null) {
             runCatching { JSONObject(recurrence.rawJson) }.getOrNull()?.let {
@@ -224,6 +239,8 @@ object TodoJson {
         dueDateKey: OptionalPatch<String?> = OptionalPatch.Unchanged,
         reminderDateTime: OptionalPatch<TodoDateTime?> = OptionalPatch.Unchanged,
         isReminderOn: OptionalPatch<Boolean> = OptionalPatch.Unchanged,
+        additionalReminders: OptionalPatch<List<TodoReminderEntry>> = OptionalPatch.Unchanged,
+        reminders: OptionalPatch<List<TodoReminderEntry>> = OptionalPatch.Unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = OptionalPatch.Unchanged,
         myDayDate: OptionalPatch<String?> = OptionalPatch.Unchanged,
         tags: OptionalPatch<List<String>> = OptionalPatch.Unchanged,
@@ -281,27 +298,60 @@ object TodoJson {
             OptionalPatch.Unchanged -> Unit
         }
 
-        when (reminderDateTime) {
+        when (reminders) {
             is OptionalPatch.Set -> {
-                val dt = reminderDateTime.value
-                if (dt == null) {
-                    obj.remove("reminderDateTime")
-                } else {
-                    obj.put("reminderDateTime", encodeDateTime(dt))
-                }
-            }
-            OptionalPatch.Unchanged -> Unit
-        }
-
-        when (isReminderOn) {
-            is OptionalPatch.Set -> {
-                if (isReminderOn.value) {
+                val normalized = TodoReminderNormalizer.normalize(reminders.value)
+                if (normalized.isReminderOn && normalized.primary != null) {
                     obj.put("isReminderOn", true)
+                    obj.put("reminderDateTime", encodeDateTime(normalized.primary))
+                    if (normalized.additional.isNotEmpty()) {
+                        obj.put("additionalReminders", encodeAdditionalReminders(normalized.additional))
+                    } else {
+                        obj.remove("additionalReminders")
+                    }
                 } else {
                     obj.remove("isReminderOn")
+                    obj.remove("reminderDateTime")
+                    obj.remove("additionalReminders")
                 }
             }
-            OptionalPatch.Unchanged -> Unit
+            OptionalPatch.Unchanged -> {
+                when (reminderDateTime) {
+                    is OptionalPatch.Set -> {
+                        val dt = reminderDateTime.value
+                        if (dt == null) {
+                            obj.remove("reminderDateTime")
+                        } else {
+                            obj.put("reminderDateTime", encodeDateTime(dt))
+                        }
+                    }
+                    OptionalPatch.Unchanged -> Unit
+                }
+
+                when (additionalReminders) {
+                    is OptionalPatch.Set -> {
+                        if (additionalReminders.value.isNotEmpty()) {
+                            obj.put("additionalReminders", encodeAdditionalReminders(additionalReminders.value))
+                        } else {
+                            obj.remove("additionalReminders")
+                        }
+                    }
+                    OptionalPatch.Unchanged -> Unit
+                }
+
+                when (isReminderOn) {
+                    is OptionalPatch.Set -> {
+                        if (isReminderOn.value) {
+                            obj.put("isReminderOn", true)
+                        } else {
+                            obj.remove("isReminderOn")
+                            obj.remove("reminderDateTime")
+                            obj.remove("additionalReminders")
+                        }
+                    }
+                    OptionalPatch.Unchanged -> Unit
+                }
+            }
         }
 
         when (recurrence) {
@@ -593,6 +643,38 @@ object TodoJson {
                     ),
                 )
             }
+        }
+    }
+
+    private fun parseAdditionalReminders(arr: JSONArray?): List<TodoReminderEntry> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val seenIds = mutableSetOf<String>()
+        val result = ArrayList<TodoReminderEntry>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val rawId = obj.optString("id", "").trim()
+            if (rawId.isEmpty() || rawId.equals(TodoReminderEntry.PRIMARY_ID, ignoreCase = true) || rawId in seenIds) continue
+            val dt = obj.optString("dateTime", "").trim()
+            if (dt.isEmpty()) continue
+            seenIds.add(rawId)
+            val tz = if (obj.isNull("timeZone")) null else obj.optString("timeZone", "").trim().takeIf { it.isNotEmpty() }
+            result.add(TodoReminderEntry(id = rawId, dateTime = dt, timeZone = tz))
+            if (result.size >= TodoReminderEntry.MAX_PER_TASK - 1) break
+        }
+        return result
+    }
+
+    private fun encodeAdditionalReminders(entries: List<TodoReminderEntry>): JSONArray = JSONArray().apply {
+        for (entry in entries) {
+            put(
+                JSONObject().apply {
+                    put("id", entry.id)
+                    put("dateTime", entry.dateTime)
+                    if (!entry.timeZone.isNullOrBlank()) {
+                        put("timeZone", entry.timeZone.trim())
+                    }
+                },
+            )
         }
     }
 

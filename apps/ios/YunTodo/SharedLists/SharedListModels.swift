@@ -626,7 +626,7 @@ nonisolated enum SharedCopyProjection {
             if !v.attachments.isEmpty {
                 droppedAttachmentsCount += 1
             }
-            if v.recurrence != nil || v.isReminderOn || v.reminderDateTime != nil {
+            if v.recurrence != nil || v.isReminderOn || v.reminderDateTime != nil || !v.additionalReminders.isEmpty {
                 droppedRecurrenceCount += 1
             }
             if v.myDayDate != nil {

@@ -3139,4 +3139,212 @@ describe('ylf-todo CLI', () => {
     })).toBe(1)
     expect(err.join('\n')).toContain('invalid_recurrence')
   })
+
+  it('supports repeatable --remind on add/update/show with cap, clear, and deterministic --mutation-id IDs', async () => {
+    const dir = makeTempDir()
+    const env = { ...process.env, YLF_TODO_CONFIG_DIR: dir }
+    const store = new FileCredentialStore({
+      filePath: join(dir, 'creds.json'),
+      lockPath: join(dir, 'creds.lock'),
+    })
+    const bindingStore = new BindingStore({
+      filePath: join(dir, 'bindings.json'),
+      lockPath: join(dir, 'bindings.lock'),
+    })
+    const key = buildProfileKey('https://auth.yunle.fun', 'https://todo-api.yunle.fun', 'todo-cli')
+    await store.set(key, {
+      sessionId: 'sess-1',
+      uid: 'u1',
+      accessToken: 'valid-at',
+      refreshToken: 'valid-rt',
+      expiresAt: Date.now() + 300_000,
+      scope: 'openid offline_access todos:read todos:write',
+      issuer: 'https://auth.yunle.fun/api/auth',
+      authOrigin: 'https://auth.yunle.fun',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      clientId: 'todo-cli',
+    })
+
+    let records: Array<Record<string, unknown>> = []
+    const mutationBodies: Array<Record<string, unknown>> = []
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/v1/todos/export') || u.includes('/v1/todos/sync')) {
+        return new Response(JSON.stringify({ records, cursor: '1', hasMore: false }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (u.endsWith('/v1/todos/mutations')) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        mutationBodies.push(body)
+        const saved = {
+          id: body.id,
+          kind: body.kind,
+          version: Number(body.version) + 1,
+          value: body.value,
+          updatedAt: '2026-12-28T07:10:00.000Z',
+          deletedAt: null,
+        }
+        records = records.filter(r => r.id !== saved.id).concat(saved)
+        return new Response(JSON.stringify({ record: saved }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    const out: string[] = []
+    const err: string[] = []
+    const mutationId = '44444444-4444-4444-8444-444444444444'
+
+    // Deterministic --mutation-id produces identical additionalReminders IDs across retries
+    for (let i = 0; i < 2; i += 1) {
+      expect(await runCli({
+        argv: [
+          'add',
+          '双提醒吃药',
+          '--inbox',
+          '--mutation-id',
+          mutationId,
+          '--remind',
+          '2027-01-14T18:30',
+          '--remind',
+          '2027-01-14T12:30',
+          '--tz',
+          'Asia/Shanghai',
+          '--json',
+        ],
+        cwd: dir,
+        env,
+        store,
+        bindingStore,
+        fetchImpl: mockFetch,
+        stdout: s => out.push(s),
+        stderr: s => err.push(s),
+      })).toBe(0)
+    }
+    expect(mutationBodies[0].value).toEqual(mutationBodies[1].value)
+    const createdValue = mutationBodies[0].value as {
+      reminderDateTime: { dateTime: string }
+      additionalReminders: Array<{ id: string, dateTime: string }>
+    }
+    expect(createdValue.reminderDateTime.dateTime).toBe('2027-01-14T12:30:00+08:00')
+    expect(createdValue.additionalReminders).toHaveLength(1)
+    expect(createdValue.additionalReminders[0].dateTime).toBe('2027-01-14T18:30:00+08:00')
+    const createdId = String(mutationBodies[0].id)
+
+    // show prints primary and additional reminders
+    out.length = 0
+    expect(await runCli({
+      argv: ['show', createdId, '--inbox'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+      stderr: s => err.push(s),
+    })).toBe(0)
+    expect(out.join('\n')).toContain('提醒: 2027-01-14T12:30:00+08:00')
+    expect(out.join('\n')).toContain('附加提醒: 2027-01-14T18:30:00+08:00')
+
+    // Reject > 5 reminders
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'add',
+        '过多提醒',
+        '--inbox',
+        '--remind',
+        '2027-01-14T08:00Z',
+        '--remind',
+        '2027-01-14T09:00Z',
+        '--remind',
+        '2027-01-14T10:00Z',
+        '--remind',
+        '2027-01-14T11:00Z',
+        '--remind',
+        '2027-01-14T12:00Z',
+        '--remind',
+        '2027-01-14T13:00Z',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_reminder')
+
+    // Reject mixing --remind none with another --remind
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'update',
+        createdId,
+        '--inbox',
+        '--remind',
+        'none',
+        '--remind',
+        '2027-01-14T09:00Z',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_reminder')
+
+    // Updating to a single --remind removes stale additionalReminders
+    expect(await runCli({
+      argv: [
+        'update',
+        createdId,
+        '--inbox',
+        '--remind',
+        '2027-01-14T09:00Z',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(0)
+    const afterSingle = records.find(r => r.id === createdId) as { value: Record<string, unknown> }
+    expect(afterSingle.value.reminderDateTime).toEqual({ dateTime: '2027-01-14T09:00:00Z', timeZone: 'UTC' })
+    expect(afterSingle.value.additionalReminders).toBeUndefined()
+
+    // --remind none clears all reminders
+    expect(await runCli({
+      argv: [
+        'update',
+        createdId,
+        '--inbox',
+        '--remind',
+        'none',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(0)
+    const afterClear = records.find(r => r.id === createdId) as { value: Record<string, unknown> }
+    expect(afterClear.value.isReminderOn).toBeUndefined()
+    expect(afterClear.value.reminderDateTime).toBeUndefined()
+    expect(afterClear.value.additionalReminders).toBeUndefined()
+  })
 })

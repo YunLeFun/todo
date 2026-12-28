@@ -18,6 +18,7 @@ import `fun`.yunle.todo.data.model.TodoRecord
 import `fun`.yunle.todo.data.model.TodoRecordKind
 import `fun`.yunle.todo.data.model.TodoRecurrenceEngine
 import `fun`.yunle.todo.data.model.TodoRecurrencePreset
+import `fun`.yunle.todo.data.model.TodoReminderEntry
 import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.sync.TodoApiClient
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
@@ -800,5 +801,46 @@ class TodoRepositoryTest {
         )
         assertEquals(listOf("带空格"), afterToggleAndRemove.map { it.displayName })
         assertTrue(afterToggleAndRemove[0].isChecked)
+    }
+
+    @Test
+    fun recurringCompletionShiftsAdditionalRemindersAndSnoozeTargetsSingleReminder() {
+        val repo = createRepository()
+        val recurrence = TodoRecurrenceEngine.buildRecurrence(TodoRecurrencePreset.MONTHLY, "2027-01-14")
+        val created = repo.createTask(
+            title = "吃药",
+            dueDateKey = "2027-01-14",
+            recurrence = recurrence,
+        )!!
+        val withMulti = repo.updateTask(
+            taskId = created.id,
+            reminders = OptionalPatch.Set(
+                listOf(
+                    TodoReminderEntry(id = "primary", dateTime = "2027-01-14T12:30:00", timeZone = "Asia/Shanghai"),
+                    TodoReminderEntry(id = "rem-eve", dateTime = "2027-01-14T18:30:00", timeZone = "Asia/Shanghai"),
+                ),
+            ),
+        )!!
+        assertEquals(2, withMulti.value.effectiveReminders().size)
+
+        val snoozeTarget = java.time.ZonedDateTime.parse("2027-01-14T19:00:00+08:00")
+        val snoozed = repo.snoozeTaskReminder(
+            taskId = created.id,
+            reminderId = "rem-eve",
+            snoozeUntil = snoozeTarget,
+        )!!
+        assertEquals(2, snoozed.value.effectiveReminders().size)
+        assertEquals("2027-01-14T12:30:00", snoozed.value.reminderDateTime?.dateTime)
+        assertEquals("rem-eve", snoozed.value.additionalReminders[0].id)
+
+        repo.toggleTaskCompleted(created.id)
+        val successor = repo.snapshot.value.tasks.firstOrNull { it.id != created.id && it.value.title == "吃药" }
+        assertNotNull(successor)
+        assertEquals("2027-02-14", successor!!.value.dueDateKey)
+        assertEquals(true, successor.value.isReminderOn)
+        assertEquals("2027-02-14T12:30:00", successor.value.reminderDateTime?.dateTime)
+        assertEquals(1, successor.value.additionalReminders.size)
+        assertEquals("rem-eve", successor.value.additionalReminders[0].id)
+        assertTrue(successor.value.additionalReminders[0].dateTime.startsWith("2027-02-14T"))
     }
 }

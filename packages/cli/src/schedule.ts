@@ -3,7 +3,9 @@ import type {
   TodoRecurrence,
   TodoRecurrencePattern,
   TodoRecurrenceRange,
+  TodoReminderEntry,
 } from './types.js'
+import { randomUUID } from 'node:crypto'
 import { YunleTodoError } from './types.js'
 import { assertNoControlUnsafeText, deterministicUuid, formatLocalDateKey } from './validation.js'
 
@@ -17,6 +19,8 @@ const TZ_SUFFIX_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i
 const MONTHLY_DAY_RE = /^monthly:(\d+)$/i
 const MAX_RECURRENCE_INTERVAL = 10_000
 const MS_PER_DAY = 86_400_000
+export const MAX_REMINDERS_PER_TASK = 5
+export const PRIMARY_REMINDER_ID = 'primary'
 
 const WINDOWS_TIMEZONE_TO_IANA = new Map<string, string>([
   ['utc', 'UTC'],
@@ -1378,12 +1382,268 @@ export function parseReminderDate(dt?: SharedTaskDueDateTime): Date | null {
     : local
 }
 
-export function isReminderActive(task: { isReminderOn?: boolean, reminderDateTime?: SharedTaskDueDateTime }): boolean {
-  if (typeof task.reminderDateTime?.dateTime !== 'string' || !task.reminderDateTime.dateTime.trim())
-    return false
-  return typeof task.isReminderOn === 'boolean'
-    ? task.isReminderOn
-    : true
+export function deterministicAdditionalReminderId(seed: string, dateTime: string, index: number): string {
+  return deterministicUuid(`yunle-todo-rem-v1:${seed}:${index}:${dateTime}`)
+}
+
+interface ReminderCandidate {
+  id: string
+  dateTime: string
+  timeZone?: string
+  order: number
+  timestampMs: number | null
+  fallbackKey: string
+}
+
+function dedupAndSortReminderCandidates(candidates: ReminderCandidate[]): ReminderCandidate[] {
+  const seenMs = new Set<number>()
+  const seenFallback = new Set<string>()
+  const deduped: ReminderCandidate[] = []
+
+  for (const item of candidates) {
+    if (item.timestampMs !== null) {
+      if (seenMs.has(item.timestampMs))
+        continue
+      seenMs.add(item.timestampMs)
+    }
+    else {
+      if (seenFallback.has(item.fallbackKey))
+        continue
+      seenFallback.add(item.fallbackKey)
+    }
+    deduped.push(item)
+  }
+
+  deduped.sort((a, b) => {
+    if (a.timestampMs !== null && b.timestampMs !== null && a.timestampMs !== b.timestampMs)
+      return a.timestampMs - b.timestampMs
+    if (a.timestampMs !== null && b.timestampMs === null)
+      return -1
+    if (a.timestampMs === null && b.timestampMs !== null)
+      return 1
+    return a.order - b.order
+  })
+
+  return deduped
+}
+
+export function getEffectiveReminders(task: {
+  isReminderOn?: boolean
+  reminderDateTime?: SharedTaskDueDateTime
+  additionalReminders?: TodoReminderEntry[]
+}): TodoReminderEntry[] {
+  if (task.isReminderOn === false)
+    return []
+
+  const candidates: ReminderCandidate[] = []
+  let order = 0
+
+  if (typeof task.reminderDateTime?.dateTime === 'string' && task.reminderDateTime.dateTime.trim()) {
+    const dateTime = task.reminderDateTime.dateTime.trim()
+    const timeZone = typeof task.reminderDateTime.timeZone === 'string' && task.reminderDateTime.timeZone.trim()
+      ? task.reminderDateTime.timeZone.trim()
+      : undefined
+    const parsed = parseReminderDate({
+      dateTime,
+      ...(timeZone
+        ? { timeZone }
+        : {}),
+    })
+    candidates.push({
+      id: PRIMARY_REMINDER_ID,
+      dateTime,
+      ...(timeZone
+        ? { timeZone }
+        : {}),
+      order: order++,
+      timestampMs: parsed
+        ? parsed.getTime()
+        : null,
+      fallbackKey: `${dateTime}|${timeZone ?? ''}`,
+    })
+  }
+
+  if (Array.isArray(task.additionalReminders)) {
+    for (const raw of task.additionalReminders) {
+      if (!raw || typeof raw.dateTime !== 'string' || !raw.dateTime.trim())
+        continue
+      const dateTime = raw.dateTime.trim()
+      const timeZone = typeof raw.timeZone === 'string' && raw.timeZone.trim()
+        ? raw.timeZone.trim()
+        : undefined
+      const rawId = typeof raw.id === 'string'
+        ? raw.id.trim()
+        : ''
+      const id = rawId && rawId.toLowerCase() !== PRIMARY_REMINDER_ID
+        ? rawId
+        : `rem-${order + 1}`
+      const parsed = parseReminderDate({
+        dateTime,
+        ...(timeZone
+          ? { timeZone }
+          : {}),
+      })
+      candidates.push({
+        id,
+        dateTime,
+        ...(timeZone
+          ? { timeZone }
+          : {}),
+        order: order++,
+        timestampMs: parsed
+          ? parsed.getTime()
+          : null,
+        fallbackKey: `${dateTime}|${timeZone ?? ''}`,
+      })
+    }
+  }
+
+  return dedupAndSortReminderCandidates(candidates)
+    .slice(0, MAX_REMINDERS_PER_TASK)
+    .map(c => ({
+      id: c.id,
+      dateTime: c.dateTime,
+      ...(c.timeZone
+        ? { timeZone: c.timeZone }
+        : {}),
+    }))
+}
+
+export function normalizeTaskReminders(
+  entries: Array<{ id?: string, dateTime: string, timeZone?: string }>,
+  options?: { deterministicSeed?: string },
+): {
+  isReminderOn: boolean
+  reminderDateTime?: SharedTaskDueDateTime
+  additionalReminders?: TodoReminderEntry[]
+} {
+  const candidates: ReminderCandidate[] = []
+  let order = 0
+
+  for (const raw of entries) {
+    if (!raw || typeof raw.dateTime !== 'string' || !raw.dateTime.trim())
+      continue
+    const dateTime = raw.dateTime.trim()
+    const timeZone = typeof raw.timeZone === 'string' && raw.timeZone.trim()
+      ? raw.timeZone.trim()
+      : undefined
+    const rawId = typeof raw.id === 'string'
+      ? raw.id.trim()
+      : ''
+    const parsed = parseReminderDate({
+      dateTime,
+      ...(timeZone
+        ? { timeZone }
+        : {}),
+    })
+    candidates.push({
+      id: rawId,
+      dateTime,
+      ...(timeZone
+        ? { timeZone }
+        : {}),
+      order: order++,
+      timestampMs: parsed
+        ? parsed.getTime()
+        : null,
+      fallbackKey: `${dateTime}|${timeZone ?? ''}`,
+    })
+  }
+
+  const ordered = dedupAndSortReminderCandidates(candidates).slice(0, MAX_REMINDERS_PER_TASK)
+  if (ordered.length === 0)
+    return { isReminderOn: false }
+
+  const first = ordered[0]
+  const reminderDateTime: SharedTaskDueDateTime = {
+    dateTime: first.dateTime,
+    ...(first.timeZone
+      ? { timeZone: first.timeZone }
+      : {}),
+  }
+  if (ordered.length === 1) {
+    return {
+      isReminderOn: true,
+      reminderDateTime,
+    }
+  }
+
+  const usedIds = new Set<string>([PRIMARY_REMINDER_ID])
+  const additionalReminders: TodoReminderEntry[] = []
+  for (let i = 1; i < ordered.length; i += 1) {
+    const item = ordered[i]
+    let id = item.id
+    if (
+      !id
+      || id.toLowerCase() === PRIMARY_REMINDER_ID
+      || usedIds.has(id)
+      || [...id].length > 64
+    ) {
+      id = options?.deterministicSeed
+        ? deterministicAdditionalReminderId(options.deterministicSeed, item.dateTime, i)
+        : randomUUID()
+    }
+    usedIds.add(id)
+    additionalReminders.push({
+      id,
+      dateTime: item.dateTime,
+      ...(item.timeZone
+        ? { timeZone: item.timeZone }
+        : {}),
+    })
+  }
+
+  return {
+    isReminderOn: true,
+    reminderDateTime,
+    additionalReminders,
+  }
+}
+
+export function isReminderActive(task: {
+  isReminderOn?: boolean
+  reminderDateTime?: SharedTaskDueDateTime
+  additionalReminders?: TodoReminderEntry[]
+}): boolean {
+  return getEffectiveReminders(task).length > 0
+}
+
+export function shiftTaskReminders(
+  task: {
+    isReminderOn?: boolean
+    reminderDateTime?: SharedTaskDueDateTime
+    additionalReminders?: TodoReminderEntry[]
+  },
+  oldDueKey: string | null | undefined,
+  nextDueKey: string,
+): {
+  isReminderOn: boolean
+  reminderDateTime?: SharedTaskDueDateTime
+  additionalReminders?: TodoReminderEntry[]
+} {
+  const shiftedEntries: Array<{ id?: string, dateTime: string, timeZone?: string }> = []
+  for (const entry of getEffectiveReminders(task)) {
+    const shifted = shiftReminderDateTime(
+      {
+        dateTime: entry.dateTime,
+        ...(entry.timeZone
+          ? { timeZone: entry.timeZone }
+          : {}),
+      },
+      oldDueKey,
+      nextDueKey,
+    )
+    if (shifted) {
+      shiftedEntries.push({
+        id: entry.id,
+        dateTime: shifted.dateTime,
+        ...(shifted.timeZone
+          ? { timeZone: shifted.timeZone }
+          : {}),
+      })
+    }
+  }
+  return normalizeTaskReminders(shiftedEntries)
 }
 
 export function shiftReminderDateTime(

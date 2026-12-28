@@ -114,4 +114,31 @@ public sealed class TodoRecurrenceEngineTests
         Assert.NotNull(shiftedOffset);
         Assert.Equal("2027-02-14T12:30:00+08:00", shiftedOffset!.DateTime);
     }
+
+    [Fact]
+    public void ComputesSuccessorShiftingAllRemindersAndPreservingAdditionalIds()
+    {
+        var parent = new TodoTaskValue
+        {
+            Title = "吃药",
+            Status = TodoStatus.Completed,
+            DueDateTime = TodoJson.EncodeDueDate(new DateOnly(2027, 1, 14)),
+            IsReminderOn = true,
+            ReminderDateTime = new TodoDateTime { DateTime = "2027-01-14T12:30:00", TimeZone = "Asia/Shanghai" },
+            AdditionalReminders =
+            [
+                new TodoReminderEntry { Id = "rem-eve", DateTime = "2027-01-14T18:30:00", TimeZone = "Asia/Shanghai" },
+            ],
+            Recurrence = TodoRecurrenceEngine.BuildRecurrence(TodoRecurrencePreset.Monthly, new DateOnly(2027, 1, 14)),
+        };
+
+        var successor = TodoRecurrenceEngine.ComputeSuccessorTask("parent-id", parent, new DateOnly(2027, 1, 14), "uid-1");
+        Assert.NotNull(successor);
+        Assert.True(successor!.Value.IsReminderOn);
+        Assert.Equal("2027-02-14T12:30:00", successor.Value.ReminderDateTime!.DateTime);
+        Assert.NotNull(successor.Value.AdditionalReminders);
+        Assert.Single(successor.Value.AdditionalReminders!);
+        Assert.Equal("rem-eve", successor.Value.AdditionalReminders![0].Id);
+        Assert.Equal("2027-02-14T18:30:00", successor.Value.AdditionalReminders![0].DateTime);
+    }
 }

@@ -442,6 +442,7 @@ final class TodoRepository {
         noteText: String? = nil,
         reminderDateTime: TodoDateTime? = nil,
         isReminderOn: Bool = false,
+        additionalReminders: [TodoReminderEntry] = [],
         recurrence: TodoRecurrence? = nil,
         myDayDate: String? = nil,
         tags: [String] = [],
@@ -473,6 +474,7 @@ final class TodoRepository {
             noteText: noteText,
             reminderDateTime: reminderDateTime,
             isReminderOn: isReminderOn,
+            additionalReminders: additionalReminders,
             recurrence: recurrence,
             myDayDate: myDayDate,
             tags: tags,
@@ -640,6 +642,8 @@ final class TodoRepository {
         noteText: OptionalPatch<String?> = .unchanged,
         reminderDateTime: OptionalPatch<TodoDateTime?> = .unchanged,
         isReminderOn: OptionalPatch<Bool> = .unchanged,
+        additionalReminders: OptionalPatch<[TodoReminderEntry]> = .unchanged,
+        reminders: OptionalPatch<[TodoReminderEntry]> = .unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = .unchanged,
         myDayDate: OptionalPatch<String?> = .unchanged,
         tags: OptionalPatch<[String]> = .unchanged,
@@ -692,6 +696,8 @@ final class TodoRepository {
                     noteText: noteText,
                     reminderDateTime: reminderDateTime,
                     isReminderOn: isReminderOn,
+                    additionalReminders: additionalReminders,
+                    reminders: reminders,
                     recurrence: recurrence,
                     myDayDate: myDayDate,
                     tags: tags,
@@ -719,6 +725,32 @@ final class TodoRepository {
             lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             return nil
         }
+    }
+
+    @discardableResult
+    func snoozeTaskReminder(
+        taskId: String,
+        reminderId: String = TodoReminderEntry.primaryId,
+        snoozeUntil: Date
+    ) -> TodoTaskItem? {
+        guard let existing = getTask(taskId: taskId) else { return nil }
+        let snoozed = TodoDateUtils.encodeLocalReminderDateTime(snoozeUntil)
+        let current = existing.value.effectiveReminders
+        var replaced = false
+        var nextEntries = current.map { entry -> TodoReminderEntry in
+            if entry.id == reminderId {
+                replaced = true
+                return TodoReminderEntry(id: entry.id, dateTime: snoozed.dateTime, timeZone: snoozed.timeZone)
+            }
+            return entry
+        }
+        if !replaced {
+            let newId = (reminderId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || reminderId.lowercased() == TodoReminderEntry.primaryId)
+                ? TodoReminderEntry.primaryId
+                : reminderId
+            nextEntries.append(TodoReminderEntry(id: newId, dateTime: snoozed.dateTime, timeZone: snoozed.timeZone))
+        }
+        return updateTask(taskId: taskId, reminders: .set(nextEntries))
     }
 
     @discardableResult

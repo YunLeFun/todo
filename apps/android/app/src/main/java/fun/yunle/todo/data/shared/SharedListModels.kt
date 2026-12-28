@@ -421,7 +421,7 @@ object SharedCopyProjection {
             if (v.attachments.isNotEmpty()) {
                 droppedAttachmentsCount += 1
             }
-            if (v.recurrence != null || v.isReminderOn || v.reminderDateTime != null) {
+            if (v.recurrence != null || v.isReminderOn || v.reminderDateTime != null || v.additionalReminders.isNotEmpty()) {
                 droppedRecurrenceCount += 1
             }
             if (v.myDayDate != null) {

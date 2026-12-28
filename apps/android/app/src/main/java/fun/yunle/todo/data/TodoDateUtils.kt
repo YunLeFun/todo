@@ -1,6 +1,7 @@
 package `fun`.yunle.todo.data
 
 import `fun`.yunle.todo.data.model.TodoDateTime
+import `fun`.yunle.todo.data.model.TodoTaskValue
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
@@ -216,6 +217,26 @@ object TodoDateUtils {
         if (dateKey == tomorrowStr) return "明天 $timeStr"
         val dayLabel = formatDueDisplay(dateKey, today)?.label ?: dateKey
         return "$dayLabel $timeStr"
+    }
+
+    fun formatTaskRemindersDisplay(
+        task: TodoTaskValue,
+        now: ZonedDateTime = ZonedDateTime.now(),
+        omitDateMatchingDueKey: String? = null,
+    ): String? {
+        val reminders = task.effectiveReminders()
+        if (reminders.isEmpty()) return null
+        val nowInstant = now.toInstant()
+        val chosen = reminders.firstOrNull { entry ->
+            val parsed = parseLocalDateTime(entry.asDateTime())
+            parsed != null && parsed.toInstant().isAfter(nowInstant)
+        } ?: reminders.last()
+        val base = formatReminderDisplay(
+            chosen.asDateTime(),
+            now = now,
+            omitDateMatchingDueKey = omitDateMatchingDueKey,
+        ) ?: return null
+        return if (reminders.size > 1) "$base +${reminders.size - 1}" else base
     }
 
     /**

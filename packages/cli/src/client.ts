@@ -36,10 +36,11 @@ import {
   deterministicNextTaskId,
   extractDateKey,
   formatLocalTimestampWithOffset,
-  isReminderActive,
+  normalizeTaskReminders,
   parseDueDateInput,
   parseReminderDate,
-  shiftReminderDateTime,
+  PRIMARY_REMINDER_ID,
+  shiftTaskReminders,
 } from './schedule.js'
 import { atomicWriteBinaryFile } from './storage.js'
 import { YunleTodoError } from './types.js'
@@ -103,6 +104,8 @@ function isAdditiveOnlySpec(spec: SafeTaskUpdateSpec): boolean {
     return false
   if (spec.reminderDateTime !== undefined)
     return false
+  if (spec.additionalReminders !== undefined)
+    return false
   if (spec.recurrence !== undefined)
     return false
   if (spec.importance !== undefined)
@@ -121,7 +124,7 @@ function assertSharedTaskUpdateSpecSupported(spec: SafeTaskUpdateSpec): void {
     throw new YunleTodoError(400, 'unsupported_for_shared', '共享待办暂不支持跨清单移动')
   if (spec.myDayDate !== undefined)
     throw new YunleTodoError(400, 'invalid_args', '共享待办不支持「我的一天」字段')
-  if (spec.reminderDateTime !== undefined || spec.recurrence !== undefined) {
+  if (spec.reminderDateTime !== undefined || spec.additionalReminders !== undefined || spec.recurrence !== undefined) {
     throw new YunleTodoError(
       400,
       'unsupported_shared_feature',
@@ -516,14 +519,42 @@ function applyPersonalUpdateSpec(
       next.dueDateTime = { ...spec.dueDateTime }
     changedFields += 1
   }
-  if (spec.reminderDateTime !== undefined) {
+  if (spec.reminderDateTime !== undefined || spec.additionalReminders !== undefined) {
     if (spec.reminderDateTime === null) {
       delete next.isReminderOn
       delete next.reminderDateTime
+      delete next.additionalReminders
     }
     else {
-      next.isReminderOn = true
-      next.reminderDateTime = { ...spec.reminderDateTime }
+      const primarySource = spec.reminderDateTime !== undefined
+        ? [
+            { id: PRIMARY_REMINDER_ID, ...spec.reminderDateTime },
+          ]
+        : (base.reminderDateTime
+            ? [
+                { id: PRIMARY_REMINDER_ID, ...base.reminderDateTime },
+              ]
+            : [])
+      const additionalSource = spec.additionalReminders !== undefined
+        ? (spec.additionalReminders ?? [])
+        : (base.additionalReminders ?? [])
+      const normalized = normalizeTaskReminders([
+        ...primarySource,
+        ...additionalSource,
+      ])
+      if (normalized.isReminderOn && normalized.reminderDateTime) {
+        next.isReminderOn = true
+        next.reminderDateTime = normalized.reminderDateTime
+        if (normalized.additionalReminders?.length)
+          next.additionalReminders = normalized.additionalReminders
+        else
+          delete next.additionalReminders
+      }
+      else {
+        delete next.isReminderOn
+        delete next.reminderDateTime
+        delete next.additionalReminders
+      }
     }
     changedFields += 1
   }
@@ -1584,24 +1615,19 @@ export class YunleTodoClient {
     childValue.dueDateTime = parseDueDateInput(nextOcc.dueDateKey)
     childValue.recurrence = nextOcc.nextRecurrence
 
-    if (isReminderActive(input.completedValue)) {
-      const shiftedReminder = shiftReminderDateTime(
-        input.completedValue.reminderDateTime,
-        currentDueKey,
-        nextOcc.dueDateKey,
-      )
-      if (shiftedReminder) {
-        childValue.reminderDateTime = shiftedReminder
-        childValue.isReminderOn = true
-      }
-      else {
-        delete childValue.reminderDateTime
-        delete childValue.isReminderOn
-      }
+    const shifted = shiftTaskReminders(input.completedValue, currentDueKey, nextOcc.dueDateKey)
+    if (shifted.isReminderOn && shifted.reminderDateTime) {
+      childValue.reminderDateTime = shifted.reminderDateTime
+      childValue.isReminderOn = true
+      if (shifted.additionalReminders?.length)
+        childValue.additionalReminders = shifted.additionalReminders
+      else
+        delete childValue.additionalReminders
     }
     else {
       delete childValue.reminderDateTime
       delete childValue.isReminderOn
+      delete childValue.additionalReminders
     }
 
     if (Array.isArray(input.completedValue.checklistItems) && input.completedValue.checklistItems.length > 0) {

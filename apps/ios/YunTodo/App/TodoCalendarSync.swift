@@ -11,7 +11,8 @@ nonisolated struct CalendarEntry: Equatable, Sendable {
     init?(_ task: TodoTaskValue) {
         guard !task.isCompleted else { return nil }
         title = task.title
-        if task.isReminderOn, let date = TodoDateUtils.parseLocalDateTime(task.reminderDateTime) {
+        if let firstReminder = task.effectiveReminders.first,
+           let date = TodoDateUtils.parseLocalDateTime(firstReminder.asDateTime) {
             start = date
             end = date.addingTimeInterval(1800)
             allDay = false

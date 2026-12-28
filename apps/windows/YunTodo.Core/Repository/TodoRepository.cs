@@ -103,6 +103,8 @@ public sealed record TodoTaskItem(
     public IReadOnlyList<TodoCloudAttachment> Attachments => Value.Attachments ?? [];
     public TodoDateTime? ReminderDateTime => Value.ReminderDateTime;
     public bool IsReminderOn => Value.IsReminderOn == true;
+    public IReadOnlyList<TodoReminderEntry> AdditionalReminders => Value.AdditionalReminders ?? [];
+    public IReadOnlyList<TodoReminderEntry> EffectiveReminders => TodoReminderNormalizer.GetEffectiveReminders(Value);
     public string CheckGlyph => IsCompleted ? "\uE73E" : "\uEA3A";
     public string StarGlyph => IsImportant ? "\uE735" : "\uE734";
     public bool IsInMyDay(DateOnly today) => string.Equals(MyDayDate, TodoJson.FormatDateKey(today), StringComparison.Ordinal);
@@ -947,6 +949,8 @@ public sealed class TodoRepository : IAsyncDisposable
         IReadOnlyList<string>? tags = null,
         TodoDateTime? reminderDateTime = null,
         bool? isReminderOn = null,
+        IReadOnlyList<TodoReminderEntry>? additionalReminders = null,
+        bool replaceAdditionalReminders = false,
         bool clearReminder = false,
         DateOnly? today = null,
         CancellationToken cancellationToken = default)
@@ -1008,6 +1012,11 @@ public sealed class TodoRepository : IAsyncDisposable
                 var nextIsReminderOn = clearReminder
                     ? false
                     : isReminderOn ?? current.IsReminderOn;
+                var nextAdditionalReminders = clearReminder || nextIsReminderOn == false
+                    ? null
+                    : replaceAdditionalReminders
+                        ? (additionalReminders is { Count: > 0 } ? additionalReminders : null)
+                        : current.AdditionalReminders;
 
                 var next = current with
                 {
@@ -1019,6 +1028,7 @@ public sealed class TodoRepository : IAsyncDisposable
                     ChecklistItems = nextChecklist,
                     Tags = nextTags is { Count: > 0 } ? nextTags : null,
                     ReminderDateTime = nextReminderDateTime,
+                    AdditionalReminders = nextAdditionalReminders,
                     IsReminderOn = nextIsReminderOn,
                 };
 
@@ -1173,21 +1183,48 @@ public sealed class TodoRepository : IAsyncDisposable
         }, cancellationToken);
     }
 
-    public Task SnoozeTaskReminderAsync(
+    public async Task SnoozeTaskReminderAsync(
         string taskId,
         DateTimeOffset snoozeUntilUtc,
+        string? reminderId = null,
         CancellationToken cancellationToken = default)
     {
-        var reminder = new TodoDateTime
+        var existing = await GetTaskAsync(taskId, cancellationToken).ConfigureAwait(false);
+        var targetId = string.IsNullOrWhiteSpace(reminderId)
+            ? TodoReminderEntry.PrimaryId
+            : reminderId.Trim();
+        var snoozedIso = snoozeUntilUtc.ToUniversalTime().ToString("O");
+        IReadOnlyList<TodoReminderEntry> current = existing?.EffectiveReminders ?? [];
+        var replaced = false;
+        var updated = new List<TodoReminderEntry>(current.Count + 1);
+        foreach (var entry in current)
         {
-            DateTime = snoozeUntilUtc.ToUniversalTime().ToString("O"),
-            TimeZone = "UTC",
-        };
-        return UpdateTaskDetailsAsync(
+            if (string.Equals(entry.Id, targetId, StringComparison.Ordinal))
+            {
+                replaced = true;
+                updated.Add(new TodoReminderEntry { Id = entry.Id, DateTime = snoozedIso, TimeZone = "UTC" });
+            }
+            else
+            {
+                updated.Add(entry);
+            }
+        }
+        if (!replaced)
+        {
+            var newId = string.Equals(targetId, TodoReminderEntry.PrimaryId, StringComparison.OrdinalIgnoreCase)
+                ? TodoReminderEntry.PrimaryId
+                : targetId;
+            updated.Add(new TodoReminderEntry { Id = newId, DateTime = snoozedIso, TimeZone = "UTC" });
+        }
+        var normalized = TodoReminderNormalizer.Normalize(updated);
+        await UpdateTaskDetailsAsync(
             taskId,
-            reminderDateTime: reminder,
-            isReminderOn: true,
-            cancellationToken: cancellationToken);
+            reminderDateTime: normalized.Primary,
+            isReminderOn: normalized.IsReminderOn,
+            additionalReminders: normalized.Additional,
+            replaceAdditionalReminders: true,
+            clearReminder: !normalized.IsReminderOn,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     public static IReadOnlyList<string> NormalizeTags(IEnumerable<string>? rawTags)

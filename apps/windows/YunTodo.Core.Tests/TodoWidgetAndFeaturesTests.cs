@@ -1604,4 +1604,35 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
         var (loadedSnap, _) = await store.GetSnapshotAsync("list-1");
         Assert.NotNull(loadedSnap);
     }
+
+    [Fact]
+    public void MultiReminderSelectionGeneratesUniqueTagsWithinLimit()
+    {
+        var now = new DateTimeOffset(2027, 1, 14, 1, 0, 0, TimeSpan.Zero);
+        var task = new TodoTaskItem(
+            "11111111-1111-4111-8111-111111111111",
+            1,
+            new TodoTaskValue
+            {
+                Title = "吃药",
+                Status = TodoStatus.NotStarted,
+                IsReminderOn = true,
+                ReminderDateTime = new TodoDateTime { DateTime = "2027-01-14T04:30:00Z", TimeZone = "UTC" },
+                AdditionalReminders =
+                [
+                    new TodoReminderEntry { Id = "rem-eve", DateTime = "2027-01-14T10:30:00Z", TimeZone = "UTC" },
+                ],
+            },
+            "2027-01-14T00:00:00Z");
+
+        var upcoming = TodoReminderSelection.SelectUpcoming([task], now);
+        Assert.Equal(2, upcoming.Count);
+        var tag0 = TodoReminderSelection.BuildNotificationTag(upcoming[0]);
+        var tag1 = TodoReminderSelection.BuildNotificationTag(upcoming[1]);
+        Assert.NotEqual(tag0, tag1);
+        Assert.True(tag0.Length <= 16);
+        Assert.True(tag1.Length <= 16);
+        Assert.Equal(TodoReminderEntry.PrimaryId, upcoming[0].ReminderId);
+        Assert.Equal("rem-eve", upcoming[1].ReminderId);
+    }
 }

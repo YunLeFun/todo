@@ -987,4 +987,26 @@ extension TodoRepositoryTests {
         XCTAssertEqual(merged.map(\.displayName), ["三", "一", "二", "远程四"])
         XCTAssertTrue(merged[0].isChecked)
     }
+
+    @MainActor
+    func testSnoozeTaskReminderUpdatesOnlyTargetedReminder() throws {
+        let (repo, store, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+        let raw = #"{"title":"吃药","status":"notStarted","isReminderOn":true,"reminderDateTime":{"dateTime":"2027-01-14T04:30:00Z","timeZone":"UTC"},"additionalReminders":[{"id":"rem-eve","dateTime":"2027-01-14T10:30:00Z","timeZone":"UTC"}]}"#
+        try store.putRecords(uid: TodoConfig.localUid, records: [
+            TodoRecord(id: "task-multi-snooze", kind: .task, version: 1, valueJson: raw, updatedAt: "2027-01-14T00:00:00Z"),
+        ])
+        repo.refreshSnapshot()
+
+        let snoozeDate = ISO8601DateFormatter().date(from: "2027-01-14T11:00:00Z")!
+        let updated = try XCTUnwrap(repo.snoozeTaskReminder(taskId: "task-multi-snooze", reminderId: "rem-eve", snoozeUntil: snoozeDate))
+        XCTAssertEqual(updated.value.effectiveReminders.count, 2)
+        XCTAssertEqual(updated.value.reminderDateTime?.dateTime, "2027-01-14T04:30:00Z")
+        XCTAssertEqual(updated.value.additionalReminders.count, 1)
+        XCTAssertEqual(updated.value.additionalReminders[0].id, "rem-eve")
+        XCTAssertEqual(TodoDateUtils.parseLocalDateTime(updated.value.additionalReminders[0].asDateTime), snoozeDate)
+    }
 }

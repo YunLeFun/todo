@@ -2501,6 +2501,35 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             group: { $ref: '#/components/schemas/TodoListGroupRef' },
           },
         },
+        TodoDateTime: {
+          type: 'object',
+          additionalProperties: true,
+          required: ['dateTime'],
+          properties: {
+            dateTime: { type: 'string', maxLength: 64, description: 'ISO 8601 本地或 UTC 日期时间字符串' },
+            timeZone: { type: 'string', maxLength: 128, description: 'IANA 或 Windows 时区标识符（可选）' },
+          },
+        },
+        TodoReminderEntry: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['id', 'dateTime'],
+          properties: {
+            id: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 64,
+              description: '附加提醒稳定唯一 ID（不得为 primary）',
+            },
+            dateTime: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 64,
+              description: 'ISO 8601 本地或 UTC 提醒时间字符串',
+            },
+            timeZone: { type: 'string', maxLength: 128, description: 'IANA 或 Windows 时区标识符（可选）' },
+          },
+        },
         TodoTaskValue: {
           type: 'object',
           additionalProperties: true,
@@ -2537,6 +2566,20 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 { type: 'null' },
               ],
               description: '任务标签数组（写入/导入时按原值无损同步，空数组或 null 表示清空；微软搬家时由源端 categories 映射而来）',
+            },
+            isReminderOn: {
+              type: 'boolean',
+              description: '是否开启提醒（关闭时客户端应同步移除 reminderDateTime 与 additionalReminders）',
+            },
+            reminderDateTime: {
+              $ref: '#/components/schemas/TodoDateTime',
+              description: '主提醒时间（第 1 条提醒，向后兼容微软 To Do 与旧版本客户端；逻辑 ID 约定为 primary）',
+            },
+            additionalReminders: {
+              type: 'array',
+              maxItems: 4,
+              description: '附加提醒数组（最多 4 条，与主提醒合计最多 5 条；仅 1 条提醒时客户端省略本字段）',
+              items: { $ref: '#/components/schemas/TodoReminderEntry' },
             },
             attachments: {
               type: 'array',

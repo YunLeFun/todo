@@ -441,6 +441,49 @@ nonisolated final class TodoJsonAndDateTests: XCTestCase {
             TodoDateUtils.formatReminderDisplay(futureReminder, now: now, omitDateMatchingDueKey: nil),
             "2027/1/14 12:30"
         )
+
+        let multiTask = TodoTaskValue(
+            title: "多提醒",
+            status: .notStarted,
+            reminderDateTime: TodoDateTime(dateTime: "2027-01-14T18:30:00", timeZone: cal.timeZone.identifier),
+            isReminderOn: true,
+            additionalReminders: [
+                TodoReminderEntry(id: "rem-noon", dateTime: "2027-01-14T12:30:00", timeZone: cal.timeZone.identifier),
+                TodoReminderEntry(id: "rem-dup", dateTime: "2027-01-14T12:30:00", timeZone: cal.timeZone.identifier),
+            ],
+            rawJson: "{}"
+        )
+        XCTAssertEqual(multiTask.effectiveReminders.count, 2)
+        XCTAssertEqual(multiTask.effectiveReminders[0].dateTime, "2027-01-14T12:30:00")
+        XCTAssertEqual(
+            TodoDateUtils.formatTaskRemindersDisplay(for: multiTask, now: now, omitDateMatchingDueKey: "2027-01-14"),
+            "12:30 +1"
+        )
+        let req2 = SharedReminderHelper.makeRequest(for: task, fireDate: fireDate, reminderId: "rem-2", uid: "uid-notify-1")
+        XCTAssertEqual(req2.identifier, "yunle-todo-reminder-task-reminder-1-rem-2")
+        XCTAssertEqual(req2.content.userInfo["reminderId"] as? String, "rem-2")
+        XCTAssertTrue(SharedReminderHelper.identifierMatchesTask(req2.identifier, taskId: task.id))
+        XCTAssertEqual(SharedReminderHelper.reminderIdentifier(forTaskId: task.id), "yunle-todo-reminder-task-reminder-1")
+
+        let roundTripRaw = TodoJson.buildNewTaskJson(
+            title: "双提醒",
+            reminderDateTime: TodoDateTime(dateTime: "2027-01-14T12:30:00", timeZone: "Asia/Shanghai"),
+            isReminderOn: true,
+            additionalReminders: [
+                TodoReminderEntry(id: "rem-eve", dateTime: "2027-01-14T18:30:00", timeZone: "Asia/Shanghai"),
+            ]
+        )
+        let roundTripParsed = try XCTUnwrap(TodoJson.parseTaskValue(roundTripRaw))
+        XCTAssertEqual(roundTripParsed.additionalReminders.count, 1)
+        XCTAssertEqual(roundTripParsed.additionalReminders[0].id, "rem-eve")
+
+        let singleUpdatedRaw = TodoJson.updateTaskJson(
+            existingRawJson: roundTripRaw,
+            reminders: .set([TodoReminderEntry(id: "rem-eve", dateTime: "2027-01-14T18:30:00", timeZone: "Asia/Shanghai")])
+        )
+        let singleUpdatedObj = try XCTUnwrap(TodoJson.jsonObject(from: singleUpdatedRaw))
+        XCTAssertNil(singleUpdatedObj["additionalReminders"])
+        XCTAssertEqual((singleUpdatedObj["reminderDateTime"] as? [String: Any])?["dateTime"] as? String, "2027-01-14T18:30:00")
     }
 
     func testTagsNormalizationJsonRoundTripSearchAndCustomRecurrenceBuilder() throws {

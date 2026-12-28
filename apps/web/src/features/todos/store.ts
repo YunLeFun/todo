@@ -45,12 +45,11 @@ import {
   extractTagCounts,
   fitsMutationPayloadLimit,
   hasUnpairedSurrogate,
-  isReminderActive,
   matchesTagSearch,
   parseReminderDate,
   readTaskTags,
   readTaskValueTags,
-  shiftReminderDateTime,
+  shiftTaskReminders,
   tagLookupKey,
   TodoApiError,
 } from '@/features/sync'
@@ -1523,20 +1522,19 @@ export const useTodoStore = defineStore('todo', () => {
     }
     childValue.recurrence = nextOcc.nextRecurrence
 
-    if (isReminderActive(completedParentValue)) {
-      const shiftedReminder = shiftReminderDateTime(completedParentValue.reminderDateTime, currentDueKey, nextOcc.dueDateKey)
-      if (shiftedReminder) {
-        childValue.reminderDateTime = shiftedReminder
-        childValue.isReminderOn = true
-      }
-      else {
-        delete childValue.reminderDateTime
-        delete childValue.isReminderOn
-      }
+    const shiftedReminders = shiftTaskReminders(completedParentValue, currentDueKey, nextOcc.dueDateKey)
+    if (shiftedReminders.isReminderOn && shiftedReminders.reminderDateTime) {
+      childValue.reminderDateTime = shiftedReminders.reminderDateTime
+      childValue.isReminderOn = true
+      if (shiftedReminders.additionalReminders && shiftedReminders.additionalReminders.length > 0)
+        childValue.additionalReminders = shiftedReminders.additionalReminders
+      else
+        delete childValue.additionalReminders
     }
     else {
       delete childValue.reminderDateTime
       delete childValue.isReminderOn
+      delete childValue.additionalReminders
     }
 
     if (Array.isArray(completedParentValue.checklistItems) && completedParentValue.checklistItems.length) {
@@ -3366,6 +3364,20 @@ export const useTodoStore = defineStore('todo', () => {
       return false
     if (val.reminderDateTime !== undefined && !isValidBackupDateTime(val.reminderDateTime))
       return false
+    if (val.additionalReminders !== undefined) {
+      if (!Array.isArray(val.additionalReminders) || val.additionalReminders.length > 4)
+        return false
+      const seenRemIds = new Set<string>()
+      for (const rem of val.additionalReminders) {
+        if (!isPlainRecord(rem))
+          return false
+        if (typeof rem.id !== 'string' || !rem.id.trim() || rem.id.trim().toLowerCase() === 'primary' || seenRemIds.has(rem.id.trim()))
+          return false
+        seenRemIds.add(rem.id.trim())
+        if (!isValidBackupDateTime(rem))
+          return false
+      }
+    }
     if (val.checklistItems !== undefined) {
       if (!Array.isArray(val.checklistItems))
         return false

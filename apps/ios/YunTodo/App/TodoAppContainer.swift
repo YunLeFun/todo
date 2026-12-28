@@ -293,18 +293,13 @@ final class TodoAppContainer {
             _ = self.repository.setTaskStatus(taskId: taskId, status: .completed)
             await self.reconcileLocalRemindersAsync()
         }
-        notificationScheduler.onSnoozeTask = { [weak self] taskId, uid in
+        notificationScheduler.onSnoozeTask = { [weak self] taskId, reminderId, uid in
             guard let self else { return }
             if let uid, uid != self.repository.activeUid {
                 return
             }
             let snoozeDate = Date().addingTimeInterval(15 * 60)
-            let reminder = TodoDateUtils.encodeLocalReminderDateTime(snoozeDate)
-            _ = self.repository.updateTask(
-                taskId: taskId,
-                reminderDateTime: .set(reminder),
-                isReminderOn: .set(true)
-            )
+            _ = self.repository.snoozeTaskReminder(taskId: taskId, reminderId: reminderId, snoozeUntil: snoozeDate)
             await self.reconcileLocalRemindersAsync()
         }
         if !isXCTest {

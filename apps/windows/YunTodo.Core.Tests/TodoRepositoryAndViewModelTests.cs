@@ -537,4 +537,84 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
                 Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task SnoozeTaskReminderAsync_UpdatesOnlyTargetedReminderAndPreservesSiblings()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"yunle-snooze-multi-{Guid.NewGuid():N}");
+        try
+        {
+            await using var repo = new TodoRepository(tempRoot);
+            await repo.InitializeAsync(new TodoPartitionKey("official", "uid-1"));
+
+            var taskId = await repo.CreateTaskAsync("吃药");
+            await repo.UpdateTaskDetailsAsync(
+                taskId,
+                reminderDateTime: new TodoDateTime { DateTime = "2027-01-14T04:30:00Z", TimeZone = "UTC" },
+                isReminderOn: true,
+                additionalReminders:
+                [
+                    new TodoReminderEntry { Id = "rem-eve", DateTime = "2027-01-14T10:30:00Z", TimeZone = "UTC" },
+                ],
+                replaceAdditionalReminders: true);
+
+            var snoozeTarget = new DateTimeOffset(2027, 1, 14, 10, 45, 0, TimeSpan.Zero);
+            await repo.SnoozeTaskReminderAsync(taskId, snoozeTarget, reminderId: "rem-eve");
+
+            var updated = await repo.GetTaskAsync(taskId);
+            Assert.NotNull(updated);
+            Assert.Equal(2, updated!.EffectiveReminders.Count);
+            Assert.Equal("2027-01-14T04:30:00Z", updated.ReminderDateTime!.DateTime);
+            Assert.Single(updated.AdditionalReminders);
+            Assert.Equal("rem-eve", updated.AdditionalReminders[0].Id);
+            Assert.True(TodoReminderSelection.TryParseReminderUtc(updated.AdditionalReminders[0].AsDateTime(), out var parsedSnooze));
+            Assert.Equal(snoozeTarget, parsedSnooze);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ViewModel_AddRemoveAndSaveDraftAdditionalRemindersRespectsMaxLimit()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"yunle-vm-multi-rem-{Guid.NewGuid():N}");
+        try
+        {
+            await using var repo = new TodoRepository(tempRoot);
+            var vm = new TodoWorkspaceViewModel(repo, () => null, () => new DateOnly(2027, 1, 14));
+            await vm.InitializeAsync(TodoDeploymentConfig.Official, AuthSnapshot.Guest);
+
+            var taskId = await repo.CreateTaskAsync("多提醒草稿");
+            await vm.ReloadSnapshotAsync();
+            var task = vm.GetAllTasksSnapshot().Single(t => t.Id == taskId);
+            vm.SelectTask(task);
+
+            Assert.True(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 9, 0, 0, TimeSpan.Zero)));
+            Assert.True(vm.DraftReminderEnabled);
+            Assert.Empty(vm.DraftAdditionalReminders);
+            Assert.True(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 10, 0, 0, TimeSpan.Zero)));
+            Assert.True(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 11, 0, 0, TimeSpan.Zero)));
+            Assert.True(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 12, 0, 0, TimeSpan.Zero)));
+            Assert.True(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 13, 0, 0, TimeSpan.Zero)));
+            Assert.False(vm.AddDraftAdditionalReminder(new DateTimeOffset(2027, 1, 14, 14, 0, 0, TimeSpan.Zero)));
+            Assert.Equal(4, vm.DraftAdditionalReminders.Count);
+
+            var removeId = vm.DraftAdditionalReminders[0].Id;
+            Assert.True(vm.RemoveDraftAdditionalReminder(removeId));
+            Assert.Equal(3, vm.DraftAdditionalReminders.Count);
+
+            await vm.SaveSelectedTaskDraftAsync();
+            var saved = vm.GetAllTasksSnapshot().Single(t => t.Id == taskId);
+            Assert.Equal(4, saved.EffectiveReminders.Count);
+            Assert.Equal(3, saved.AdditionalReminders.Count);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

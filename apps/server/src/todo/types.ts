@@ -18,12 +18,26 @@ export interface TodoListValue {
   [key: string]: unknown
 }
 
+export interface TodoDateTime {
+  dateTime: string
+  timeZone?: string
+}
+
+export interface TodoReminderEntry {
+  id: string
+  dateTime: string
+  timeZone?: string
+}
+
 export interface TodoTaskValue {
   title: string
   status: TodoStatus
   listId?: string
   sortOrder?: number
   tags?: string[]
+  isReminderOn?: boolean
+  reminderDateTime?: TodoDateTime
+  additionalReminders?: TodoReminderEntry[]
   [key: string]: unknown
 }
 

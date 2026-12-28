@@ -333,6 +333,31 @@ class TodoJsonAndDateTest {
         assertTrue(doneToday.matchesMyDayMode(`fun`.yunle.todo.data.model.MyDayDisplayMode.INCLUDE_OVERDUE, today))
         assertFalse(doneToday.matchesMyDayMode(`fun`.yunle.todo.data.model.MyDayDisplayMode.TODAY_ONLY, today))
         assertFalse(doneToday.matchesMyDayMode(`fun`.yunle.todo.data.model.MyDayDisplayMode.MANUAL_ONLY, today))
+
+        val multiRaw = TodoJson.buildNewTaskJson(
+            title = "双提醒",
+            reminderDateTime = `fun`.yunle.todo.data.model.TodoDateTime("2027-01-14T18:30:00", zone.id),
+            isReminderOn = true,
+            additionalReminders = listOf(
+                `fun`.yunle.todo.data.model.TodoReminderEntry("rem-noon", "2027-01-14T12:30:00", zone.id),
+            ),
+        )
+        val parsedMulti = TodoJson.parseTaskValue(multiRaw)
+        assertEquals(2, parsedMulti.effectiveReminders().size)
+        assertEquals("2027-01-14T12:30:00", parsedMulti.effectiveReminders()[0].dateTime)
+        assertEquals(
+            "12:30 +1",
+            TodoDateUtils.formatTaskRemindersDisplay(parsedMulti, now = now, omitDateMatchingDueKey = "2027-01-14"),
+        )
+        val singleJson = TodoJson.updateTaskJson(
+            existingRawJson = multiRaw,
+            reminders = OptionalPatch.Set(listOf(parsedMulti.effectiveReminders()[1])),
+        )
+        assertFalse(JSONObject(singleJson).has("additionalReminders"))
+        val k3 = `fun`.yunle.todo.notifications.TodoReminderScheduler.parseCompositeKey("u1\u0000t1\u000012345")
+        val k4 = `fun`.yunle.todo.notifications.TodoReminderScheduler.parseCompositeKey("u1\u0000t1\u0000rem-2\u000012345")
+        assertEquals("primary", k3?.reminderId)
+        assertEquals("rem-2", k4?.reminderId)
     }
 
     private fun assertNotNullOrError(value: String?) {

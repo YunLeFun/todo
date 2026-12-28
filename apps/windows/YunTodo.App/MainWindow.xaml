@@ -80,13 +80,24 @@
                                     <TextBlock Text="{x:Bind DueDateLabel}" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{x:Bind DueDateForeground}" VerticalAlignment="Center" />
                                 </StackPanel>
 
-                                <FontIcon
-                                    Glyph="&#xEA8F;"
-                                    FontSize="11"
-                                    Foreground="{x:Bind MutedBrush}"
+                                <StackPanel
+                                    Orientation="Horizontal"
+                                    Spacing="3"
                                     Visibility="{x:Bind ReminderVisibility}"
-                                    ToolTipService.ToolTip="已设置提醒"
-                                    VerticalAlignment="Center" />
+                                    ToolTipService.ToolTip="{x:Bind ReminderToolTip}"
+                                    VerticalAlignment="Center">
+                                    <FontIcon
+                                        Glyph="&#xEA8F;"
+                                        FontSize="11"
+                                        Foreground="{x:Bind MutedBrush}"
+                                        VerticalAlignment="Center" />
+                                    <TextBlock
+                                        Text="{x:Bind ReminderCountLabel}"
+                                        Style="{ThemeResource CaptionTextBlockStyle}"
+                                        Foreground="{x:Bind MutedBrush}"
+                                        Visibility="{x:Bind ReminderCountVisibility}"
+                                        VerticalAlignment="Center" />
+                                </StackPanel>
 
                                 <FontIcon
                                     Glyph="&#xE895;"
@@ -1082,6 +1093,14 @@
                                                 <Button Content="1 小时后" Padding="10,4" CornerRadius="12" Click="OnReminderInOneHourClick" />
                                                 <Button Content="明早 9:00" Padding="10,4" CornerRadius="12" Click="OnReminderTomorrowMorningClick" />
                                             </StackPanel>
+                                            <StackPanel x:Name="InspectorAdditionalRemindersPanel" Spacing="4" />
+                                            <Button
+                                                x:Name="InspectorAddReminderButton"
+                                                AutomationProperties.AutomationId="InspectorAddReminderButton"
+                                                Content="添加附加提醒"
+                                                Padding="10,4"
+                                                CornerRadius="12"
+                                                Click="OnAddAdditionalReminderClick" />
                                         </StackPanel>
                                     </StackPanel>
 

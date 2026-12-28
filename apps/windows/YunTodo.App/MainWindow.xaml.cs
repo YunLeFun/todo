@@ -493,7 +493,7 @@ public sealed partial class MainWindow : Window
         return Task.CompletedTask;
     }
 
-    public Task HandleToastActionAsync(string action, string taskId, string? partitionToken = null)
+    public Task HandleToastActionAsync(string action, string taskId, string? partitionToken = null, string? reminderId = null)
     {
         DispatcherQueue.TryEnqueue(async () =>
         {
@@ -513,7 +513,7 @@ public sealed partial class MainWindow : Window
             if (string.Equals(action, "snooze15m", StringComparison.OrdinalIgnoreCase))
             {
                 if (matchesPartition)
-                    await ViewModel.SnoozeTaskReminderAsync(taskId, TimeSpan.FromMinutes(15));
+                    await ViewModel.SnoozeTaskReminderAsync(taskId, TimeSpan.FromMinutes(15), reminderId);
                 else if (string.IsNullOrEmpty(partitionToken))
                     RestoreAndActivate();
                 return;
@@ -2556,6 +2556,7 @@ public sealed partial class MainWindow : Window
             InspectorReminderPickers.Visibility = ViewModel.DraftReminderEnabled ? Visibility.Visible : Visibility.Collapsed;
             InspectorReminderDatePicker.Date = ViewModel.DraftReminderDate;
             InspectorReminderTimePicker.Time = ViewModel.DraftReminderTime;
+            RebuildInspectorAdditionalRemindersUi();
 
             // Complete circle visual
             var completed = ViewModel.IsSelectedTaskCompleted;
@@ -5606,7 +5607,10 @@ public sealed partial class MainWindow : Window
             return;
 
         ViewModel.DraftReminderEnabled = InspectorReminderToggle.IsOn;
+        if (!InspectorReminderToggle.IsOn)
+            ViewModel.DraftAdditionalReminders.Clear();
         InspectorReminderPickers.Visibility = InspectorReminderToggle.IsOn ? Visibility.Visible : Visibility.Collapsed;
+        RebuildInspectorAdditionalRemindersUi();
         await SaveInspectorDraftFieldsAsync();
     }
 
@@ -5634,6 +5638,7 @@ public sealed partial class MainWindow : Window
         ViewModel.DraftReminderEnabled = true;
         ViewModel.DraftReminderDate = new DateTimeOffset(target.Date);
         ViewModel.DraftReminderTime = target.TimeOfDay;
+        RebuildInspectorAdditionalRemindersUi();
         await SaveInspectorDraftFieldsAsync();
     }
 
@@ -5642,7 +5647,95 @@ public sealed partial class MainWindow : Window
         ViewModel.DraftReminderEnabled = true;
         ViewModel.DraftReminderDate = new DateTimeOffset(DateTime.Today.AddDays(1));
         ViewModel.DraftReminderTime = new TimeSpan(9, 0, 0);
+        RebuildInspectorAdditionalRemindersUi();
         await SaveInspectorDraftFieldsAsync();
+    }
+
+    private void RebuildInspectorAdditionalRemindersUi()
+    {
+        InspectorAdditionalRemindersPanel.Children.Clear();
+        foreach (var entry in ViewModel.DraftAdditionalReminders)
+        {
+            var labelText = TodoReminderSelection.TryParseReminderUtc(entry.AsDateTime(), out var fireUtc)
+                ? fireUtc.ToLocalTime().ToString("yyyy/M/d HH:mm")
+                : entry.DateTime;
+            var row = new Grid { ColumnSpacing = 6 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var textBlock = new TextBlock
+            {
+                Text = labelText,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(textBlock, 0);
+            row.Children.Add(textBlock);
+            var remId = entry.Id;
+            var removeBtn = new Button
+            {
+                Content = "删除",
+                Padding = new Thickness(8, 2, 8, 2),
+                CornerRadius = new CornerRadius(8),
+            };
+            removeBtn.Click += async (_, _) =>
+            {
+                if (ViewModel.RemoveDraftAdditionalReminder(remId))
+                {
+                    RebuildInspectorAdditionalRemindersUi();
+                    await SaveInspectorDraftFieldsAsync();
+                }
+            };
+            Grid.SetColumn(removeBtn, 1);
+            row.Children.Add(removeBtn);
+            InspectorAdditionalRemindersPanel.Children.Add(row);
+        }
+        var total = (ViewModel.DraftReminderEnabled ? 1 : 0) + ViewModel.DraftAdditionalReminders.Count;
+        InspectorAddReminderButton.IsEnabled = total < TodoReminderEntry.MaxPerTask;
+        InspectorAddReminderButton.Content = total < TodoReminderEntry.MaxPerTask
+            ? $"添加附加提醒（{total}/{TodoReminderEntry.MaxPerTask}）"
+            : $"最多 {TodoReminderEntry.MaxPerTask} 个提醒";
+    }
+
+    private async void OnAddAdditionalReminderClick(object sender, RoutedEventArgs e)
+    {
+        var total = (ViewModel.DraftReminderEnabled ? 1 : 0) + ViewModel.DraftAdditionalReminders.Count;
+        if (total >= TodoReminderEntry.MaxPerTask)
+            return;
+
+        var defaultTarget = DateTime.Now.AddHours(2);
+        var datePicker = new CalendarDatePicker
+        {
+            Header = "提醒日期",
+            Date = new DateTimeOffset(defaultTarget.Date),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        var timePicker = new TimePicker
+        {
+            Header = "提醒时间",
+            Time = defaultTarget.TimeOfDay,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(datePicker);
+        panel.Children.Add(timePicker);
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "添加提醒",
+            Content = panel,
+            PrimaryButtonText = "添加",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+        };
+        var result = await dialog.ShowAsync();
+        if (result != ContentDialogResult.Primary || !datePicker.Date.HasValue)
+            return;
+
+        var localDt = DateTime.SpecifyKind(datePicker.Date.Value.Date.Add(timePicker.Time), DateTimeKind.Local);
+        if (ViewModel.AddDraftAdditionalReminder(new DateTimeOffset(localDt)))
+        {
+            RebuildInspectorAdditionalRemindersUi();
+            await SaveInspectorDraftFieldsAsync();
+        }
     }
 
     private async void OnInspectorRecurrenceChanged(object sender, SelectionChangedEventArgs e)

@@ -4,9 +4,11 @@ import type {
   TodoDateTime,
   TodoImportance,
   TodoRecurrence,
+  TodoReminderEntry,
   TodoStatus,
   TodoTaskValue,
 } from './types'
+import { normalizeTaskReminders } from './reminder'
 import { readTaskTags, readTaskValueTags } from './tags'
 
 const BLOCK_BREAK_RE = /<\/(?:p|div|li|h[1-6]|tr|blockquote)>/gi
@@ -65,6 +67,8 @@ export interface TaskUpdatePatch {
   myDayDate?: string | null
   reminderDateTime?: TodoDateTime | null
   isReminderOn?: boolean
+  additionalReminders?: TodoReminderEntry[] | null
+  reminders?: ReadonlyArray<{ id?: string, dateTime: string, timeZone?: string }> | null
   recurrence?: TodoRecurrence | null
   tags?: string[] | null
   noteText?: string
@@ -131,20 +135,53 @@ export function buildUpdatedTaskValue(existing: TodoTaskValue, patch: TaskUpdate
       delete next.myDayDate
   }
 
-  if (patch.reminderDateTime !== undefined) {
-    if (patch.reminderDateTime)
-      next.reminderDateTime = { ...patch.reminderDateTime }
-    else
-      delete next.reminderDateTime
-  }
-
-  if (patch.isReminderOn !== undefined) {
-    if (patch.isReminderOn) {
-      next.isReminderOn = true
-    }
-    else {
+  if (patch.reminders !== undefined) {
+    if (!patch.reminders || patch.reminders.length === 0) {
       delete next.isReminderOn
       delete next.reminderDateTime
+      delete next.additionalReminders
+    }
+    else {
+      const normalized = normalizeTaskReminders(patch.reminders)
+      if (!normalized.isReminderOn || !normalized.reminderDateTime) {
+        delete next.isReminderOn
+        delete next.reminderDateTime
+        delete next.additionalReminders
+      }
+      else {
+        next.isReminderOn = true
+        next.reminderDateTime = normalized.reminderDateTime
+        if (normalized.additionalReminders && normalized.additionalReminders.length > 0)
+          next.additionalReminders = normalized.additionalReminders
+        else
+          delete next.additionalReminders
+      }
+    }
+  }
+  else {
+    if (patch.reminderDateTime !== undefined) {
+      if (patch.reminderDateTime)
+        next.reminderDateTime = { ...patch.reminderDateTime }
+      else
+        delete next.reminderDateTime
+    }
+
+    if (patch.additionalReminders !== undefined) {
+      if (patch.additionalReminders && patch.additionalReminders.length > 0)
+        next.additionalReminders = patch.additionalReminders.map(item => ({ ...item }))
+      else
+        delete next.additionalReminders
+    }
+
+    if (patch.isReminderOn !== undefined) {
+      if (patch.isReminderOn) {
+        next.isReminderOn = true
+      }
+      else {
+        delete next.isReminderOn
+        delete next.reminderDateTime
+        delete next.additionalReminders
+      }
     }
   }
 

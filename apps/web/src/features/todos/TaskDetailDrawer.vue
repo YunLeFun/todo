@@ -41,13 +41,15 @@ import {
   extractPlainTextNote,
   formatReminderDisplay,
   formatReminderInputValue,
+  getEffectiveReminders,
   getNotificationPermission,
   getRecurrenceLabel,
   getRecurrencePreset,
   getTagColorStyle,
-  isReminderActive,
+  MAX_REMINDERS_PER_TASK,
   MAX_TASK_TAGS,
   mergeNewTag,
+  parseReminderDate,
   PRESET_TAGS,
   readTaskValueTags,
   requestNotificationPermission,
@@ -229,9 +231,7 @@ watch(
       showCustomRecurrenceEditor.value = false
       newTagInput.value = ''
     }
-    reminderDraft.value = isReminderActive(current.value)
-      ? formatReminderInputValue(current.value.reminderDateTime)
-      : ''
+    reminderDraft.value = ''
     await nextTick()
     resizeTitleTextarea()
   },
@@ -252,14 +252,18 @@ const isImportant = computed(() => task.value?.value.importance === 'high')
 const isInMyDay = computed(() => task.value
   ? isTaskInMyDay(task.value.value, store.todayKey)
   : false)
-const reminderEnabled = computed(() => task.value
-  ? isReminderActive(task.value.value)
-  : false)
-const reminderDisplayMeta = computed(() => {
-  if (!task.value || !isReminderActive(task.value.value))
-    return null
-  return formatReminderDisplay(task.value.value.reminderDateTime, store.todayKey, store.nowMs)
+const taskReminders = computed(() => {
+  if (!task.value)
+    return []
+  return getEffectiveReminders(task.value.value).map(entry => ({
+    id: entry.id,
+    entry,
+    inputValue: formatReminderInputValue(entry),
+    meta: formatReminderDisplay(entry, store.todayKey, store.nowMs),
+  }))
 })
+const reminderEnabled = computed(() => taskReminders.value.length > 0)
+const canAddMoreReminders = computed(() => taskReminders.value.length < MAX_REMINDERS_PER_TASK)
 const recurrencePreset = computed(() => getRecurrencePreset(task.value?.value.recurrence))
 const customRecurrenceLabel = computed(() => getRecurrenceLabel(task.value?.value.recurrence) ?? '自定义重复')
 const selectedRecurrenceValue = computed(() => {
@@ -651,6 +655,75 @@ function openReminderPicker(event?: MouseEvent) {
   el.focus()
 }
 
+async function addReminderEntry(date: Date) {
+  if (!task.value)
+    return
+  const existing = getEffectiveReminders(task.value.value)
+  if (existing.length >= MAX_REMINDERS_PER_TASK)
+    return
+  const encoded = encodeLocalReminderDateTime(date)
+  if (!encoded)
+    return
+  const nextList = [
+    ...existing,
+    {
+      dateTime: encoded.dateTime,
+      timeZone: encoded.timeZone,
+    },
+  ]
+  if (await store.updateTask(task.value.id, { reminders: nextList }))
+    markSaved()
+}
+
+async function handleAddDefaultReminder() {
+  if (!task.value)
+    return
+  const existing = getEffectiveReminders(task.value.value)
+  if (existing.length >= MAX_REMINDERS_PER_TASK)
+    return
+  const last = existing[existing.length - 1]
+  const lastDate = last
+    ? parseReminderDate(last)
+    : null
+  const base = lastDate && lastDate.getTime() > Date.now()
+    ? new Date(lastDate.getTime() + 3_600_000)
+    : new Date(Date.now() + 3_600_000)
+  await addReminderEntry(base)
+}
+
+async function updateReminderAt(reminderId: string, inputValue: string) {
+  if (!task.value)
+    return
+  if (!inputValue) {
+    await removeReminderAt(reminderId)
+    return
+  }
+  const encoded = encodeLocalReminderDateTime(inputValue)
+  if (!encoded)
+    return
+  const existing = getEffectiveReminders(task.value.value)
+  const nextList = existing.map(item => (
+    item.id === reminderId
+      ? {
+          id: item.id,
+          dateTime: encoded.dateTime,
+          timeZone: encoded.timeZone,
+        }
+      : item
+  ))
+  if (await store.updateTask(task.value.id, { reminders: nextList }))
+    markSaved()
+}
+
+async function removeReminderAt(reminderId: string) {
+  if (!task.value)
+    return
+  const existing = getEffectiveReminders(task.value.value)
+  const nextList = existing.filter(item => item.id !== reminderId)
+  if (await store.updateTask(task.value.id, { reminders: nextList }))
+    markSaved()
+}
+
 async function commitReminderValue(inputValue: string) {
   if (!task.value)
     return
@@ -663,9 +736,8 @@ async function commitReminderValue(inputValue: string) {
   const encoded = encodeLocalReminderDateTime(inputValue)
   if (!encoded)
     return
-  reminderDraft.value = inputValue
-  if (await store.updateTask(task.value.id, { isReminderOn: true, reminderDateTime: encoded }))
-    markSaved()
+  reminderDraft.value = ''
+  await addReminderEntry(parseReminderDate(encoded) ?? new Date(inputValue))
 }
 
 async function applyReminderPreset(preset: '1h' | 'tonight' | 'tomorrowMorning') {
@@ -685,11 +757,27 @@ async function applyReminderPreset(preset: '1h' | 'tonight' | 'tomorrowMorning')
   else {
     target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0, 0)
   }
+  const existing = getEffectiveReminders(task.value.value)
+  if (existing.length === 0) {
+    await addReminderEntry(target)
+    return
+  }
+  if (existing.length < MAX_REMINDERS_PER_TASK) {
+    await addReminderEntry(target)
+    return
+  }
   const encoded = encodeLocalReminderDateTime(target)
   if (!encoded)
     return
-  reminderDraft.value = formatReminderInputValue(encoded)
-  if (await store.updateTask(task.value.id, { isReminderOn: true, reminderDateTime: encoded }))
+  const nextList = [
+    ...existing.slice(0, MAX_REMINDERS_PER_TASK - 1),
+    {
+      id: existing[existing.length - 1].id,
+      dateTime: encoded.dateTime,
+      timeZone: encoded.timeZone,
+    },
+  ]
+  if (await store.updateTask(task.value.id, { reminders: nextList }))
     markSaved()
 }
 
@@ -1343,39 +1431,87 @@ async function handleDeleteTask() {
               </button>
             </span>
 
-            <div class="flex flex-1 gap-1 min-w-0 items-center justify-end">
-              <div class="min-w-0 relative">
+            <div class="flex flex-1 gap-1.5 min-w-0 items-center justify-end">
+              <div v-if="canAddMoreReminders" class="min-w-0 relative">
                 <button
                   type="button"
-                  title="设置提醒时间"
-                  class="text-[13px] text-right rounded-ylf-xs cursor-pointer truncate tabular-nums"
-                  :class="reminderEnabled ? 'text-fg font-medium' : 'text-fg-subtle'"
-                  @click="openReminderPicker()"
+                  data-testid="add-reminder-btn"
+                  title="添加提醒时间"
+                  class="text-[12px] text-brand font-medium px-2 py-0.5 rounded-ylf-xs bg-brand/10 cursor-pointer transition hover:bg-brand/16"
+                  @click="openReminderPicker($event)"
                 >
-                  {{ reminderDisplayMeta?.label ?? '无' }}
+                  + 添加提醒
                 </button>
                 <input
                   ref="reminderInputRef"
                   :value="reminderDraft"
                   type="datetime-local"
                   tabindex="-1"
-                  aria-label="选择提醒时间"
+                  aria-label="添加提醒时间"
                   class="opacity-0 cursor-pointer inset-0 absolute"
                   @click="openReminderPicker($event)"
                   @input="commitReminderValue(($event.target as HTMLInputElement).value)"
                 >
               </div>
+              <span v-else class="text-[11px] text-fg-subtle">
+                最多 {{ MAX_REMINDERS_PER_TASK }} 个提醒
+              </span>
               <button
                 v-if="reminderEnabled"
                 type="button"
-                aria-label="清除提醒"
-                title="清除提醒"
+                aria-label="清空全部提醒"
+                title="清空全部提醒"
                 class="text-fg-subtle rounded-ylf-2xs shrink-0 grid h-5.5 w-5.5 cursor-pointer transition place-items-center [@media(hover:hover)]:hover:text-danger-text [@media(hover:hover)]:hover:bg-danger-soft"
                 @click="commitReminderValue('')"
+              >
+                <span class="i-lucide-trash-2 size-3" />
+              </button>
+            </div>
+          </div>
+
+          <div v-if="taskReminders.length > 0" class="space-y-1.5">
+            <div
+              v-for="rem in taskReminders"
+              :key="rem.id"
+              data-testid="reminder-item"
+              class="px-2.5 py-1 rounded-ylf-xs bg-[var(--todo-well-bg)] flex gap-2 items-center justify-between"
+            >
+              <div class="flex flex-1 gap-1.5 min-w-0 items-center relative">
+                <span class="i-lucide-clock text-fg-subtle shrink-0 size-3" />
+                <span
+                  class="text-[12px] truncate tabular-nums"
+                  :class="rem.meta?.isPast ? 'text-warning-text font-medium' : 'text-fg'"
+                >
+                  {{ rem.meta?.label ?? rem.entry.dateTime }}
+                </span>
+                <input
+                  :value="rem.inputValue"
+                  type="datetime-local"
+                  :aria-label="`修改提醒时间 ${rem.meta?.label ?? rem.entry.dateTime}`"
+                  class="opacity-0 cursor-pointer inset-0 absolute"
+                  @input="updateReminderAt(rem.id, ($event.target as HTMLInputElement).value)"
+                >
+              </div>
+              <button
+                type="button"
+                data-testid="remove-reminder-btn"
+                aria-label="删除此提醒"
+                title="删除此提醒"
+                class="text-fg-subtle rounded-ylf-2xs shrink-0 grid h-5 w-5 cursor-pointer transition place-items-center [@media(hover:hover)]:hover:text-danger-text [@media(hover:hover)]:hover:bg-danger-soft"
+                @click="removeReminderAt(rem.id)"
               >
                 <span class="i-lucide-x size-3" />
               </button>
             </div>
+            <button
+              v-if="canAddMoreReminders"
+              type="button"
+              class="text-[11px] text-fg-muted flex gap-1 cursor-pointer transition items-center hover:text-brand"
+              @click="handleAddDefaultReminder"
+            >
+              <span class="i-lucide-plus size-3" />
+              <span>再加一小时提醒（{{ taskReminders.length }}/{{ MAX_REMINDERS_PER_TASK }}）</span>
+            </button>
           </div>
 
           <div class="gap-1.5 grid grid-cols-3">

@@ -67,7 +67,7 @@ ylf-todo tasks --inbox
 ylf-todo add "买牛奶" --inbox --my-day
 ylf-todo add "复杂需求" --personal --note-file ./spec.md
 ylf-todo move <id> --to <personalListIdOrPrefix>   # 或 --to-inbox（仅个人待办）
-ylf-todo update <id> --personal --title "吃伊曲康唑胶囊" --due 2027-01-14 --remind 2027-01-14T12:30 --repeat monthly:14 --step "第 1 天" --step "第 2 天"
+ylf-todo update <id> --personal --title "吃伊曲康唑胶囊" --due 2027-01-14 --remind 2027-01-14T12:30 --remind 2027-01-14T18:30 --repeat monthly:14 --step "第 1 天" --step "第 2 天"   # --remind 可重复，最多 5 个提醒
 ylf-todo update <id> --personal --my-day
 ylf-todo update <id> --personal --move-to inbox
 ylf-todo start <id>

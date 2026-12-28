@@ -2091,4 +2091,145 @@ describe('useTodoStore', () => {
     await store.deleteList(protectedList.id, { deleteTasks: true, expectedUid: 'other-account' })
     expect(store.lists.find(l => l.id === protectedList.id)).toBeTruthy()
   })
+
+  it('shifts additionalReminders on recurring completion and validates additionalReminders in backups', async () => {
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+
+    await store.createTask({
+      title: '吃药多提醒',
+      dueDate: '2027-01-14',
+      recurrence: {
+        pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+        range: { type: 'noEnd', startDate: '2027-01-14' },
+      },
+    })
+    const task = store.tasks.find(t => t.value.title === '吃药多提醒')!
+    await store.updateTask(task.id, {
+      reminders: [
+        { id: 'primary', dateTime: '2027-01-14T12:30:00+08:00', timeZone: 'Asia/Shanghai' },
+        { id: 'rem-eve', dateTime: '2027-01-14T18:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      ],
+    })
+    const result = await store.completeTask(task.id)
+    expect(result?.spawnedChildId).toBeTruthy()
+    const child = store.tasks.find(t => t.id === result!.spawnedChildId)!
+    expect(child.value.dueDateTime?.dateTime).toContain('2027-02-14')
+    expect(child.value.isReminderOn).toBe(true)
+    expect(child.value.reminderDateTime?.dateTime).toContain('2027-02-14T12:30')
+    expect(child.value.additionalReminders).toHaveLength(1)
+    expect(child.value.additionalReminders![0].id).toBe('rem-eve')
+    expect(child.value.additionalReminders![0].dateTime).toContain('2027-02-14T18:30')
+
+    // Valid backup with 4 additionalReminders succeeds
+    const validRes = await store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 'backup-multi-ok',
+          kind: 'task',
+          version: 1,
+          value: {
+            title: '合法多提醒',
+            status: 'notStarted',
+            isReminderOn: true,
+            reminderDateTime: { dateTime: '2027-01-14T08:00:00Z', timeZone: 'UTC' },
+            additionalReminders: [
+              { id: 'r1', dateTime: '2027-01-14T09:00:00Z', timeZone: 'UTC' },
+              { id: 'r2', dateTime: '2027-01-14T10:00:00Z', timeZone: 'UTC' },
+              { id: 'r3', dateTime: '2027-01-14T11:00:00Z', timeZone: 'UTC' },
+              { id: 'r4', dateTime: '2027-01-14T12:00:00Z', timeZone: 'UTC' },
+            ],
+          },
+          updatedAt: '2027-01-14T00:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }))
+    expect(validRes.importedTasks).toBe(1)
+
+    // > 4 additionalReminders rejected
+    await expect(store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 'backup-multi-too-many',
+          kind: 'task',
+          version: 1,
+          value: {
+            title: '超限多提醒',
+            status: 'notStarted',
+            additionalReminders: [
+              { id: 'r1', dateTime: '2027-01-14T09:00:00Z' },
+              { id: 'r2', dateTime: '2027-01-14T10:00:00Z' },
+              { id: 'r3', dateTime: '2027-01-14T11:00:00Z' },
+              { id: 'r4', dateTime: '2027-01-14T12:00:00Z' },
+              { id: 'r5', dateTime: '2027-01-14T13:00:00Z' },
+            ],
+          },
+          updatedAt: '2027-01-14T00:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }))).rejects.toThrow('格式无效')
+
+    // Duplicate IDs rejected
+    await expect(store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 'backup-multi-dup-id',
+          kind: 'task',
+          version: 1,
+          value: {
+            title: '重复ID',
+            status: 'notStarted',
+            additionalReminders: [
+              { id: 'dup', dateTime: '2027-01-14T09:00:00Z' },
+              { id: 'dup', dateTime: '2027-01-14T10:00:00Z' },
+            ],
+          },
+          updatedAt: '2027-01-14T00:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }))).rejects.toThrow('格式无效')
+
+    // Reserved "primary" ID rejected
+    await expect(store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 'backup-multi-primary-id',
+          kind: 'task',
+          version: 1,
+          value: {
+            title: '保留ID',
+            status: 'notStarted',
+            additionalReminders: [
+              { id: 'primary', dateTime: '2027-01-14T09:00:00Z' },
+            ],
+          },
+          updatedAt: '2027-01-14T00:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }))).rejects.toThrow('格式无效')
+  })
 })

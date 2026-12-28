@@ -52,6 +52,8 @@ import {
   buildCliRecurrence,
   extractDateKey,
   hasAnyRecurrenceModifier,
+  MAX_REMINDERS_PER_TASK,
+  normalizeTaskReminders,
   parseCliRecurrenceOptions,
   parseDueDateInput,
   parseReminderInput,
@@ -140,7 +142,7 @@ const HELP_TEXT = `ylf-todo — 云待办 CLI（@yunlefun/todo）
                                          查看或下载个人待办附件（仅只读）
   add <title> [--note <text> | --note-file <path|->] [--step <text>...]
               [--link <url>...] [--link-title <t>...] [--tag <t>...] [--important]
-              [--due <date|iso>] [--remind <datetime> [--tz <iana>]]
+              [--due <date|iso>] [--remind <datetime>... [--tz <iana>]]  (最多 5 个提醒)
               [--repeat <rule> [--repeat-interval <n>] [--repeat-day <1-31>] [--repeat-days <csv>]
                [--repeat-start <date>] [--repeat-end <date> | --repeat-count <n>]]
               [--my-day | --my-day-date <YYYY-MM-DD>]
@@ -156,7 +158,7 @@ const HELP_TEXT = `ylf-todo — 云待办 CLI（@yunlefun/todo）
               [--note-append <text> | --note-append-file <path|-> | --note-replace <text> | --note-replace-file <path|->]
               [--link ...] [--link-title ...] [--tag-add ...] [--tag-remove ...]
               [--assign <uid|me|none>] [--important|--normal|--low] [--due <date|iso|none>]
-              [--remind <datetime|none> [--tz <iana>]]
+              [--remind <datetime|none>... [--tz <iana>]]  (可重复，最多 5 个提醒)
               [--repeat <rule|none> [--repeat-interval <n>] [--repeat-day <1-31>] [--repeat-days <csv>]
                [--repeat-start <date>] [--repeat-end <date> | --repeat-count <n>]]
               [--my-day | --no-my-day | --my-day-date <YYYY-MM-DD|none>]
@@ -862,7 +864,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         'normal': { type: 'boolean', default: false },
         'low': { type: 'boolean', default: false },
         'due': { type: 'string' },
-        'remind': { type: 'string' },
+        'remind': { type: 'string', multiple: true },
         'tz': { type: 'string' },
         'repeat': { type: 'string' },
         'repeat-interval': { type: 'string' },
@@ -905,7 +907,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       stdout(HELP_TEXT.trimEnd())
       return 0
     }
-    const hasScheduleFlags = values.remind !== undefined
+    const hasScheduleFlags = (values.remind?.length ?? 0) > 0
       || values.tz !== undefined
       || values.repeat !== undefined
       || values['repeat-interval'] !== undefined
@@ -2484,9 +2486,12 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       }
       if (values.due !== undefined && values.due.trim().toLowerCase() === 'none')
         throw new YunleTodoError(400, 'invalid_due', '创建待办时 --due 不能为 none')
-      if (values.remind !== undefined && values.remind.trim().toLowerCase() === 'none')
+      const rawReminds = values.remind ?? []
+      if (rawReminds.some(r => r.trim().toLowerCase() === 'none'))
         throw new YunleTodoError(400, 'invalid_reminder', '创建待办时 --remind 不能为 none')
-      if (values.tz !== undefined && values.remind === undefined)
+      if (rawReminds.length > MAX_REMINDERS_PER_TASK)
+        throw new YunleTodoError(400, 'invalid_reminder', `单条待办最多支持 ${MAX_REMINDERS_PER_TASK} 个提醒`)
+      if (values.tz !== undefined && rawReminds.length === 0)
         throw new YunleTodoError(400, 'invalid_args', '--tz 需要配合 --remind 使用')
       if (values.repeat === undefined && hasAnyRecurrenceModifier(repeatModifiers))
         throw new YunleTodoError(400, 'invalid_args', '--repeat-* 参数需要配合 --repeat 使用')
@@ -2503,9 +2508,9 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           )
         }
         if (
-          values.remind !== undefined
+          rawReminds.length > 0
           && values.tz === undefined
-          && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(values.remind.trim())
+          && rawReminds.some(r => !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(r.trim()))
         ) {
           throw new YunleTodoError(
             400,
@@ -2518,9 +2523,16 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       const explicitDueDateTime = values.due !== undefined
         ? parseDueDateInput(values.due)
         : undefined
-      const reminderDateTime = values.remind !== undefined
-        ? parseReminderInput(values.remind, values.tz)
+      const normalizedReminders = rawReminds.length > 0
+        ? normalizeTaskReminders(
+            rawReminds.map(r => parseReminderInput(r, values.tz)),
+            explicitMutationId
+              ? { deterministicSeed: explicitMutationId }
+              : undefined,
+          )
         : undefined
+      const reminderDateTime = normalizedReminders?.reminderDateTime
+      const additionalReminders = normalizedReminders?.additionalReminders
       const recurrence = values.repeat !== undefined
         ? buildCliRecurrence(
             parseCliRecurrenceOptions({
@@ -2562,6 +2574,9 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           : {}),
         ...(reminderDateTime
           ? { reminderDateTime }
+          : {}),
+        ...(additionalReminders?.length
+          ? { additionalReminders }
           : {}),
         ...(recurrence
           ? { recurrence }
@@ -2700,13 +2715,27 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
                 ? null
                 : validateDateKey(values['my-day-date'], '--my-day-date'))
             : undefined
-      const isClearingReminder = values.remind !== undefined && values.remind.trim().toLowerCase() === 'none'
-      if (values.tz !== undefined && (values.remind === undefined || isClearingReminder))
+      const rawReminds = values.remind ?? []
+      const hasNoneReminder = rawReminds.some(r => r.trim().toLowerCase() === 'none')
+      if (hasNoneReminder && rawReminds.length > 1)
+        throw new YunleTodoError(400, 'invalid_reminder', '--remind none 不能与其他 --remind 时间同时指定')
+      if (!hasNoneReminder && rawReminds.length > MAX_REMINDERS_PER_TASK)
+        throw new YunleTodoError(400, 'invalid_reminder', `单条待办最多支持 ${MAX_REMINDERS_PER_TASK} 个提醒`)
+      const isClearingReminder = hasNoneReminder && rawReminds.length === 1
+      if (values.tz !== undefined && (rawReminds.length === 0 || isClearingReminder))
         throw new YunleTodoError(400, 'invalid_args', '--tz 需要配合有效的 --remind 时间使用')
-      const reminderDateTime = values.remind !== undefined
+      const normalizedUpdateReminders = rawReminds.length > 0 && !isClearingReminder
+        ? normalizeTaskReminders(rawReminds.map(r => parseReminderInput(r, values.tz)))
+        : undefined
+      const reminderDateTime = rawReminds.length > 0
         ? (isClearingReminder
             ? null
-            : parseReminderInput(values.remind, values.tz))
+            : (normalizedUpdateReminders?.reminderDateTime ?? null))
+        : undefined
+      const additionalReminders = rawReminds.length > 0
+        ? (isClearingReminder
+            ? null
+            : (normalizedUpdateReminders?.additionalReminders ?? null))
         : undefined
 
       const repeatModifiers = {
@@ -2806,6 +2835,9 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
             : {}),
           ...(reminderDateTime !== undefined
             ? { reminderDateTime }
+            : {}),
+          ...(additionalReminders !== undefined
+            ? { additionalReminders }
             : {}),
           ...(recurrence !== undefined
             ? { recurrence }

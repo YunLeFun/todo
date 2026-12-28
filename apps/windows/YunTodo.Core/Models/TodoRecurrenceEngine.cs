@@ -176,7 +176,21 @@ public static class TodoRecurrenceEngine
             .Select(item => item with { IsChecked = false })
             .ToList();
 
-        var shiftedReminder = ShiftReminderDateTime(parentTask.ReminderDateTime, oldDueDate, nextDueDate.Value);
+        var shiftedEntries = new List<TodoReminderEntry>();
+        foreach (var entry in TodoReminderNormalizer.GetEffectiveReminders(parentTask))
+        {
+            var shifted = ShiftReminderDateTime(entry.AsDateTime(), oldDueDate, nextDueDate.Value);
+            if (shifted is not null)
+            {
+                shiftedEntries.Add(new TodoReminderEntry
+                {
+                    Id = entry.Id,
+                    DateTime = shifted.DateTime,
+                    TimeZone = shifted.TimeZone,
+                });
+            }
+        }
+        var normalizedReminders = TodoReminderNormalizer.Normalize(shiftedEntries);
         var nextMyDayDate = nextDueDate.Value == today ? TodoJson.FormatDateKey(today) : null;
 
         var nextValue = parentTask with
@@ -184,8 +198,9 @@ public static class TodoRecurrenceEngine
             Status = TodoStatus.NotStarted,
             CompletedDateTime = null,
             DueDateTime = TodoJson.EncodeDueDate(nextDueDate.Value),
-            ReminderDateTime = shiftedReminder,
-            IsReminderOn = shiftedReminder is not null ? true : null,
+            ReminderDateTime = normalizedReminders.Primary,
+            IsReminderOn = normalizedReminders.IsReminderOn ? true : null,
+            AdditionalReminders = normalizedReminders.Additional.Count > 0 ? normalizedReminders.Additional : null,
             Recurrence = nextRecurrence,
             ChecklistItems = nextChecklist,
             MyDayDate = nextMyDayDate,

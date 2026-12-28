@@ -159,7 +159,7 @@ public static partial class SharedCopyProjection
             var v = task.Value;
             if (v.Attachments is { Count: > 0 })
                 droppedAttachmentsCount++;
-            if (v.Recurrence is not null || v.IsReminderOn == true || v.ReminderDateTime is not null)
+            if (v.Recurrence is not null || v.IsReminderOn == true || v.ReminderDateTime is not null || v.AdditionalReminders is { Count: > 0 })
                 droppedRecurrenceCount++;
             if (!string.IsNullOrWhiteSpace(v.MyDayDate))
                 droppedMyDayCount++;

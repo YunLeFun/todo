@@ -63,6 +63,9 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
     public required Brush DueDateForeground { get; init; }
 
     public Visibility ReminderVisibility { get; init; } = Visibility.Collapsed;
+    public string ReminderCountLabel { get; init; } = "";
+    public Visibility ReminderCountVisibility { get; init; } = Visibility.Collapsed;
+    public string ReminderToolTip { get; init; } = "已设置提醒";
     public Visibility RecurrenceVisibility { get; init; } = Visibility.Collapsed;
 
     public string ChecklistLabel { get; init; } = "";
@@ -143,7 +146,13 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
         var myDayVis = inMyDay ? Visibility.Visible : Visibility.Collapsed;
 
         var (dueLabel, dueBrush, dueVis) = FormatDueDate(task.DueDate, today, task.IsCompleted, isDark, muted);
-        var reminderVis = task.IsReminderOn && task.ReminderDateTime is not null ? Visibility.Visible : Visibility.Collapsed;
+        var effectiveReminders = task.EffectiveReminders;
+        var reminderVis = effectiveReminders.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        var reminderCountVis = effectiveReminders.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        var reminderCountLabel = effectiveReminders.Count > 1 ? effectiveReminders.Count.ToString() : "";
+        var reminderToolTip = effectiveReminders.Count > 1
+            ? $"已设置 {effectiveReminders.Count} 个提醒"
+            : "已设置提醒";
         var recurrenceVis = task.Recurrence is not null ? Visibility.Visible : Visibility.Collapsed;
 
         var steps = task.ChecklistItems;
@@ -196,6 +205,9 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
             DueDateVisibility = dueVis,
             DueDateForeground = dueBrush,
             ReminderVisibility = reminderVis,
+            ReminderCountLabel = reminderCountLabel,
+            ReminderCountVisibility = reminderCountVis,
+            ReminderToolTip = reminderToolTip,
             RecurrenceVisibility = recurrenceVis,
             ChecklistLabel = checklistLabel,
             ChecklistVisibility = checklistVis,

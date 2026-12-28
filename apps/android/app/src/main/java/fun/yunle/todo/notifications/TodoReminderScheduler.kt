@@ -12,6 +12,7 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoUiSnapshot
+import `fun`.yunle.todo.data.model.TodoReminderEntry
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import java.time.Instant
 
@@ -43,8 +44,13 @@ class TodoReminderScheduler(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun markDelivered(uid: String, taskId: String, fireMillis: Long) {
-        val key = compositeKey(uid, taskId, fireMillis)
+    fun markDelivered(
+        uid: String,
+        taskId: String,
+        fireMillis: Long,
+        reminderId: String = TodoReminderEntry.PRIMARY_ID,
+    ) {
+        val key = compositeKey(uid, taskId, reminderId, fireMillis)
         synchronized(lock) {
             val delivered = prefs.getStringSet(KEY_DELIVERED_KEYS, emptySet())?.toMutableSet()
                 ?: mutableSetOf()
@@ -59,14 +65,17 @@ class TodoReminderScheduler(private val context: Context) {
         val alarmManager = appContext.getSystemService(AlarmManager::class.java) ?: return
         val notificationManager = appContext.getSystemService(NotificationManager::class.java)
 
-        val activeReminders = LinkedHashMap<String, Pair<TodoTaskItem, Long>>()
+        val activeReminders = LinkedHashMap<Pair<String, String>, Triple<TodoTaskItem, String, Long>>()
         for (task in snapshot.tasks) {
-            if (task.value.isCompleted || !task.value.isReminderOn) continue
-            val fireMillis = TodoDateUtils.parseLocalDateTime(task.value.reminderDateTime)
-                ?.toInstant()
-                ?.toEpochMilli()
-                ?: continue
-            activeReminders[task.id.lowercase()] = task to fireMillis
+            if (task.value.isCompleted) continue
+            val normalizedTaskId = task.id.lowercase()
+            for (rem in task.value.effectiveReminders()) {
+                val fireMillis = TodoDateUtils.parseLocalDateTime(rem.asDateTime())
+                    ?.toInstant()
+                    ?.toEpochMilli()
+                    ?: continue
+                activeReminders[normalizedTaskId to rem.id] = Triple(task, rem.id, fireMillis)
+            }
         }
 
         synchronized(lock) {
@@ -76,18 +85,18 @@ class TodoReminderScheduler(private val context: Context) {
             val validDelivered = mutableSetOf<String>()
             for (deliveredKey in previousDelivered) {
                 val entry = parseCompositeKey(deliveredKey) ?: continue
-                val currentFire = activeReminders[entry.taskId]?.second
+                val currentFire = activeReminders[entry.taskId to entry.reminderId]?.third
                 if (entry.uid == snapshot.activeUid && currentFire == entry.fireMillis) {
                     validDelivered.add(deliveredKey)
                 } else {
-                    notificationManager?.cancel(notificationIdFor(entry.uid, entry.taskId))
+                    notificationManager?.cancel(notificationIdFor(entry.uid, entry.taskId, entry.reminderId))
                 }
             }
 
             val retainedPendingKeys = mutableSetOf<String>()
             for (oldKey in previousKeys) {
                 val entry = parseCompositeKey(oldKey) ?: continue
-                val currentFire = activeReminders[entry.taskId]?.second
+                val currentFire = activeReminders[entry.taskId to entry.reminderId]?.third
                 val stillValid = entry.uid == snapshot.activeUid && currentFire == entry.fireMillis
                 if (stillValid && oldKey !in validDelivered && entry.fireMillis <= nowMillis) {
                     if (retainedPendingKeys.size < MAX_SCHEDULED_REMINDERS) {
@@ -98,33 +107,35 @@ class TodoReminderScheduler(private val context: Context) {
 
             val remainingSlots = (MAX_SCHEDULED_REMINDERS - retainedPendingKeys.size).coerceAtLeast(0)
             val upcoming = activeReminders.values.asSequence()
-                .filter { (task, fireMillis) ->
-                    val key = compositeKey(snapshot.activeUid, task.id, fireMillis)
+                .filter { (task, reminderId, fireMillis) ->
+                    val key = compositeKey(snapshot.activeUid, task.id, reminderId, fireMillis)
                     fireMillis > nowMillis && key !in validDelivered
                 }
-                .sortedBy { it.second }
+                .sortedBy { it.third }
                 .take(remainingSlots)
                 .toList()
 
             val nextScheduledKeys = retainedPendingKeys.toMutableSet()
-            for ((task, fireMillis) in upcoming) {
+            for ((task, reminderId, fireMillis) in upcoming) {
                 val pending = buildFirePendingIntent(
                     uid = snapshot.activeUid,
                     taskId = task.id,
+                    reminderId = reminderId,
                     flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 ) ?: continue
                 scheduleAlarm(alarmManager, fireMillis, pending)
-                nextScheduledKeys.add(compositeKey(snapshot.activeUid, task.id, fireMillis))
+                nextScheduledKeys.add(compositeKey(snapshot.activeUid, task.id, reminderId, fireMillis))
             }
 
             for (oldKey in previousKeys) {
                 val entry = parseCompositeKey(oldKey) ?: continue
-                val currentFire = activeReminders[entry.taskId]?.second
+                val currentFire = activeReminders[entry.taskId to entry.reminderId]?.third
                 val stillValid = entry.uid == snapshot.activeUid && currentFire == entry.fireMillis
                 if (oldKey !in nextScheduledKeys) {
                     val pending = buildFirePendingIntent(
                         uid = entry.uid,
                         taskId = entry.taskId,
+                        reminderId = entry.reminderId,
                         flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
                     )
                     if (pending != null) {
@@ -133,7 +144,7 @@ class TodoReminderScheduler(private val context: Context) {
                     }
                 }
                 if (!stillValid) {
-                    notificationManager?.cancel(notificationIdFor(entry.uid, entry.taskId))
+                    notificationManager?.cancel(notificationIdFor(entry.uid, entry.taskId, entry.reminderId))
                 }
             }
 
@@ -154,6 +165,7 @@ class TodoReminderScheduler(private val context: Context) {
                 val pending = buildFirePendingIntent(
                     uid = entry.uid,
                     taskId = entry.taskId,
+                    reminderId = entry.reminderId,
                     flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
                 )
                 if (pending != null && alarmManager != null) {
@@ -205,16 +217,18 @@ class TodoReminderScheduler(private val context: Context) {
     private fun buildFirePendingIntent(
         uid: String,
         taskId: String,
+        reminderId: String,
         flags: Int,
     ): PendingIntent? {
         val intent = Intent(appContext, TodoReminderReceiver::class.java).apply {
             action = TodoReminderReceiver.ACTION_FIRE_REMINDER
             putExtra(TodoReminderReceiver.EXTRA_UID, uid)
             putExtra(TodoReminderReceiver.EXTRA_TASK_ID, taskId)
+            putExtra(TodoReminderReceiver.EXTRA_REMINDER_ID, reminderId)
         }
         return PendingIntent.getBroadcast(
             appContext,
-            requestCodeFor(uid, taskId),
+            requestCodeFor(uid, taskId, reminderId),
             intent,
             flags,
         )
@@ -227,34 +241,86 @@ class TodoReminderScheduler(private val context: Context) {
         private const val KEY_SCHEDULED_KEYS = "scheduled_keys"
         private const val KEY_DELIVERED_KEYS = "delivered_keys"
 
-        private data class ScheduledReminderEntry(
+        internal data class ScheduledReminderEntry(
             val uid: String,
             val taskId: String,
+            val reminderId: String,
             val fireMillis: Long,
         )
 
-        fun notificationIdFor(uid: String, taskId: String): Int =
-            ("$uid:${taskId.lowercase()}").hashCode()
-
-        private fun requestCodeFor(uid: String, taskId: String): Int =
-            ("alarm:$uid:${taskId.lowercase()}").hashCode()
-
-        private fun compositeKey(uid: String, taskId: String, fireMillis: Long): String =
-            "$uid\u0000${taskId.lowercase()}\u0000$fireMillis"
-
-        private fun parseCompositeKey(key: String): ScheduledReminderEntry? {
-            val parts = key.split('\u0000')
-            if (parts.size != 3) return null
-            val uid = parts[0]
-            val taskId = parts[1]
-            val fireMillis = parts[2].toLongOrNull() ?: return null
-            if (uid.isEmpty() || taskId.isEmpty()) return null
-            return ScheduledReminderEntry(uid = uid, taskId = taskId, fireMillis = fireMillis)
+        private fun normalizeReminderId(reminderId: String?): String {
+            val trimmed = reminderId?.trim().orEmpty()
+            return if (trimmed.isEmpty() || trimmed.equals(TodoReminderEntry.PRIMARY_ID, ignoreCase = true)) {
+                TodoReminderEntry.PRIMARY_ID
+            } else {
+                trimmed
+            }
         }
 
-        fun shouldFireTaskReminder(task: TodoTaskItem?, now: Instant = Instant.now()): Boolean {
-            if (task == null || task.value.isCompleted || !task.value.isReminderOn) return false
-            val fireInstant = TodoDateUtils.parseLocalDateTime(task.value.reminderDateTime)?.toInstant()
+        fun notificationIdFor(
+            uid: String,
+            taskId: String,
+            reminderId: String = TodoReminderEntry.PRIMARY_ID,
+        ): Int {
+            val normalizedRemId = normalizeReminderId(reminderId)
+            return if (normalizedRemId == TodoReminderEntry.PRIMARY_ID) {
+                ("$uid:${taskId.lowercase()}").hashCode()
+            } else {
+                ("$uid:${taskId.lowercase()}:$normalizedRemId").hashCode()
+            }
+        }
+
+        private fun requestCodeFor(
+            uid: String,
+            taskId: String,
+            reminderId: String = TodoReminderEntry.PRIMARY_ID,
+        ): Int {
+            val normalizedRemId = normalizeReminderId(reminderId)
+            return if (normalizedRemId == TodoReminderEntry.PRIMARY_ID) {
+                ("alarm:$uid:${taskId.lowercase()}").hashCode()
+            } else {
+                ("alarm:$uid:${taskId.lowercase()}:$normalizedRemId").hashCode()
+            }
+        }
+
+        internal fun compositeKey(
+            uid: String,
+            taskId: String,
+            reminderId: String,
+            fireMillis: Long,
+        ): String = "$uid\u0000${taskId.lowercase()}\u0000${normalizeReminderId(reminderId)}\u0000$fireMillis"
+
+        internal fun parseCompositeKey(key: String): ScheduledReminderEntry? {
+            val parts = key.split('\u0000')
+            return when (parts.size) {
+                3 -> {
+                    val uid = parts[0]
+                    val taskId = parts[1]
+                    val fireMillis = parts[2].toLongOrNull() ?: return null
+                    if (uid.isEmpty() || taskId.isEmpty()) return null
+                    ScheduledReminderEntry(uid = uid, taskId = taskId, reminderId = TodoReminderEntry.PRIMARY_ID, fireMillis = fireMillis)
+                }
+                4 -> {
+                    val uid = parts[0]
+                    val taskId = parts[1]
+                    val reminderId = normalizeReminderId(parts[2])
+                    val fireMillis = parts[3].toLongOrNull() ?: return null
+                    if (uid.isEmpty() || taskId.isEmpty()) return null
+                    ScheduledReminderEntry(uid = uid, taskId = taskId, reminderId = reminderId, fireMillis = fireMillis)
+                }
+                else -> null
+            }
+        }
+
+        fun shouldFireTaskReminder(
+            task: TodoTaskItem?,
+            reminderId: String = TodoReminderEntry.PRIMARY_ID,
+            now: Instant = Instant.now(),
+        ): Boolean {
+            if (task == null || task.value.isCompleted) return false
+            val targetId = normalizeReminderId(reminderId)
+            val entry = task.value.effectiveReminders().firstOrNull { it.id == targetId } ?: return false
+            val fireInstant = TodoDateUtils.parseLocalDateTime(entry.asDateTime())?.toInstant()
                 ?: return false
             return !fireInstant.isAfter(now.plusSeconds(60))
         }

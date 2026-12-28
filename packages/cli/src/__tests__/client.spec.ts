@@ -1911,4 +1911,91 @@ describe('YunleTodoClient', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('shifts additionalReminders on recurring completion, clears stale extras on update, and rejects on shared tasks', async () => {
+    const parentId = '11111111-1111-4111-8111-111111111199'
+    const sharedListId = '22222222-2222-4222-8222-222222222299'
+    let records: Array<Record<string, unknown>> = [
+      {
+        id: parentId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '吃药',
+          status: 'notStarted',
+          dueDateTime: { dateTime: '2027-01-14T00:00:00.0000000', timeZone: 'UTC' },
+          isReminderOn: true,
+          reminderDateTime: { dateTime: '2027-01-14T12:30:00+08:00', timeZone: 'Asia/Shanghai' },
+          additionalReminders: [
+            { id: 'rem-eve', dateTime: '2027-01-14T18:30:00+08:00', timeZone: 'Asia/Shanghai' },
+          ],
+          recurrence: {
+            pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+            range: { type: 'noEnd', startDate: '2027-01-14' },
+          },
+        },
+        updatedAt: '2027-01-14T00:00:00.000Z',
+        deletedAt: null,
+      },
+    ]
+
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession('at-1', 'user-1'),
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        if (u.endsWith('/v1/todos/export') || u.includes('/v1/todos/sync')) {
+          return new Response(JSON.stringify({ records, cursor: '1', hasMore: false }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        }
+        if (u.endsWith('/v1/todos/mutations')) {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          const saved = {
+            id: body.id,
+            kind: body.kind,
+            version: Number(body.version) + 1,
+            value: body.value,
+            updatedAt: '2027-01-14T04:30:00.000Z',
+            deletedAt: null,
+          }
+          records = records.filter(r => r.id !== saved.id).concat(saved)
+          return new Response(JSON.stringify({ record: saved }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        }
+        return new Response('{}', { status: 404 })
+      },
+    })
+
+    // Completing recurring task shifts primary + additionalReminders preserving IDs
+    const completed = await client.updatePersonalTask(parentId, { status: 'completed' }, { todayKey: '2027-01-14' })
+    expect(completed.nextOccurrence?.value?.reminderDateTime).toEqual({
+      dateTime: '2027-02-14T12:30:00+08:00',
+      timeZone: 'Asia/Shanghai',
+    })
+    expect(completed.nextOccurrence?.value?.additionalReminders).toEqual([
+      { id: 'rem-eve', dateTime: '2027-02-14T18:30:00+08:00', timeZone: 'Asia/Shanghai' },
+    ])
+
+    // Updating from 2 reminders to 1 removes additionalReminders
+    const narrowed = await client.updatePersonalTask(completed.nextOccurrence!.id, {
+      reminderDateTime: { dateTime: '2027-02-14T09:00:00+08:00', timeZone: 'Asia/Shanghai' },
+      additionalReminders: null,
+    })
+    expect(narrowed.record.value?.reminderDateTime).toEqual({
+      dateTime: '2027-02-14T09:00:00+08:00',
+      timeZone: 'Asia/Shanghai',
+    })
+    expect(narrowed.record.value?.additionalReminders).toBeUndefined()
+
+    // Shared task update rejects additionalReminders
+    await expect(client.updateSharedTask(sharedListId, parentId, {
+      additionalReminders: [
+        { id: 'rem-1', dateTime: '2027-02-14T18:30:00Z', timeZone: 'UTC' },
+      ],
+    })).rejects.toMatchObject({ code: 'unsupported_shared_feature' })
+  })
 })

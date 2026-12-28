@@ -3,9 +3,8 @@ import type { TodoTaskItem } from './store'
 import { computed } from 'vue'
 import {
   extractDueDateInput,
-  formatReminderDisplay,
+  formatTaskRemindersDisplay,
   getRecurrenceLabel,
-  isReminderActive,
   readTaskValueTags,
 } from '@/features/sync'
 import { formatDueDateMeta } from './date-utils'
@@ -95,9 +94,7 @@ const dueTextClass = computed(() => {
 const visibleDueMeta = computed(() => (props.showDueBadge ? dueMeta.value : null))
 
 const reminderDisplay = computed(() => {
-  if (!isReminderActive(props.task.value))
-    return null
-  return formatReminderDisplay(props.task.value.reminderDateTime, props.todayKey, props.nowMs, {
+  return formatTaskRemindersDisplay(props.task.value, props.todayKey, props.nowMs, {
     omitDateMatchingDueKey: visibleDueMeta.value ? dueDate.value : null,
   })
 })

@@ -317,6 +317,27 @@ nonisolated enum TodoDateUtils {
         return "\(dayLabel) \(timeStr)"
     }
 
+    static func formatTaskRemindersDisplay(
+        for task: TodoTaskValue,
+        now: Date = Date(),
+        omitDateMatchingDueKey: String? = nil
+    ) -> String? {
+        let reminders = task.effectiveReminders
+        guard !reminders.isEmpty else { return nil }
+        let chosen = reminders.first { entry in
+            guard let date = parseLocalDateTime(entry.asDateTime) else { return false }
+            return date > now
+        } ?? reminders.last!
+        guard let base = formatReminderDisplay(
+            chosen.asDateTime,
+            now: now,
+            omitDateMatchingDueKey: omitDateMatchingDueKey
+        ) else {
+            return nil
+        }
+        return reminders.count > 1 ? "\(base) +\(reminders.count - 1)" : base
+    }
+
     static func nextEveningReminderPreset(
         now: Date = Date(),
         calendar: Calendar? = nil

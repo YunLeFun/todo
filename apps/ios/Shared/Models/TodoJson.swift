@@ -123,8 +123,9 @@ nonisolated enum TodoJson {
         let dueDateTime = parseDateTime(obj["dueDateTime"] as? [String: Any])
         let completedDateTime = parseDateTime(obj["completedDateTime"] as? [String: Any])
         let reminderDateTime = parseDateTime(obj["reminderDateTime"] as? [String: Any])
+        let additionalReminders = parseAdditionalReminders(obj["additionalReminders"] as? [Any])
         let isReminderOn = (obj["isReminderOn"] as? Bool)
-            ?? ((obj["isReminderOn"] as? NSNumber)?.boolValue ?? (reminderDateTime != nil))
+            ?? ((obj["isReminderOn"] as? NSNumber)?.boolValue ?? (reminderDateTime != nil || !additionalReminders.isEmpty))
         let recurrence = parseRecurrence(obj["recurrence"] as? [String: Any])
         let myDayDate = (obj["myDayDate"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -145,6 +146,7 @@ nonisolated enum TodoJson {
             completedDateTime: completedDateTime,
             reminderDateTime: reminderDateTime,
             isReminderOn: isReminderOn,
+            additionalReminders: additionalReminders,
             recurrence: recurrence,
             myDayDate: myDayDate,
             tags: tags,
@@ -207,6 +209,7 @@ nonisolated enum TodoJson {
         noteText: String? = nil,
         reminderDateTime: TodoDateTime? = nil,
         isReminderOn: Bool = false,
+        additionalReminders: [TodoReminderEntry] = [],
         recurrence: TodoRecurrence? = nil,
         myDayDate: String? = nil,
         tags: [String] = [],
@@ -230,9 +233,20 @@ nonisolated enum TodoJson {
         if let trimmedNote = noteText?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedNote.isEmpty {
             obj["body"] = encodeTextBody(trimmedNote)
         }
-        if isReminderOn, let reminderDateTime {
-            obj["isReminderOn"] = true
-            obj["reminderDateTime"] = encodeDateTime(reminderDateTime)
+        if isReminderOn, (reminderDateTime != nil || !additionalReminders.isEmpty) {
+            var inputs: [TodoReminderEntry] = []
+            if let reminderDateTime {
+                inputs.append(TodoReminderEntry(id: TodoReminderEntry.primaryId, dateTime: reminderDateTime.dateTime, timeZone: reminderDateTime.timeZone))
+            }
+            inputs.append(contentsOf: additionalReminders)
+            let normalized = TodoReminderNormalizer.normalize(inputs)
+            if normalized.isReminderOn, let primary = normalized.primary {
+                obj["isReminderOn"] = true
+                obj["reminderDateTime"] = encodeDateTime(primary)
+                if !normalized.additional.isEmpty {
+                    obj["additionalReminders"] = encodeAdditionalReminders(normalized.additional)
+                }
+            }
         }
         if let recurrence, let recObj = jsonObject(from: recurrence.rawJson) {
             obj["recurrence"] = recObj
@@ -272,6 +286,8 @@ nonisolated enum TodoJson {
         noteText: OptionalPatch<String?> = .unchanged,
         reminderDateTime: OptionalPatch<TodoDateTime?> = .unchanged,
         isReminderOn: OptionalPatch<Bool> = .unchanged,
+        additionalReminders: OptionalPatch<[TodoReminderEntry]> = .unchanged,
+        reminders: OptionalPatch<[TodoReminderEntry]> = .unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = .unchanged,
         myDayDate: OptionalPatch<String?> = .unchanged,
         tags: OptionalPatch<[String]> = .unchanged,
@@ -337,27 +353,57 @@ nonisolated enum TodoJson {
             break
         }
 
-        switch reminderDateTime {
-        case .set(let nextReminder):
-            if let nextReminder {
-                obj["reminderDateTime"] = encodeDateTime(nextReminder)
-            } else {
-                obj.removeValue(forKey: "reminderDateTime")
-            }
-        case .unchanged:
-            break
-        }
-
-        switch isReminderOn {
-        case .set(let enabled):
-            if enabled {
+        switch reminders {
+        case .set(let nextList):
+            let normalized = TodoReminderNormalizer.normalize(nextList)
+            if normalized.isReminderOn, let primary = normalized.primary {
                 obj["isReminderOn"] = true
+                obj["reminderDateTime"] = encodeDateTime(primary)
+                if !normalized.additional.isEmpty {
+                    obj["additionalReminders"] = encodeAdditionalReminders(normalized.additional)
+                } else {
+                    obj.removeValue(forKey: "additionalReminders")
+                }
             } else {
                 obj.removeValue(forKey: "isReminderOn")
                 obj.removeValue(forKey: "reminderDateTime")
+                obj.removeValue(forKey: "additionalReminders")
             }
         case .unchanged:
-            break
+            switch reminderDateTime {
+            case .set(let nextReminder):
+                if let nextReminder {
+                    obj["reminderDateTime"] = encodeDateTime(nextReminder)
+                } else {
+                    obj.removeValue(forKey: "reminderDateTime")
+                }
+            case .unchanged:
+                break
+            }
+
+            switch additionalReminders {
+            case .set(let nextAdditional):
+                if !nextAdditional.isEmpty {
+                    obj["additionalReminders"] = encodeAdditionalReminders(nextAdditional)
+                } else {
+                    obj.removeValue(forKey: "additionalReminders")
+                }
+            case .unchanged:
+                break
+            }
+
+            switch isReminderOn {
+            case .set(let enabled):
+                if enabled {
+                    obj["isReminderOn"] = true
+                } else {
+                    obj.removeValue(forKey: "isReminderOn")
+                    obj.removeValue(forKey: "reminderDateTime")
+                    obj.removeValue(forKey: "additionalReminders")
+                }
+            case .unchanged:
+                break
+            }
         }
 
         switch recurrence {
@@ -637,6 +683,44 @@ nonisolated enum TodoJson {
         return TodoRecurrence(pattern: pattern, range: range, rawJson: rawJson)
     }
 
+    private static func parseAdditionalReminders(_ arr: [Any]?) -> [TodoReminderEntry] {
+        guard let arr, !arr.isEmpty else { return [] }
+        var seenIds = Set<String>()
+        var result: [TodoReminderEntry] = []
+        for el in arr {
+            guard let dict = el as? [String: Any],
+                  let rawId = (dict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawId.isEmpty,
+                  rawId.lowercased() != TodoReminderEntry.primaryId,
+                  !seenIds.contains(rawId),
+                  let dt = (dict["dateTime"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !dt.isEmpty
+            else {
+                continue
+            }
+            seenIds.insert(rawId)
+            let tz = (dict["timeZone"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            result.append(TodoReminderEntry(id: rawId, dateTime: dt, timeZone: tz))
+            if result.count >= TodoReminderEntry.maxPerTask - 1 {
+                break
+            }
+        }
+        return result
+    }
+
+    private static func encodeAdditionalReminders(_ entries: [TodoReminderEntry]) -> [[String: Any]] {
+        entries.map { entry in
+            var dict: [String: Any] = [
+                "id": entry.id,
+                "dateTime": entry.dateTime,
+            ]
+            if let tz = entry.timeZone?.trimmingCharacters(in: .whitespacesAndNewlines), !tz.isEmpty {
+                dict["timeZone"] = tz
+            }
+            return dict
+        }
+    }
+
     private static func parseChecklistItems(_ arr: [Any]?) -> [TodoChecklistItem] {
         guard let arr, !arr.isEmpty else { return [] }
         return arr.compactMap { el in
@@ -727,7 +811,7 @@ nonisolated enum TodoJson {
     }
 }
 
-private extension String {
+extension String {
     nonisolated var nonEmpty: String? {
         isEmpty ? nil : self
     }

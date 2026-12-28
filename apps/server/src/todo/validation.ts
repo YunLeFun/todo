@@ -11,6 +11,8 @@ import type {
 import { sha256Hex } from '../crypto.js'
 
 export const MAX_VALUE_JSON_BYTES = 65_536
+export const MAX_ADDITIONAL_REMINDERS = 4
+export const PRIMARY_REMINDER_ID = 'primary'
 export const MAX_MUTATION_BODY_BYTES = 128 * 1024
 export const MAX_IMPORT_RECORDS = 50
 export const MAX_IMPORT_RECORD_BYTES = 60_000
@@ -155,6 +157,60 @@ function validateOptionalPersonalTags(rawValue: Record<string, unknown>): void {
   for (const item of rawValue.tags) {
     if (typeof item !== 'string' || item.includes('\0') || hasUnpairedSurrogate(item))
       throw new MutationValidationError(400, 'invalid_tags', 'tags 元素必须是不含空字符或孤立代理项的字符串')
+  }
+}
+
+function validateOptionalPersonalAdditionalReminders(rawValue: Record<string, unknown>): void {
+  if (!('additionalReminders' in rawValue) || rawValue.additionalReminders === undefined || rawValue.additionalReminders === null)
+    return
+  if (!Array.isArray(rawValue.additionalReminders))
+    throw new MutationValidationError(400, 'invalid_reminders', 'additionalReminders 必须是数组')
+  if (rawValue.additionalReminders.length > MAX_ADDITIONAL_REMINDERS)
+    throw new MutationValidationError(400, 'invalid_reminders', `additionalReminders 最多包含 ${MAX_ADDITIONAL_REMINDERS} 条附加提醒`)
+
+  const seenIds = new Set<string>()
+  for (const item of rawValue.additionalReminders) {
+    if (!isPlainObject(item))
+      throw new MutationValidationError(400, 'invalid_reminders', 'additionalReminders 元素必须是对象')
+
+    const { id, dateTime, timeZone } = item
+    if (
+      typeof id !== 'string'
+      || !id.trim()
+      || codePointLength(id) > 64
+      || id.includes('\0')
+      || hasUnpairedSurrogate(id)
+      || id.trim().toLowerCase() === PRIMARY_REMINDER_ID
+    ) {
+      throw new MutationValidationError(400, 'invalid_reminders', '提醒 id 必须是 1~64 字符的非 primary 合法字符串')
+    }
+    const normalizedId = id.trim()
+    if (seenIds.has(normalizedId))
+      throw new MutationValidationError(400, 'invalid_reminders', `存在重复的提醒 id: ${normalizedId}`)
+    seenIds.add(normalizedId)
+
+    if (
+      typeof dateTime !== 'string'
+      || !dateTime.trim()
+      || codePointLength(dateTime) > 64
+      || dateTime.includes('\0')
+      || hasUnpairedSurrogate(dateTime)
+    ) {
+      throw new MutationValidationError(400, 'invalid_reminders', '提醒 dateTime 必须是 1~64 字符的合法字符串')
+    }
+
+    if (
+      timeZone !== undefined
+      && timeZone !== null
+      && (
+        typeof timeZone !== 'string'
+        || codePointLength(timeZone) > 128
+        || timeZone.includes('\0')
+        || hasUnpairedSurrogate(timeZone)
+      )
+    ) {
+      throw new MutationValidationError(400, 'invalid_reminders', '提醒 timeZone 必须是 128 字符以内的合法字符串')
+    }
   }
 }
 
@@ -321,6 +377,7 @@ function normalizeAndValidateValue(
   if (typeof status !== 'string' || !VALID_STATUSES.has(status))
     throw new MutationValidationError(400, 'invalid_status', '任务状态值无效')
   validateOptionalPersonalTags(rawValue)
+  validateOptionalPersonalAdditionalReminders(rawValue)
 
   const normalized: TodoTaskValue = {
     ...(rawValue as TodoTaskValue),
@@ -578,6 +635,7 @@ export async function validateImportRequest(
       if (typeof rawValue.status !== 'string' || !VALID_STATUSES.has(rawValue.status))
         throw new MutationValidationError(400, 'invalid_import', '导入任务状态值无效')
       validateOptionalPersonalTags(rawValue)
+      validateOptionalPersonalAdditionalReminders(rawValue)
       if (rawValue.listId != null && (typeof rawValue.listId !== 'string' || !UUID_RE.test(rawValue.listId)))
         throw new MutationValidationError(400, 'invalid_import', '导入任务的 listId 必须是有效 UUID')
       const importSortOrder = validateOptionalSortOrder(rawValue)

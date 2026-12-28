@@ -27,6 +27,7 @@ struct TaskDetailSheet: View {
         _ noteText: OptionalPatch<String?>,
         _ reminderDateTime: OptionalPatch<TodoDateTime?>,
         _ isReminderOn: OptionalPatch<Bool>,
+        _ reminders: OptionalPatch<[TodoReminderEntry]>,
         _ recurrence: OptionalPatch<TodoRecurrence?>,
         _ myDayDate: OptionalPatch<String?>,
         _ checklistItems: OptionalPatch<[TodoChecklistItem]>,
@@ -54,6 +55,7 @@ struct TaskDetailSheet: View {
     @State private var selectedDueDate: String?
     @State private var reminderEnabled: Bool
     @State private var reminderDate: Date
+    @State private var reminderEntries: [TodoReminderEntry]
     @State private var selectedRecurrence: TodoRecurrence?
     @State private var tags: [String]
     @State private var newTagText: String = ""
@@ -109,6 +111,7 @@ struct TaskDetailSheet: View {
             _ noteText: OptionalPatch<String?>,
             _ reminderDateTime: OptionalPatch<TodoDateTime?>,
             _ isReminderOn: OptionalPatch<Bool>,
+            _ reminders: OptionalPatch<[TodoReminderEntry]>,
             _ recurrence: OptionalPatch<TodoRecurrence?>,
             _ myDayDate: OptionalPatch<String?>,
             _ checklistItems: OptionalPatch<[TodoChecklistItem]>,
@@ -136,11 +139,13 @@ struct TaskDetailSheet: View {
         _inMyDay = State(initialValue: task.value.isInMyDay())
         _selectedListId = State(initialValue: task.value.listId)
         _selectedDueDate = State(initialValue: task.value.dueDateKey)
-        _reminderEnabled = State(initialValue: task.value.isReminderOn && task.value.reminderDateTime != nil)
-        let parsedReminder = TodoDateUtils.parseLocalDateTime(task.value.reminderDateTime)
+        let initialReminders = task.value.effectiveReminders
+        _reminderEnabled = State(initialValue: !initialReminders.isEmpty)
+        let parsedReminder = initialReminders.first.flatMap { TodoDateUtils.parseLocalDateTime($0.asDateTime) }
             ?? Calendar.current.date(byAdding: .hour, value: 1, to: Date())
             ?? Date()
         _reminderDate = State(initialValue: parsedReminder)
+        _reminderEntries = State(initialValue: initialReminders)
         _selectedRecurrence = State(initialValue: task.value.recurrence)
         _tags = State(initialValue: TodoTagHelper.readTaskTags(task.value.tags))
         let plainNote = TodoJson.extractPlainTextNote(task.value.body)
@@ -398,12 +403,22 @@ struct TaskDetailSheet: View {
                     Toggle(isOn: Binding(
                         get: { reminderEnabled },
                         set: { enabled in
-                            let encoded = enabled ? TodoDateUtils.encodeLocalReminderDateTime(reminderDate) : nil
-                            if commitImmediatePatch(
-                                reminderDateTime: .set(encoded),
-                                isReminderOn: .set(enabled)
-                            ) {
+                            let nextEntries: [TodoReminderEntry]
+                            if enabled {
+                                let encoded = TodoDateUtils.encodeLocalReminderDateTime(reminderDate)
+                                nextEntries = [
+                                    TodoReminderEntry(
+                                        id: TodoReminderEntry.primaryId,
+                                        dateTime: encoded.dateTime,
+                                        timeZone: encoded.timeZone
+                                    ),
+                                ]
+                            } else {
+                                nextEntries = []
+                            }
+                            if commitImmediatePatch(reminders: .set(nextEntries)) {
                                 withAnimation(.snappy) {
+                                    reminderEntries = nextEntries
                                     reminderEnabled = enabled
                                 }
                                 if enabled {
@@ -447,21 +462,41 @@ struct TaskDetailSheet: View {
                         }
                         .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
 
-                        DatePicker(
-                            "提醒时间",
-                            selection: Binding(
-                                get: { reminderDate },
-                                set: { next in
-                                    reminderDate = next
-                                    let encoded = TodoDateUtils.encodeLocalReminderDateTime(next)
-                                    _ = commitImmediatePatch(
-                                        reminderDateTime: .set(encoded),
-                                        isReminderOn: .set(true)
-                                    )
+                        ForEach(Array(reminderEntries.enumerated()), id: \.element.id) { idx, entry in
+                            let entryDate = TodoDateUtils.parseLocalDateTime(entry.asDateTime) ?? reminderDate
+                            HStack(spacing: 8) {
+                                DatePicker(
+                                    idx == 0 ? "提醒时间" : "提醒 \(idx + 1)",
+                                    selection: Binding(
+                                        get: { entryDate },
+                                        set: { next in
+                                            updateReminderEntry(id: entry.id, date: next)
+                                        }
+                                    ),
+                                    displayedComponents: [.date, .hourAndMinute]
+                                )
+                                Button {
+                                    removeReminderEntry(id: entry.id)
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundStyle(.secondary)
                                 }
-                            ),
-                            displayedComponents: [.date, .hourAndMinute]
-                        )
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("删除提醒 \(idx + 1)")
+                            }
+                        }
+
+                        if reminderEntries.count < TodoReminderEntry.maxPerTask {
+                            Button {
+                                addNextReminderEntry()
+                            } label: {
+                                Label(
+                                    "添加提醒（\(reminderEntries.count)/\(TodoReminderEntry.maxPerTask)）",
+                                    systemImage: "plus.circle"
+                                )
+                            }
+                            .accessibilityIdentifier("ios_detail_add_reminder")
+                        }
                     }
 
                     Picker(selection: Binding(
@@ -890,8 +925,10 @@ struct TaskDetailSheet: View {
                 inMyDay = latest.value.isInMyDay()
                 selectedListId = latest.value.listId
                 selectedDueDate = latest.value.dueDateKey
-                reminderEnabled = latest.value.isReminderOn && latest.value.reminderDateTime != nil
-                if let parsed = TodoDateUtils.parseLocalDateTime(latest.value.reminderDateTime) {
+                let latestReminders = latest.value.effectiveReminders
+                reminderEntries = latestReminders
+                reminderEnabled = !latestReminders.isEmpty
+                if let first = latestReminders.first, let parsed = TodoDateUtils.parseLocalDateTime(first.asDateTime) {
                     reminderDate = parsed
                 }
                 selectedRecurrence = latest.value.recurrence
@@ -988,10 +1025,26 @@ struct TaskDetailSheet: View {
             TodoFeedbackEngine.shared.playLightTap()
             let nextDate = dateProvider()
             let encoded = TodoDateUtils.encodeLocalReminderDateTime(nextDate)
-            if commitImmediatePatch(
-                reminderDateTime: .set(encoded),
-                isReminderOn: .set(true)
-            ) {
+            let newEntry = TodoReminderEntry(
+                id: UUID().uuidString.lowercased(),
+                dateTime: encoded.dateTime,
+                timeZone: encoded.timeZone
+            )
+            var nextList = reminderEntries
+            if nextList.count < TodoReminderEntry.maxPerTask {
+                nextList.append(newEntry)
+            } else {
+                nextList[nextList.count - 1] = newEntry
+            }
+            let normalized = TodoReminderNormalizer.normalize(nextList)
+            var rebuilt: [TodoReminderEntry] = []
+            if let primary = normalized.primary {
+                rebuilt.append(TodoReminderEntry(id: TodoReminderEntry.primaryId, dateTime: primary.dateTime, timeZone: primary.timeZone))
+            }
+            rebuilt.append(contentsOf: normalized.additional)
+            if commitImmediatePatch(reminders: .set(rebuilt)) {
+                reminderEntries = rebuilt
+                reminderEnabled = !rebuilt.isEmpty
                 reminderDate = nextDate
             }
         } label: {
@@ -1147,6 +1200,54 @@ struct TaskDetailSheet: View {
         }
     }
 
+    private func addNextReminderEntry() {
+        guard reminderEntries.count < TodoReminderEntry.maxPerTask else { return }
+        let lastDate = reminderEntries.last.flatMap { TodoDateUtils.parseLocalDateTime($0.asDateTime) }
+        let baseDate = (lastDate.map { $0 > Date() ? $0 : Date() } ?? Date()).addingTimeInterval(3600)
+        let encoded = TodoDateUtils.encodeLocalReminderDateTime(baseDate)
+        let nextList = reminderEntries + [
+            TodoReminderEntry(
+                id: UUID().uuidString.lowercased(),
+                dateTime: encoded.dateTime,
+                timeZone: encoded.timeZone
+            ),
+        ]
+        applyNormalizedReminders(nextList)
+    }
+
+    private func updateReminderEntry(id: String, date: Date) {
+        let encoded = TodoDateUtils.encodeLocalReminderDateTime(date)
+        let nextList = reminderEntries.map { entry in
+            entry.id == id
+                ? TodoReminderEntry(id: entry.id, dateTime: encoded.dateTime, timeZone: encoded.timeZone)
+                : entry
+        }
+        applyNormalizedReminders(nextList)
+    }
+
+    private func removeReminderEntry(id: String) {
+        let nextList = reminderEntries.filter { $0.id != id }
+        applyNormalizedReminders(nextList)
+    }
+
+    private func applyNormalizedReminders(_ rawList: [TodoReminderEntry]) {
+        let normalized = TodoReminderNormalizer.normalize(rawList)
+        var rebuilt: [TodoReminderEntry] = []
+        if let primary = normalized.primary {
+            rebuilt.append(TodoReminderEntry(id: TodoReminderEntry.primaryId, dateTime: primary.dateTime, timeZone: primary.timeZone))
+        }
+        rebuilt.append(contentsOf: normalized.additional)
+        if commitImmediatePatch(reminders: .set(rebuilt)) {
+            withAnimation(.snappy) {
+                reminderEntries = rebuilt
+                reminderEnabled = !rebuilt.isEmpty
+                if let first = rebuilt.first, let parsed = TodoDateUtils.parseLocalDateTime(first.asDateTime) {
+                    reminderDate = parsed
+                }
+            }
+        }
+    }
+
     @discardableResult
     private func commitImmediatePatch(
         title: String? = nil,
@@ -1157,6 +1258,7 @@ struct TaskDetailSheet: View {
         noteText: OptionalPatch<String?> = .unchanged,
         reminderDateTime: OptionalPatch<TodoDateTime?> = .unchanged,
         isReminderOn: OptionalPatch<Bool> = .unchanged,
+        reminders: OptionalPatch<[TodoReminderEntry]> = .unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = .unchanged,
         myDayDate: OptionalPatch<String?> = .unchanged,
         checklistItems: OptionalPatch<[TodoChecklistItem]> = .unchanged,
@@ -1174,6 +1276,7 @@ struct TaskDetailSheet: View {
             noteText,
             reminderDateTime,
             isReminderOn,
+            reminders,
             recurrence,
             myDayDate,
             checklistItems,

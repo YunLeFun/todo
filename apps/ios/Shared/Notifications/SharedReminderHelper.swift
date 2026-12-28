@@ -8,8 +8,18 @@ nonisolated enum SharedReminderHelper {
     static let snoozeActionIdentifier = "SNOOZE_15M"
     static let maxScheduledReminders = 60
 
-    static func reminderIdentifier(forTaskId id: String) -> String {
-        "\(identifierPrefix)\(id.lowercased())"
+    static func reminderIdentifier(forTaskId id: String, reminderId: String = TodoReminderEntry.primaryId) -> String {
+        let base = "\(identifierPrefix)\(id.lowercased())"
+        let trimmed = reminderId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.lowercased() == TodoReminderEntry.primaryId {
+            return base
+        }
+        return "\(base)-\(trimmed)"
+    }
+
+    static func identifierMatchesTask(_ identifier: String, taskId: String) -> Bool {
+        let base = "\(identifierPrefix)\(taskId.lowercased())"
+        return identifier == base || identifier.hasPrefix("\(base)-")
     }
 
     static func registerNotificationCategories() {
@@ -43,6 +53,7 @@ nonisolated enum SharedReminderHelper {
     static func makeRequest(
         for task: TodoTaskItem,
         fireDate: Date,
+        reminderId: String = TodoReminderEntry.primaryId,
         uid: String = TodoConfig.readSharedActiveUid()
     ) -> UNNotificationRequest {
         let cal = TodoDateUtils.gregorianCalendar()
@@ -53,13 +64,14 @@ nonisolated enum SharedReminderHelper {
         content.categoryIdentifier = categoryIdentifier
         content.userInfo = [
             "taskId": task.id,
+            "reminderId": reminderId,
             "uid": uid,
         ]
 
         let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: fireDate)
         let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
         return UNNotificationRequest(
-            identifier: reminderIdentifier(forTaskId: task.id),
+            identifier: reminderIdentifier(forTaskId: task.id, reminderId: reminderId),
             content: content,
             trigger: trigger
         )
@@ -81,9 +93,13 @@ nonisolated enum SharedReminderHelper {
                 value: parentValue,
                 updatedAt: result.updatedParent.updatedAt
             )
-            await syncSingleTaskReminder(parentTask, uid: uid, center: center, now: now)
+            await syncTaskReminders(parentTask, uid: uid, center: center, now: now)
         } else {
-            center.removePendingNotificationRequests(withIdentifiers: [reminderIdentifier(forTaskId: parentId)])
+            let pending = await center.pendingNotificationRequests()
+            let ids = pending.map(\.identifier).filter { identifierMatchesTask($0, taskId: parentId) }
+            if !ids.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: ids)
+            }
         }
 
         if let successor = result.spawnedSuccessor,
@@ -96,36 +112,40 @@ nonisolated enum SharedReminderHelper {
                 value: childValue,
                 updatedAt: successor.updatedAt
             )
-            await syncSingleTaskReminder(childTask, uid: uid, center: center, now: now)
+            await syncTaskReminders(childTask, uid: uid, center: center, now: now)
         }
     }
 
-    private static func syncSingleTaskReminder(
+    private static func syncTaskReminders(
         _ task: TodoTaskItem,
         uid: String,
         center: UNUserNotificationCenter,
         now: Date
     ) async {
-        let identifier = reminderIdentifier(forTaskId: task.id)
-        center.removePendingNotificationRequests(withIdentifiers: [identifier])
-        guard !task.value.isCompleted,
-              task.value.isReminderOn,
-              let fireDate = TodoDateUtils.parseLocalDateTime(task.value.reminderDateTime),
-              fireDate > now
-        else {
-            return
+        let pendingBefore = await center.pendingNotificationRequests()
+        let oldIds = pendingBefore.map(\.identifier).filter { identifierMatchesTask($0, taskId: task.id) }
+        if !oldIds.isEmpty {
+            center.removePendingNotificationRequests(withIdentifiers: oldIds)
         }
+        guard !task.value.isCompleted else { return }
+        let futureReminders: [(id: String, date: Date)] = task.value.effectiveReminders.compactMap { entry in
+            guard let fireDate = TodoDateUtils.parseLocalDateTime(entry.asDateTime), fireDate > now else {
+                return nil
+            }
+            return (entry.id, fireDate)
+        }.sorted { $0.date < $1.date }
+        guard !futureReminders.isEmpty else { return }
+
         let settings = await center.notificationSettings()
-        guard isNotificationAuthorized(settings.authorizationStatus) else {
-            return
-        }
+        guard isNotificationAuthorized(settings.authorizationStatus) else { return }
         let pending = await center.pendingNotificationRequests()
-        guard TodoConfig.readSharedActiveUidStrict() == uid else {
-            return
+        guard TodoConfig.readSharedActiveUidStrict() == uid else { return }
+        var activeCount = pending.filter { $0.identifier.hasPrefix(identifierPrefix) }.count
+        for rem in futureReminders {
+            guard activeCount < maxScheduledReminders else { break }
+            let request = makeRequest(for: task, fireDate: rem.date, reminderId: rem.id, uid: uid)
+            try? await center.add(request)
+            activeCount += 1
         }
-        let activeCount = pending.filter { $0.identifier.hasPrefix(identifierPrefix) }.count
-        guard activeCount < maxScheduledReminders else { return }
-        let request = makeRequest(for: task, fireDate: fireDate, uid: uid)
-        try? await center.add(request)
     }
 }

@@ -22,6 +22,7 @@ import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.data.model.TodoRecord
 import `fun`.yunle.todo.data.model.TodoRecordKind
 import `fun`.yunle.todo.data.model.TodoRecurrence
+import `fun`.yunle.todo.data.model.TodoReminderEntry
 import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.data.sync.SubjectMismatchException
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
+import java.time.ZonedDateTime
 import java.util.UUID
 
 data class TodoUiSnapshot(
@@ -933,6 +935,8 @@ class TodoRepository(
         dueDateKey: OptionalPatch<String?> = OptionalPatch.Unchanged,
         reminderDateTime: OptionalPatch<TodoDateTime?> = OptionalPatch.Unchanged,
         isReminderOn: OptionalPatch<Boolean> = OptionalPatch.Unchanged,
+        additionalReminders: OptionalPatch<List<TodoReminderEntry>> = OptionalPatch.Unchanged,
+        reminders: OptionalPatch<List<TodoReminderEntry>> = OptionalPatch.Unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = OptionalPatch.Unchanged,
         myDayDate: OptionalPatch<String?> = OptionalPatch.Unchanged,
         tags: OptionalPatch<List<String>> = OptionalPatch.Unchanged,
@@ -966,6 +970,8 @@ class TodoRepository(
                     dueDateKey = dueDateKey,
                     reminderDateTime = reminderDateTime,
                     isReminderOn = isReminderOn,
+                    additionalReminders = additionalReminders,
+                    reminders = reminders,
                     recurrence = recurrence,
                     myDayDate = myDayDate,
                     tags = tags,
@@ -983,6 +989,37 @@ class TodoRepository(
         }
         notifyMutated()
         return record.toTaskItemOrNull()
+    }
+
+    fun snoozeTaskReminder(
+        taskId: String,
+        reminderId: String = TodoReminderEntry.PRIMARY_ID,
+        snoozeUntil: ZonedDateTime,
+    ): TodoTaskItem? {
+        val existing = getTask(taskId) ?: return null
+        val snoozed = TodoDateUtils.encodeLocalReminderDateTime(snoozeUntil)
+        val current = existing.value.effectiveReminders()
+        var replaced = false
+        val nextList = current.map { entry ->
+            if (entry.id == reminderId) {
+                replaced = true
+                TodoReminderEntry(id = entry.id, dateTime = snoozed.dateTime, timeZone = snoozed.timeZone)
+            } else {
+                entry
+            }
+        }.toMutableList()
+        if (!replaced) {
+            val newId = if (reminderId.isBlank() || reminderId.equals(TodoReminderEntry.PRIMARY_ID, ignoreCase = true)) {
+                TodoReminderEntry.PRIMARY_ID
+            } else {
+                reminderId
+            }
+            nextList.add(TodoReminderEntry(id = newId, dateTime = snoozed.dateTime, timeZone = snoozed.timeZone))
+        }
+        return updateTask(
+            taskId = taskId,
+            reminders = OptionalPatch.Set(nextList),
+        )
     }
 
     fun reorderTasks(

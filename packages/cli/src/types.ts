@@ -78,6 +78,12 @@ export interface TodoRecurrence {
   [key: string]: unknown
 }
 
+export interface TodoReminderEntry {
+  id: string
+  dateTime: string
+  timeZone?: string
+}
+
 export interface PersonalTaskValue {
   title: string
   status: TodoStatus
@@ -90,6 +96,7 @@ export interface PersonalTaskValue {
   startDateTime?: SharedTaskDueDateTime
   reminderDateTime?: SharedTaskDueDateTime
   isReminderOn?: boolean
+  additionalReminders?: TodoReminderEntry[]
   myDayDate?: string
   tags?: string[]
   recurrence?: TodoRecurrence | Record<string, unknown>
@@ -382,6 +389,7 @@ export interface SafeTaskUpdateSpec {
   noteReplace?: string
   dueDateTime?: SharedTaskDueDateTime | null
   reminderDateTime?: SharedTaskDueDateTime | null
+  additionalReminders?: TodoReminderEntry[] | null
   recurrence?: TodoRecurrence | null
   addLinks?: SafeLinkInput[]
   addTags?: string[]
@@ -494,6 +502,7 @@ export interface UnifiedTaskPresentation {
   isReminderOn?: boolean
   reminderDateTime?: string
   reminderTimeZone?: string
+  additionalReminders?: TodoReminderEntry[]
   recurrence?: TodoRecurrence | Record<string, unknown>
   recurrenceLabel?: string
   bodyContent?: string

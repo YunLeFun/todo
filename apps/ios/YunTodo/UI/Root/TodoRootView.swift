@@ -283,7 +283,7 @@ struct TodoRootView: View {
                     guard repo.activeUid == sheetUid else { return false }
                     return await container.deleteTaskAttachment(taskId: taskId, attachmentId: attachmentId)
                 },
-                onSave: { taskId, title, completed, important, listId, dueDateKey, noteText, reminderDateTime, isReminderOn, recurrence, myDayDate, checklistItems, checklistChanges, tags in
+                onSave: { taskId, title, completed, important, listId, dueDateKey, noteText, reminderDateTime, isReminderOn, reminders, recurrence, myDayDate, checklistItems, checklistChanges, tags in
                     guard repo.activeUid == sheetUid else {
                         return "账号已切换，已取消保存以免写入错误账号"
                     }
@@ -297,6 +297,7 @@ struct TodoRootView: View {
                         noteText: noteText,
                         reminderDateTime: reminderDateTime,
                         isReminderOn: isReminderOn,
+                        reminders: reminders,
                         recurrence: recurrence,
                         myDayDate: myDayDate,
                         tags: tags,
@@ -310,6 +311,7 @@ struct TodoRootView: View {
                     }
                     if case .set = dueDateKey { offerCalendar(saved) }
                     if case .set = reminderDateTime { offerCalendar(saved) }
+                    if case .set = reminders { offerCalendar(saved) }
                     return nil
                 },
                 onDelete: { taskId in

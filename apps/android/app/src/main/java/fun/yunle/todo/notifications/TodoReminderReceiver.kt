@@ -11,7 +11,7 @@ import `fun`.yunle.todo.R
 import `fun`.yunle.todo.TodoApplication
 import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.data.TodoDateUtils
-import `fun`.yunle.todo.data.model.OptionalPatch
+import `fun`.yunle.todo.data.model.TodoReminderEntry
 import java.time.ZonedDateTime
 
 class TodoReminderReceiver : BroadcastReceiver() {
@@ -20,15 +20,17 @@ class TodoReminderReceiver : BroadcastReceiver() {
         val app = context.applicationContext as? TodoApplication ?: return
         val uid = intent.getStringExtra(EXTRA_UID)?.takeIf { it.isNotBlank() } ?: return
         val taskId = intent.getStringExtra(EXTRA_TASK_ID)?.takeIf { it.isNotBlank() }?.lowercase() ?: return
+        val reminderId = intent.getStringExtra(EXTRA_REMINDER_ID)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: TodoReminderEntry.PRIMARY_ID
 
         if (uid != app.repository.activeUid) {
             return
         }
 
         when (action) {
-            ACTION_FIRE_REMINDER -> handleFireReminder(context, app, uid, taskId)
-            ACTION_COMPLETE_TASK -> handleCompleteTask(context, app, uid, taskId)
-            ACTION_SNOOZE_TASK -> handleSnoozeTask(context, app, uid, taskId)
+            ACTION_FIRE_REMINDER -> handleFireReminder(context, app, uid, taskId, reminderId)
+            ACTION_COMPLETE_TASK -> handleCompleteTask(context, app, uid, taskId, reminderId)
+            ACTION_SNOOZE_TASK -> handleSnoozeTask(context, app, uid, taskId, reminderId)
         }
     }
 
@@ -37,6 +39,7 @@ class TodoReminderReceiver : BroadcastReceiver() {
         app: TodoApplication,
         uid: String,
         taskId: String,
+        reminderId: String,
     ) {
         val scheduler = app.reminderScheduler
         scheduler.ensureNotificationChannel()
@@ -45,11 +48,12 @@ class TodoReminderReceiver : BroadcastReceiver() {
         }
 
         val task = app.repository.getTask(taskId)
-        if (!TodoReminderScheduler.shouldFireTaskReminder(task)) {
+        if (!TodoReminderScheduler.shouldFireTaskReminder(task, reminderId)) {
             scheduler.reconcile(app.repository.snapshot.value)
             return
         }
         val safeTask = task ?: return
+        val matchedEntry = safeTask.value.effectiveReminders().firstOrNull { it.id == reminderId } ?: return
 
         val listTitle = app.repository.snapshot.value.listTitleById(safeTask.value.listId)
         val dueLabel = TodoDateUtils.formatDueDisplay(safeTask.value.dueDateKey)?.label
@@ -58,13 +62,13 @@ class TodoReminderReceiver : BroadcastReceiver() {
         }
 
         val openIntent = Intent(context, MainActivity::class.java).apply {
-            this.action = "fun.yunle.todo.action.OPEN_REMINDER.$taskId"
+            this.action = "fun.yunle.todo.action.OPEN_REMINDER.$taskId.$reminderId"
             putExtra(MainActivity.EXTRA_TASK_ID, taskId)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val openPendingIntent = PendingIntent.getActivity(
             context,
-            ("open:$uid:$taskId").hashCode(),
+            ("open:$uid:$taskId:$reminderId").hashCode(),
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -73,10 +77,11 @@ class TodoReminderReceiver : BroadcastReceiver() {
             this.action = ACTION_COMPLETE_TASK
             putExtra(EXTRA_UID, uid)
             putExtra(EXTRA_TASK_ID, taskId)
+            putExtra(EXTRA_REMINDER_ID, reminderId)
         }
         val completePendingIntent = PendingIntent.getBroadcast(
             context,
-            ("complete:$uid:$taskId").hashCode(),
+            ("complete:$uid:$taskId:$reminderId").hashCode(),
             completeIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -85,10 +90,11 @@ class TodoReminderReceiver : BroadcastReceiver() {
             this.action = ACTION_SNOOZE_TASK
             putExtra(EXTRA_UID, uid)
             putExtra(EXTRA_TASK_ID, taskId)
+            putExtra(EXTRA_REMINDER_ID, reminderId)
         }
         val snoozePendingIntent = PendingIntent.getBroadcast(
             context,
-            ("snooze:$uid:$taskId").hashCode(),
+            ("snooze:$uid:$taskId:$reminderId").hashCode(),
             snoozeIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -106,12 +112,12 @@ class TodoReminderReceiver : BroadcastReceiver() {
             .build()
 
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        manager.notify(TodoReminderScheduler.notificationIdFor(uid, taskId), notification)
-        val fireMillis = TodoDateUtils.parseLocalDateTime(safeTask.value.reminderDateTime)
+        manager.notify(TodoReminderScheduler.notificationIdFor(uid, taskId, reminderId), notification)
+        val fireMillis = TodoDateUtils.parseLocalDateTime(matchedEntry.asDateTime())
             ?.toInstant()
             ?.toEpochMilli()
         if (fireMillis != null) {
-            scheduler.markDelivered(uid, taskId, fireMillis)
+            scheduler.markDelivered(uid, taskId, fireMillis, reminderId)
         }
         scheduler.reconcile(app.repository.snapshot.value)
     }
@@ -121,9 +127,10 @@ class TodoReminderReceiver : BroadcastReceiver() {
         app: TodoApplication,
         uid: String,
         taskId: String,
+        reminderId: String,
     ) {
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager?.cancel(TodoReminderScheduler.notificationIdFor(uid, taskId))
+        manager?.cancel(TodoReminderScheduler.notificationIdFor(uid, taskId, reminderId))
         app.repository.completeTaskFromWidget(taskId = taskId, expectedUid = uid)
         app.reminderScheduler.reconcile(app.repository.snapshot.value)
         if (app.authManager.snapshot.value.status == AuthStatus.AUTHENTICATED) {
@@ -136,14 +143,14 @@ class TodoReminderReceiver : BroadcastReceiver() {
         app: TodoApplication,
         uid: String,
         taskId: String,
+        reminderId: String,
     ) {
         val manager = context.getSystemService(NotificationManager::class.java)
-        manager?.cancel(TodoReminderScheduler.notificationIdFor(uid, taskId))
-        val snoozedAt = TodoDateUtils.encodeLocalReminderDateTime(ZonedDateTime.now().plusMinutes(15))
-        app.repository.updateTask(
+        manager?.cancel(TodoReminderScheduler.notificationIdFor(uid, taskId, reminderId))
+        app.repository.snoozeTaskReminder(
             taskId = taskId,
-            reminderDateTime = OptionalPatch.Set(snoozedAt),
-            isReminderOn = OptionalPatch.Set(true),
+            reminderId = reminderId,
+            snoozeUntil = ZonedDateTime.now().plusMinutes(15),
         )
         app.reminderScheduler.reconcile(app.repository.snapshot.value)
         if (app.authManager.snapshot.value.status == AuthStatus.AUTHENTICATED) {
@@ -157,6 +164,7 @@ class TodoReminderReceiver : BroadcastReceiver() {
         const val ACTION_SNOOZE_TASK = "fun.yunle.todo.action.SNOOZE_REMINDER_TASK"
         const val EXTRA_UID = "extra_uid"
         const val EXTRA_TASK_ID = "extra_task_id"
+        const val EXTRA_REMINDER_ID = "extra_reminder_id"
     }
 }
 

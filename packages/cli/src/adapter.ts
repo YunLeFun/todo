@@ -14,6 +14,7 @@ import type {
   TaskQueryFilter,
   TaskSortField,
   TodoRecurrence,
+  TodoReminderEntry,
   TodoStatus,
   UnifiedTaskPresentation,
 } from './types.js'
@@ -30,8 +31,11 @@ import {
 import { extractPlainTextNote } from './copy-projection.js'
 import {
   formatRecurrenceLabel,
+  getEffectiveReminders,
+  normalizeTaskReminders,
   parseDueDateInput,
   parseReminderDate,
+  PRIMARY_REMINDER_ID,
 } from './schedule.js'
 import { YunleTodoError } from './types.js'
 import {
@@ -72,6 +76,7 @@ export interface AddTaskCommandInput {
   due?: string
   dueDateTime?: SharedTaskDueDateTime
   reminderDateTime?: SharedTaskDueDateTime
+  additionalReminders?: TodoReminderEntry[]
   recurrence?: TodoRecurrence
   myDayDate?: string
   assignMeUid?: string
@@ -172,7 +177,11 @@ export function toPersonalPresentation(task: PersonalTaskRecord, listTitle?: str
     ? extractPlainTextNote(v.body)
     : undefined
   const attachments = parsePersonalTaskAttachments(v?.attachments)
-  const reminderActive = Boolean(v?.reminderDateTime?.dateTime && v.isReminderOn !== false)
+  const effectiveReminders = v
+    ? getEffectiveReminders(v)
+    : []
+  const primaryReminder = effectiveReminders[0]
+  const additionalReminders = effectiveReminders.slice(1)
   const recurrenceLabel = v?.recurrence
     ? formatRecurrenceLabel(v.recurrence)
     : undefined
@@ -215,12 +224,15 @@ export function toPersonalPresentation(task: PersonalTaskRecord, listTitle?: str
     ...(task.updatedAt
       ? { updatedAt: task.updatedAt }
       : {}),
-    ...(reminderActive && v?.reminderDateTime?.dateTime
+    ...(primaryReminder
       ? {
           isReminderOn: true,
-          reminderDateTime: v.reminderDateTime.dateTime,
-          ...(v.reminderDateTime.timeZone
-            ? { reminderTimeZone: v.reminderDateTime.timeZone }
+          reminderDateTime: primaryReminder.dateTime,
+          ...(primaryReminder.timeZone
+            ? { reminderTimeZone: primaryReminder.timeZone }
+            : {}),
+          ...(additionalReminders.length > 0
+            ? { additionalReminders }
             : {}),
         }
       : {}),
@@ -802,6 +814,14 @@ export function formatUnifiedTaskDetail(task: UnifiedTaskPresentation): string {
       ? ` (${task.reminderTimeZone})`
       : ''
     lines.push(`提醒: ${task.reminderDateTime}${tzSuffix}`)
+    if (task.additionalReminders?.length) {
+      for (const extra of task.additionalReminders) {
+        const extraTz = extra.timeZone
+          ? ` (${extra.timeZone})`
+          : ''
+        lines.push(`附加提醒: ${extra.dateTime}${extraTz}`)
+      }
+    }
   }
   if (task.recurrenceLabel)
     lines.push(`重复: ${task.recurrenceLabel}`)
@@ -952,6 +972,21 @@ export function createPersonalTaskAdapter(
           isChecked: false,
         }
       })
+      const normalizedReminders = (input.reminderDateTime || input.additionalReminders?.length)
+        ? normalizeTaskReminders(
+            [
+              ...(input.reminderDateTime
+                ? [
+                    { id: PRIMARY_REMINDER_ID, ...input.reminderDateTime },
+                  ]
+                : []),
+              ...(input.additionalReminders ?? []),
+            ],
+            input.mutationId
+              ? { deterministicSeed: input.mutationId }
+              : undefined,
+          )
+        : undefined
       const value: PersonalTaskValue = {
         title: input.title,
         status: 'notStarted',
@@ -973,10 +1008,13 @@ export function createPersonalTaskAdapter(
                 dueDateTime: parseDueDateInput(input.due),
               }
             : {}),
-        ...(input.reminderDateTime
+        ...(normalizedReminders?.isReminderOn && normalizedReminders.reminderDateTime
           ? {
               isReminderOn: true,
-              reminderDateTime: { ...input.reminderDateTime },
+              reminderDateTime: normalizedReminders.reminderDateTime,
+              ...(normalizedReminders.additionalReminders?.length
+                ? { additionalReminders: normalizedReminders.additionalReminders }
+                : {}),
             }
           : {}),
         ...(input.recurrence
@@ -1259,7 +1297,7 @@ export function createSharedTaskAdapter(
     async addTask(input) {
       if (input.myDayDate !== undefined)
         throw new YunleTodoError(400, 'invalid_args', '共享待办不支持「我的一天」字段')
-      if (input.reminderDateTime || input.recurrence) {
+      if (input.reminderDateTime || input.additionalReminders?.length || input.recurrence) {
         throw new YunleTodoError(
           400,
           'unsupported_shared_feature',
@@ -1341,6 +1379,7 @@ export function createSharedTaskAdapter(
         throw new YunleTodoError(400, 'invalid_args', '共享待办不支持「我的一天」字段')
       if (
         spec.reminderDateTime !== undefined
+        || spec.additionalReminders !== undefined
         || spec.recurrence !== undefined
         || options?.buildRecurrence
       ) {

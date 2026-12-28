@@ -661,13 +661,16 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                 }
 
                 if let nextId = chosenId {
-                    let shiftedReminder = parsed.isReminderOn
-                        ? TodoRecurrenceEngine.shiftedReminderDateTime(
-                            from: parsed.reminderDateTime,
+                    let shiftedEntries: [TodoReminderEntry] = parsed.effectiveReminders.compactMap { entry in
+                        guard let shifted = TodoRecurrenceEngine.shiftedReminderDateTime(
+                            from: entry.asDateTime,
                             oldDueKey: parsed.dueDateKey,
                             nextDueKey: nextOcc.dueDateKey
-                        )
-                        : nil
+                        ) else {
+                            return nil
+                        }
+                        return TodoReminderEntry(id: entry.id, dateTime: shifted.dateTime, timeZone: shifted.timeZone)
+                    }
                     let uncheckedSteps = parsed.checklistItems.map { item in
                         TodoChecklistItem(
                             id: UUID().uuidString.lowercased(),
@@ -679,8 +682,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                         existingRawJson: valueJson,
                         status: .notStarted,
                         dueDateKey: .set(nextOcc.dueDateKey),
-                        reminderDateTime: .set(shiftedReminder),
-                        isReminderOn: .set(parsed.isReminderOn && shiftedReminder != nil),
+                        reminders: .set(shiftedEntries),
                         recurrence: .set(nextOcc.nextRecurrence),
                         myDayDate: .set(nil),
                         checklistItems: .set(uncheckedSteps),

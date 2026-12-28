@@ -1,9 +1,9 @@
 import type { TodoDateTime, TodoTaskValue } from './types'
-import { isReminderActive, parseReminderDate } from './reminder'
+import { getEffectiveReminders, isReminderActive, parseReminderDate } from './reminder'
 
 export interface ReminderTaskEntry {
   id: string
-  value: Pick<TodoTaskValue, 'title' | 'status' | 'isReminderOn' | 'reminderDateTime'>
+  value: Pick<TodoTaskValue, 'title' | 'status' | 'isReminderOn' | 'reminderDateTime' | 'additionalReminders'>
 }
 
 export type BrowserNotificationPermission = NotificationPermission | 'unsupported'
@@ -138,8 +138,11 @@ export function createReminderScheduler(options: {
           continue
         if (candidate.value.status === 'completed' || !isReminderActive(candidate.value))
           return null
-        if (buildReminderOccurrenceKey(candidate.id, candidate.value.reminderDateTime) === occKey)
-          return candidate
+        for (const rem of getEffectiveReminders(candidate.value)) {
+          if (buildReminderOccurrenceKey(candidate.id, rem) === occKey)
+            return candidate
+        }
+        return null
       }
       return null
     }
@@ -196,36 +199,39 @@ export function createReminderScheduler(options: {
     const expectedScope = getScopeKey()
 
     for (const task of latestTasks) {
-      if (task.value.status === 'completed' || !isReminderActive(task.value))
+      if (task.value.status === 'completed')
         continue
-      const fireDate = parseReminderDate(task.value.reminderDateTime)
-      if (!fireDate)
-        continue
-      const occKey = buildReminderOccurrenceKey(task.id, task.value.reminderDateTime)
-      if (!occKey)
-        continue
-      const storageKey = `${expectedScope}|${occKey}`
-      if (firedKeys.has(storageKey) || claimingKeys.has(storageKey))
-        continue
-      if (isAlreadyFiredInStorage(storageKey, nowMs)) {
-        firedKeys.add(storageKey)
-        continue
-      }
-      stillActiveKeys.add(occKey)
+      const reminders = getEffectiveReminders(task.value)
+      for (const rem of reminders) {
+        const fireDate = parseReminderDate(rem)
+        if (!fireDate)
+          continue
+        const occKey = buildReminderOccurrenceKey(task.id, rem)
+        if (!occKey)
+          continue
+        const storageKey = `${expectedScope}|${occKey}`
+        if (firedKeys.has(storageKey) || claimingKeys.has(storageKey))
+          continue
+        if (isAlreadyFiredInStorage(storageKey, nowMs)) {
+          firedKeys.add(storageKey)
+          continue
+        }
+        stillActiveKeys.add(occKey)
 
-      const deltaMs = fireDate.getTime() - nowMs
-      if (deltaMs <= 0 && (deltaMs >= -FIRE_GRACE_WINDOW_MS || armedKeys.has(occKey))) {
-        dueNow.push({
-          task,
-          occKey,
-          expectedScope,
-          storageKey,
-        })
-      }
-      else if (deltaMs > 0) {
-        armedKeys.add(occKey)
-        if (soonestDelayMs === null || deltaMs < soonestDelayMs)
-          soonestDelayMs = deltaMs
+        const deltaMs = fireDate.getTime() - nowMs
+        if (deltaMs <= 0 && (deltaMs >= -FIRE_GRACE_WINDOW_MS || armedKeys.has(occKey))) {
+          dueNow.push({
+            task,
+            occKey,
+            expectedScope,
+            storageKey,
+          })
+        }
+        else if (deltaMs > 0) {
+          armedKeys.add(occKey)
+          if (soonestDelayMs === null || deltaMs < soonestDelayMs)
+            soonestDelayMs = deltaMs
+        }
       }
     }
 

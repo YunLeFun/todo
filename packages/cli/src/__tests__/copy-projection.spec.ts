@@ -129,4 +129,24 @@ describe('copy-projection', () => {
       b.projectedTasks.map(t => [t.taskId, t.mutationId]),
     )
   })
+
+  it('counts additionalReminders-only tasks under remindersStripped', () => {
+    const res = projectPersonalTasksForSharedCopy([
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        kind: 'task',
+        version: 1,
+        updatedAt: '2026-12-28T00:00:00.000Z',
+        deletedAt: null,
+        value: {
+          title: '仅附加提醒',
+          status: 'notStarted',
+          additionalReminders: [
+            { id: 'rem-1', dateTime: '2027-01-14T18:30:00+08:00', timeZone: 'Asia/Shanghai' },
+          ],
+        },
+      },
+    ])
+    expect(res.omittedSummary.remindersStripped).toBe(1)
+  })
 })

@@ -7,12 +7,15 @@ import {
   deterministicNextTaskId,
   extractDateKey,
   formatRecurrenceLabel,
+  getEffectiveReminders,
   isValidDateKey,
+  normalizeTaskReminders,
   parseCliRecurrenceOptions,
   parseDueDateInput,
   parseMyDayInput,
   parseReminderInput,
   shiftReminderDateTime,
+  shiftTaskReminders,
 } from '../schedule.js'
 
 describe('schedule parsing & formatting', () => {
@@ -411,5 +414,72 @@ describe('schedule parsing & formatting', () => {
       }),
       { anchorDateKey: '2027-03-01' },
     )).toThrowError(/不能早于截止日期/)
+  })
+
+  it('normalizes, deduplicates, caps, and shifts multi-reminders while preserving additional IDs', () => {
+    const single = normalizeTaskReminders([
+      { dateTime: '2027-01-14T12:30:00+08:00', timeZone: 'Asia/Shanghai' },
+    ])
+    expect(single.isReminderOn).toBe(true)
+    expect(single.reminderDateTime).toEqual({
+      dateTime: '2027-01-14T12:30:00+08:00',
+      timeZone: 'Asia/Shanghai',
+    })
+    expect(single.additionalReminders).toBeUndefined()
+
+    const normalized = normalizeTaskReminders([
+      { dateTime: '2027-01-14T18:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      { dateTime: '2027-01-14T12:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      { dateTime: '2027-01-14T10:30:00Z', timeZone: 'UTC' }, // duplicate instant of 18:30+08:00
+      { dateTime: '2027-01-14T08:00:00+08:00', timeZone: 'Asia/Shanghai' },
+      { dateTime: '2027-01-14T09:00:00+08:00', timeZone: 'Asia/Shanghai' },
+      { dateTime: '2027-01-14T10:00:00+08:00', timeZone: 'Asia/Shanghai' },
+      { dateTime: '2027-01-14T20:00:00+08:00', timeZone: 'Asia/Shanghai' },
+    ], { deterministicSeed: 'seed-1' })
+
+    expect(normalized.reminderDateTime?.dateTime).toBe('2027-01-14T08:00:00+08:00')
+    expect(normalized.additionalReminders).toHaveLength(4)
+    expect(normalized.additionalReminders?.map(r => r.dateTime)).toEqual([
+      '2027-01-14T09:00:00+08:00',
+      '2027-01-14T10:00:00+08:00',
+      '2027-01-14T12:30:00+08:00',
+      '2027-01-14T18:30:00+08:00',
+    ])
+
+    const repeatNorm = normalizeTaskReminders([
+      { dateTime: '2027-01-14T18:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      { dateTime: '2027-01-14T12:30:00+08:00', timeZone: 'Asia/Shanghai' },
+    ], { deterministicSeed: 'seed-1' })
+    const repeatNorm2 = normalizeTaskReminders([
+      { dateTime: '2027-01-14T18:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      { dateTime: '2027-01-14T12:30:00+08:00', timeZone: 'Asia/Shanghai' },
+    ], { deterministicSeed: 'seed-1' })
+    expect(repeatNorm.additionalReminders).toEqual(repeatNorm2.additionalReminders)
+
+    const effective = getEffectiveReminders({
+      isReminderOn: true,
+      reminderDateTime: { dateTime: '2027-01-14T12:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      additionalReminders: [
+        { id: 'rem-eve', dateTime: '2027-01-14T18:30:00+08:00', timeZone: 'Asia/Shanghai' },
+        { id: 'primary', dateTime: '2027-01-14T20:00:00+08:00', timeZone: 'Asia/Shanghai' },
+      ],
+    })
+    expect(effective).toHaveLength(3)
+    expect(effective[0].id).toBe('primary')
+    expect(effective[1].id).toBe('rem-eve')
+    expect(effective[2].id).not.toBe('primary')
+
+    const shifted = shiftTaskReminders({
+      isReminderOn: true,
+      reminderDateTime: { dateTime: '2027-01-14T12:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      additionalReminders: [
+        { id: 'rem-eve', dateTime: '2027-01-14T18:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      ],
+    }, '2027-01-14', '2027-02-14')
+    expect(shifted.isReminderOn).toBe(true)
+    expect(shifted.reminderDateTime?.dateTime).toBe('2027-02-14T12:30:00+08:00')
+    expect(shifted.additionalReminders).toEqual([
+      { id: 'rem-eve', dateTime: '2027-02-14T18:30:00+08:00', timeZone: 'Asia/Shanghai' },
+    ])
   })
 })

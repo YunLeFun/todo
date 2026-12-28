@@ -12,6 +12,7 @@ import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoRecord
 import `fun`.yunle.todo.data.model.TodoRecordKind
 import `fun`.yunle.todo.data.model.TodoRecurrenceEngine
+import `fun`.yunle.todo.data.model.TodoReminderEntry
 import `fun`.yunle.todo.data.model.TodoStatus
 import org.json.JSONArray
 import org.json.JSONObject
@@ -556,14 +557,13 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                 }
 
                 if (chosenId != null) {
-                    val shiftedReminder = if (parsed.isReminderOn) {
-                        TodoRecurrenceEngine.shiftedReminderDateTime(
-                            from = parsed.reminderDateTime,
+                    val shiftedReminders = parsed.effectiveReminders().mapNotNull { entry ->
+                        val shifted = TodoRecurrenceEngine.shiftedReminderDateTime(
+                            from = entry.asDateTime(),
                             oldDueKey = parsed.dueDateKey,
                             nextDueKey = nextOcc.dueDateKey,
-                        )
-                    } else {
-                        null
+                        ) ?: return@mapNotNull null
+                        TodoReminderEntry(id = entry.id, dateTime = shifted.dateTime, timeZone = shifted.timeZone)
                     }
                     val uncheckedSteps = parsed.checklistItems.mapIndexed { idx, item ->
                         TodoChecklistItem(
@@ -580,8 +580,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                         existingRawJson = parentJson!!,
                         status = TodoStatus.NOT_STARTED,
                         dueDateKey = OptionalPatch.Set(nextOcc.dueDateKey),
-                        reminderDateTime = OptionalPatch.Set(shiftedReminder),
-                        isReminderOn = OptionalPatch.Set(parsed.isReminderOn && shiftedReminder != null),
+                        reminders = OptionalPatch.Set(shiftedReminders),
                         recurrence = OptionalPatch.Set(nextOcc.nextRecurrence),
                         myDayDate = OptionalPatch.Set(null),
                         checklistItems = OptionalPatch.Set(uncheckedSteps),

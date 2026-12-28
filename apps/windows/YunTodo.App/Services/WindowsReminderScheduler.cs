@@ -69,7 +69,7 @@ public sealed class WindowsReminderScheduler
 
                 var existingXml = existing.Content.GetXml();
                 var launch = existing.Content.DocumentElement?.GetAttribute("launch");
-                var parsed = ParseActivationArguments(launch);
+                var parsed = ParseActivationArgumentsWithReminder(launch);
                 var isGrouped = string.Equals(parsed?.Action, "open_myday", StringComparison.Ordinal)
                     || string.Equals(parsed?.TaskId, TodoReminderSelection.OverflowGroupTaskId, StringComparison.Ordinal)
                     || existing.Tag.StartsWith(TodoReminderSelection.GroupedReminderTagPrefix, StringComparison.Ordinal)
@@ -85,7 +85,8 @@ public sealed class WindowsReminderScheduler
                         existing.DeliveryTime.ToUniversalTime(),
                         parsed?.PartitionToken,
                         existingXml,
-                        coveredIds)));
+                        coveredIds,
+                        parsed?.ReminderId)));
             }
 
             var reconciled = TodoReminderSelection.ComputeToastReconciliation(
@@ -169,12 +170,21 @@ public sealed class WindowsReminderScheduler
 
     public static (string Action, string TaskId, string? PartitionToken)? ParseActivationArguments(string? rawArguments)
     {
+        var full = ParseActivationArgumentsWithReminder(rawArguments);
+        return full.HasValue
+            ? (full.Value.Action, full.Value.TaskId, full.Value.PartitionToken)
+            : null;
+    }
+
+    public static (string Action, string TaskId, string? PartitionToken, string? ReminderId)? ParseActivationArgumentsWithReminder(string? rawArguments)
+    {
         if (string.IsNullOrWhiteSpace(rawArguments))
             return null;
 
         string? action = null;
         string? taskId = null;
         string? partitionToken = null;
+        string? reminderId = null;
 
         foreach (var part in rawArguments.Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
@@ -189,12 +199,14 @@ public sealed class WindowsReminderScheduler
                 taskId = v;
             else if (string.Equals(k, "p", StringComparison.OrdinalIgnoreCase))
                 partitionToken = v;
+            else if (string.Equals(k, "rid", StringComparison.OrdinalIgnoreCase))
+                reminderId = v;
         }
 
         if (string.IsNullOrWhiteSpace(action) || string.IsNullOrWhiteSpace(taskId))
             return null;
 
-        return (action, taskId, partitionToken);
+        return (action, taskId, partitionToken, reminderId);
     }
 
     private static void ClearScheduledReminders(ToastNotifier notifier)
@@ -216,6 +228,10 @@ public sealed class WindowsReminderScheduler
         var partitionSuffix = string.IsNullOrWhiteSpace(partitionToken)
             ? ""
             : $"&amp;p={Uri.EscapeDataString(partitionToken)}";
+        var reminderSuffix = string.IsNullOrWhiteSpace(entry.ReminderId)
+            || string.Equals(entry.ReminderId, TodoReminderEntry.PrimaryId, StringComparison.OrdinalIgnoreCase)
+            ? ""
+            : $"&amp;rid={Uri.EscapeDataString(entry.ReminderId)}";
         var xml = entry.IsGroupedSummary
             ? $"""
                 <toast launch="action=open_myday&amp;taskId={escapedId}{partitionSuffix}">
@@ -228,7 +244,7 @@ public sealed class WindowsReminderScheduler
                 </toast>
                 """
             : $"""
-                <toast launch="action=open&amp;taskId={escapedId}{partitionSuffix}">
+                <toast launch="action=open&amp;taskId={escapedId}{partitionSuffix}{reminderSuffix}">
                   <visual>
                     <binding template="ToastGeneric">
                       <text>云待办提醒</text>
@@ -236,8 +252,8 @@ public sealed class WindowsReminderScheduler
                     </binding>
                   </visual>
                   <actions>
-                    <action content="完成" arguments="action=complete&amp;taskId={escapedId}{partitionSuffix}" activationType="foreground" />
-                    <action content="推迟 15 分钟" arguments="action=snooze15m&amp;taskId={escapedId}{partitionSuffix}" activationType="foreground" />
+                    <action content="完成" arguments="action=complete&amp;taskId={escapedId}{partitionSuffix}{reminderSuffix}" activationType="foreground" />
+                    <action content="推迟 15 分钟" arguments="action=snooze15m&amp;taskId={escapedId}{partitionSuffix}{reminderSuffix}" activationType="foreground" />
                   </actions>
                 </toast>
                 """;

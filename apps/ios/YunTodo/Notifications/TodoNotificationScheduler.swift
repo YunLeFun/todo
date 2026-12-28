@@ -5,7 +5,7 @@ import Foundation
 final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegate {
     var onOpenTask: ((String) -> Void)?
     var onCompleteTask: (@MainActor (_ taskId: String, _ uid: String?) async -> Void)?
-    var onSnoozeTask: (@MainActor (_ taskId: String, _ uid: String?) async -> Void)?
+    var onSnoozeTask: (@MainActor (_ taskId: String, _ reminderId: String, _ uid: String?) async -> Void)?
     var activeUidProvider: (() -> String)?
 
     private struct ReconcileRequest {
@@ -97,22 +97,28 @@ final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegat
             return
         }
 
-        let upcoming: [(task: TodoTaskItem, date: Date)] = request.tasks.compactMap { task in
-            guard !task.value.isCompleted,
-                  task.value.isReminderOn,
-                  let fireDate = TodoDateUtils.parseLocalDateTime(task.value.reminderDateTime),
-                  fireDate > request.now
-            else {
-                return nil
+        let upcoming: [(task: TodoTaskItem, reminderId: String, date: Date)] = request.tasks.flatMap { task -> [(task: TodoTaskItem, reminderId: String, date: Date)] in
+            guard !task.value.isCompleted else { return [] }
+            return task.value.effectiveReminders.compactMap { entry in
+                guard let fireDate = TodoDateUtils.parseLocalDateTime(entry.asDateTime),
+                      fireDate > request.now
+                else {
+                    return nil
+                }
+                return (task: task, reminderId: entry.id, date: fireDate)
             }
-            return (task, fireDate)
         }
         .sorted { $0.date < $1.date }
 
         var desiredRequests: [(id: String, request: UNNotificationRequest)] = []
         var desiredIds = Set<String>()
         for entry in upcoming.prefix(SharedReminderHelper.maxScheduledReminders) {
-            let req = SharedReminderHelper.makeRequest(for: entry.task, fireDate: entry.date, uid: request.uid)
+            let req = SharedReminderHelper.makeRequest(
+                for: entry.task,
+                fireDate: entry.date,
+                reminderId: entry.reminderId,
+                uid: request.uid
+            )
             desiredRequests.append((req.identifier, req))
             desiredIds.insert(req.identifier)
         }
@@ -134,9 +140,18 @@ final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegat
             requestsToAdd.append(desiredReq)
         }
 
-        let deliveredToClear: [String] = request.tasks.compactMap { task in
-            if task.value.isCompleted || !task.value.isReminderOn {
-                return SharedReminderHelper.reminderIdentifier(forTaskId: task.id)
+        let delivered = await center.deliveredNotifications()
+        let tasksById = Dictionary(request.tasks.map { ($0.id.lowercased(), $0) }, uniquingKeysWith: { _, latest in latest })
+        let deliveredToClear: [String] = delivered.compactMap { notif in
+            let id = notif.request.identifier
+            guard id.hasPrefix(SharedReminderHelper.identifierPrefix) else { return nil }
+            guard let taskId = (notif.request.content.userInfo["taskId"] as? String)?.lowercased(),
+                  let task = tasksById[taskId]
+            else {
+                return id
+            }
+            if task.value.isCompleted || !task.value.hasActiveReminder {
+                return id
             }
             return nil
         }
@@ -164,6 +179,7 @@ final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegat
               existing.content.body == desired.content.body,
               existing.content.categoryIdentifier == desired.content.categoryIdentifier,
               (existing.content.userInfo["uid"] as? String) == (desired.content.userInfo["uid"] as? String),
+              (existing.content.userInfo["reminderId"] as? String) == (desired.content.userInfo["reminderId"] as? String),
               let existingTrigger = existing.trigger as? UNCalendarNotificationTrigger,
               let desiredTrigger = desired.trigger as? UNCalendarNotificationTrigger
         else {
@@ -186,13 +202,15 @@ final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegat
         let userInfo = response.notification.request.content.userInfo
         guard let taskId = userInfo["taskId"] as? String, !taskId.isEmpty else { return }
         let normalizedId = taskId.lowercased()
+        let rawReminderId = (userInfo["reminderId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reminderId = (rawReminderId?.isEmpty == false) ? rawReminderId! : TodoReminderEntry.primaryId
         let uid = userInfo["uid"] as? String
         let actionId = response.actionIdentifier
 
-        await handleNotificationAction(actionId: actionId, taskId: normalizedId, uid: uid)
+        await handleNotificationAction(actionId: actionId, taskId: normalizedId, reminderId: reminderId, uid: uid)
     }
 
-    private func handleNotificationAction(actionId: String, taskId: String, uid: String?) async {
+    private func handleNotificationAction(actionId: String, taskId: String, reminderId: String, uid: String?) async {
         if let uid, let activeUid = activeUidProvider?(), uid != activeUid {
             return
         }
@@ -200,7 +218,7 @@ final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegat
         case SharedReminderHelper.completeActionIdentifier:
             await onCompleteTask?(taskId, uid)
         case SharedReminderHelper.snoozeActionIdentifier:
-            await onSnoozeTask?(taskId, uid)
+            await onSnoozeTask?(taskId, reminderId, uid)
         case UNNotificationDefaultActionIdentifier:
             onOpenTask?(taskId)
         default:

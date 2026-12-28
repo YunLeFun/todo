@@ -709,6 +709,7 @@ data class TodoTaskValue(
     val completedDateTime: TodoDateTime? = null,
     val reminderDateTime: TodoDateTime? = null,
     val isReminderOn: Boolean = false,
+    val additionalReminders: List<TodoReminderEntry> = emptyList(),
     val recurrence: TodoRecurrence? = null,
     val myDayDate: String? = null,
     val tags: List<String> = emptyList(),
@@ -724,6 +725,15 @@ data class TodoTaskValue(
     val checklistDone: Int get() = checklistItems.count { it.isChecked }
     val safeLinkedResources: List<TodoLinkedResource>
         get() = linkedResources.filter { it.safeHttpsUrl != null }
+
+    fun effectiveReminders(): List<TodoReminderEntry> =
+        TodoReminderNormalizer.effectiveReminders(
+            isReminderOn = isReminderOn,
+            reminderDateTime = reminderDateTime,
+            additionalReminders = additionalReminders,
+        )
+
+    val hasActiveReminder: Boolean get() = effectiveReminders().isNotEmpty()
 
     /**
      * Extract YYYY-MM-DD local date key from dueDateTime if present.
@@ -762,6 +772,119 @@ data class TodoTaskValue(
 
     fun isTodayOrMyDay(today: LocalDate = LocalDate.now()): Boolean =
         matchesMyDayMode(MyDayDisplayMode.INCLUDE_OVERDUE, today)
+}
+
+data class TodoReminderEntry(
+    val id: String,
+    val dateTime: String,
+    val timeZone: String? = null,
+) {
+    fun asDateTime(): TodoDateTime = TodoDateTime(dateTime = dateTime, timeZone = timeZone)
+
+    companion object {
+        const val PRIMARY_ID = "primary"
+        const val MAX_PER_TASK = 5
+    }
+}
+
+object TodoReminderNormalizer {
+    data class NormalizedResult(
+        val isReminderOn: Boolean,
+        val primary: TodoDateTime?,
+        val additional: List<TodoReminderEntry>,
+    )
+
+    private data class Candidate(
+        val entry: TodoReminderEntry,
+        val order: Int,
+        val instantMillis: Long?,
+        val fallbackKey: String,
+    )
+
+    fun effectiveReminders(
+        isReminderOn: Boolean,
+        reminderDateTime: TodoDateTime?,
+        additionalReminders: List<TodoReminderEntry>,
+    ): List<TodoReminderEntry> {
+        if (!isReminderOn) return emptyList()
+        val candidates = ArrayList<Candidate>()
+        var order = 0
+        if (reminderDateTime != null && reminderDateTime.dateTime.isNotBlank()) {
+            val dt = reminderDateTime.dateTime.trim()
+            val tz = reminderDateTime.timeZone?.trim()?.takeIf { it.isNotEmpty() }
+            val instant = TodoDateUtils.parseLocalDateTime(TodoDateTime(dt, tz))?.toInstant()?.toEpochMilli()
+            candidates.add(Candidate(TodoReminderEntry(TodoReminderEntry.PRIMARY_ID, dt, tz), order++, instant, "$dt|${tz.orEmpty()}"))
+        }
+        for (raw in additionalReminders) {
+            val dt = raw.dateTime.trim()
+            if (dt.isEmpty()) continue
+            val tz = raw.timeZone?.trim()?.takeIf { it.isNotEmpty() }
+            val rawId = raw.id.trim()
+            val id = if (rawId.isNotEmpty() && !rawId.equals(TodoReminderEntry.PRIMARY_ID, ignoreCase = true)) {
+                rawId
+            } else {
+                "rem-${order + 1}"
+            }
+            val instant = TodoDateUtils.parseLocalDateTime(TodoDateTime(dt, tz))?.toInstant()?.toEpochMilli()
+            candidates.add(Candidate(TodoReminderEntry(id, dt, tz), order++, instant, "$dt|${tz.orEmpty()}"))
+        }
+        return dedupAndSort(candidates).take(TodoReminderEntry.MAX_PER_TASK).map { it.entry }
+    }
+
+    fun normalize(entries: List<TodoReminderEntry>): NormalizedResult {
+        val candidates = ArrayList<Candidate>()
+        var order = 0
+        for (raw in entries) {
+            val dt = raw.dateTime.trim()
+            if (dt.isEmpty()) continue
+            val tz = raw.timeZone?.trim()?.takeIf { it.isNotEmpty() }
+            val rawId = raw.id.trim()
+            val instant = TodoDateUtils.parseLocalDateTime(TodoDateTime(dt, tz))?.toInstant()?.toEpochMilli()
+            candidates.add(Candidate(TodoReminderEntry(rawId, dt, tz), order++, instant, "$dt|${tz.orEmpty()}"))
+        }
+        val ordered = dedupAndSort(candidates).take(TodoReminderEntry.MAX_PER_TASK)
+        if (ordered.isEmpty()) {
+            return NormalizedResult(isReminderOn = false, primary = null, additional = emptyList())
+        }
+        val first = ordered.first().entry
+        val primary = TodoDateTime(first.dateTime, first.timeZone)
+        if (ordered.size == 1) {
+            return NormalizedResult(isReminderOn = true, primary = primary, additional = emptyList())
+        }
+        val usedIds = mutableSetOf(TodoReminderEntry.PRIMARY_ID)
+        val additional = ordered.drop(1).map { candidate ->
+            var id = candidate.entry.id
+            if (id.isEmpty() || id.equals(TodoReminderEntry.PRIMARY_ID, ignoreCase = true) || id in usedIds || id.codePointCount(0, id.length) > 64) {
+                id = UUID.randomUUID().toString().lowercase(Locale.US)
+            }
+            usedIds.add(id)
+            TodoReminderEntry(id = id, dateTime = candidate.entry.dateTime, timeZone = candidate.entry.timeZone)
+        }
+        return NormalizedResult(isReminderOn = true, primary = primary, additional = additional)
+    }
+
+    private fun dedupAndSort(candidates: List<Candidate>): List<Candidate> {
+        val seenInstants = mutableSetOf<Long>()
+        val seenFallback = mutableSetOf<String>()
+        val deduped = ArrayList<Candidate>(candidates.size)
+        for (item in candidates) {
+            if (item.instantMillis != null) {
+                if (!seenInstants.add(item.instantMillis)) continue
+            } else {
+                if (!seenFallback.add(item.fallbackKey)) continue
+            }
+            deduped.add(item)
+        }
+        return deduped.sortedWith { a, b ->
+            when {
+                a.instantMillis != null && b.instantMillis != null && a.instantMillis != b.instantMillis ->
+                    a.instantMillis.compareTo(b.instantMillis)
+                a.instantMillis != null && b.instantMillis == null -> -1
+                a.instantMillis == null && b.instantMillis != null -> 1
+                else -> a.order.compareTo(b.order)
+            }
+        }
+    }
 }
 
 data class TodoRecord(
