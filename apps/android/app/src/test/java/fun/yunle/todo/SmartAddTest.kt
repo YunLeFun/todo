@@ -19,10 +19,10 @@ import `fun`.yunle.todo.data.sync.TodoApiException
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -428,12 +428,14 @@ class SmartAddTest {
     @Test
     fun cameraCleanupGuaranteesTempDeletionAndSessionBindingGuardsRestore() = runTest {
         val tempDir = java.nio.file.Files.createTempDirectory("smart_add_cleanup").toFile()
-        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // Run completion callbacks and file assertions on the same test scheduler.
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val loaderScope = CoroutineScope(SupervisorJob() + dispatcher)
         try {
             // 1. Rejected launch (capability disabled / unauthenticated) cleans up temp file immediately
             val rejectedFile = File(tempDir, "rejected.jpg").apply { writeBytes(byteArrayOf(1, 2)) }
             val rejectedJob = launchWithGuaranteedCleanup(
-                scope = ioScope,
+                scope = loaderScope,
                 accepted = false,
                 onCleanup = { rejectedFile.delete() },
             ) { }
@@ -442,9 +444,8 @@ class SmartAddTest {
 
             // 2. Cancelled coroutine still deletes temp file via invokeOnCompletion
             val cancelledFile = File(tempDir, "cancelled.jpg").apply { writeBytes(byteArrayOf(1, 2)) }
-            val cancelScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             val cancelledJob = launchWithGuaranteedCleanup(
-                scope = cancelScope,
+                scope = loaderScope,
                 accepted = true,
                 onCleanup = { cancelledFile.delete() },
             ) {
@@ -457,9 +458,8 @@ class SmartAddTest {
 
             // 3. Failing loader still deletes temp file
             val errorFile = File(tempDir, "error.jpg").apply { writeBytes(byteArrayOf(1, 2)) }
-            val errorScope = CoroutineScope(SupervisorJob() + CoroutineExceptionHandler { _, _ -> })
             val errorJob = launchWithGuaranteedCleanup(
-                scope = errorScope,
+                scope = CoroutineScope(SupervisorJob() + dispatcher + CoroutineExceptionHandler { _, _ -> }),
                 accepted = true,
                 onCleanup = { errorFile.delete() },
             ) {
@@ -471,7 +471,7 @@ class SmartAddTest {
             // 4. Normal completion deletes temp file
             val okFile = File(tempDir, "ok.jpg").apply { writeBytes(byteArrayOf(1, 2)) }
             val okJob = launchWithGuaranteedCleanup(
-                scope = ioScope,
+                scope = loaderScope,
                 accepted = true,
                 onCleanup = { okFile.delete() },
             ) {
