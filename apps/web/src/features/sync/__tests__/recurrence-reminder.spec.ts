@@ -273,10 +273,10 @@ describe('recurrence & reminder parity with iOS', () => {
     const { getEffectiveReminders, normalizeTaskReminders, formatTaskRemindersDisplay, shiftTaskReminders } = await import('../reminder')
     const multiTask = {
       isReminderOn: true,
-      reminderDateTime: { dateTime: '2027-01-14T18:30:00', timeZone: 'Asia/Shanghai' },
+      reminderDateTime: encodeLocalReminderDateTime('2027-01-14T18:30')!,
       additionalReminders: [
-        { id: 'rem-noon', dateTime: '2027-01-14T12:30:00', timeZone: 'Asia/Shanghai' },
-        { id: 'rem-dup', dateTime: '2027-01-14T12:30:00', timeZone: 'Asia/Shanghai' },
+        { id: 'rem-noon', ...futureReminder },
+        { id: 'rem-dup', ...futureReminder },
       ],
     }
     const effective = getEffectiveReminders(multiTask)
