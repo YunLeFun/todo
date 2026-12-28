@@ -658,6 +658,30 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
     }
 
     [Fact]
+    public void ReminderSelectionHonorsNamedTimeZoneAndExplicitOffsets()
+    {
+        var expectedUtc = new DateTimeOffset(2027, 1, 14, 4, 30, 0, TimeSpan.Zero);
+
+        var namedParsed = TodoReminderSelection.TryParseReminderUtc(
+            new TodoDateTime { DateTime = "2027-01-14T12:30:00", TimeZone = "Asia/Shanghai" },
+            out var namedUtc);
+        Assert.True(namedParsed);
+        Assert.Equal(expectedUtc, namedUtc);
+
+        var offsetParsed = TodoReminderSelection.TryParseReminderUtc(
+            new TodoDateTime { DateTime = "2027-01-14T12:30:00+08:00", TimeZone = "Asia/Shanghai" },
+            out var offsetUtc);
+        Assert.True(offsetParsed);
+        Assert.Equal(expectedUtc, offsetUtc);
+
+        var compactOffsetParsed = TodoReminderSelection.TryParseReminderUtc(
+            new TodoDateTime { DateTime = "2027-01-14T12:30:00+0800" },
+            out var compactOffsetUtc);
+        Assert.True(compactOffsetParsed);
+        Assert.Equal(expectedUtc, compactOffsetUtc);
+    }
+
+    [Fact]
     public async Task SharedListsStoreDatabasePathHashesDistinctSubjectsSafely()
     {
         await using var s1 = new SharedListsStore("official", "User/A", _tempDir);

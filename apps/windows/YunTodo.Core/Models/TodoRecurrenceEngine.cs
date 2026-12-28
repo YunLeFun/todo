@@ -113,16 +113,40 @@ public static class TodoRecurrenceEngine
     public static DateOnly? ComputeNextOccurrenceDate(TodoRecurrence recurrence, DateOnly baseDate)
     {
         var rangeType = recurrence.Range.Type.Trim().ToLowerInvariant();
-        if (rangeType == "numbered" && recurrence.Range.NumberOfOccurrences is { } remaining && remaining <= 1)
-            return null;
-
+        var startDate = TodoJson.TryParseDateOnly(recurrence.Range.StartDate);
         var nextDate = AdvancePatternDate(recurrence.Pattern, baseDate);
+        if (startDate.HasValue && nextDate < startDate.Value)
+            nextDate = startDate.Value;
 
         if (rangeType == "enddate")
         {
             var endDate = TodoJson.TryParseDateOnly(recurrence.Range.EndDate);
             if (endDate.HasValue && nextDate > endDate.Value)
                 return null;
+        }
+        else if (rangeType == "numbered")
+        {
+            var totalCount = recurrence.Range.NumberOfOccurrences ?? 0;
+            if (totalCount <= 0)
+                return null;
+
+            if (startDate.HasValue && startDate.Value <= baseDate)
+            {
+                var occIndex = 1;
+                var cursor = startDate.Value;
+                var maxIterations = Math.Min(totalCount + 1, 500_000);
+                while (cursor < baseDate && occIndex < maxIterations)
+                {
+                    cursor = AdvancePatternDate(recurrence.Pattern, cursor);
+                    occIndex++;
+                }
+                if (occIndex + 1 > totalCount)
+                    return null;
+            }
+            else if (totalCount <= 1)
+            {
+                return null;
+            }
         }
 
         return nextDate;
@@ -145,7 +169,7 @@ public static class TodoRecurrenceEngine
             return null;
 
         var nextDueKey = TodoJson.FormatDateKey(nextDueDate.Value);
-        var nextRange = UpdateRangeForNextOccurrence(parentTask.Recurrence.Range, nextDueKey);
+        var nextRange = UpdateRangeForNextOccurrence(parentTask.Recurrence.Range, baseDate);
         var nextRecurrence = parentTask.Recurrence with { Range = nextRange };
 
         var nextChecklist = parentTask.ChecklistItems?
@@ -193,15 +217,46 @@ public static class TodoRecurrenceEngine
         var targetDate = nextDueDate.AddDays(dayOffset);
 
         var timePart = raw.Length > 10 ? raw[10..] : "T09:00:00";
-        if (timePart.Length > 9)
-            timePart = timePart[..9];
         if (!timePart.StartsWith('T'))
+        {
             timePart = "T09:00:00";
+        }
+        else
+        {
+            var offsetSuffix = string.Empty;
+            if (timePart.EndsWith("Z", StringComparison.OrdinalIgnoreCase))
+            {
+                offsetSuffix = "Z";
+                timePart = timePart[..^1];
+            }
+            else if (timePart.Length >= 6 && (timePart[^6] == '+' || timePart[^6] == '-') && timePart[^3] == ':')
+            {
+                offsetSuffix = timePart[^6..];
+                timePart = timePart[..^6];
+            }
+            else if (timePart.Length >= 5 && (timePart[^5] == '+' || timePart[^5] == '-') && char.IsDigit(timePart[^4]) && char.IsDigit(timePart[^3]) && char.IsDigit(timePart[^2]) && char.IsDigit(timePart[^1]))
+            {
+                var rawOffset = timePart[^5..];
+                offsetSuffix = $"{rawOffset[..3]}:{rawOffset[3..]}";
+                timePart = timePart[..^5];
+            }
+
+            if (timePart.Length > 9)
+                timePart = timePart[..9];
+            else if (timePart.Length == 6 && timePart[3] == ':')
+                timePart = $"{timePart}:00";
+
+            timePart = $"{timePart}{offsetSuffix}";
+        }
+
+        var tz = string.IsNullOrWhiteSpace(reminder.TimeZone)
+            ? (timePart.EndsWith("Z", StringComparison.OrdinalIgnoreCase) ? "UTC" : null)
+            : reminder.TimeZone;
 
         return new TodoDateTime
         {
             DateTime = $"{TodoJson.FormatDateKey(targetDate)}{timePart}",
-            TimeZone = reminder.TimeZone ?? TimeZoneInfo.Local.Id,
+            TimeZone = tz,
         };
     }
 
@@ -359,19 +414,25 @@ public static class TodoRecurrenceEngine
         };
     }
 
-    private static TodoRecurrenceRange UpdateRangeForNextOccurrence(TodoRecurrenceRange range, string nextDueKey)
+    private static TodoRecurrenceRange UpdateRangeForNextOccurrence(TodoRecurrenceRange range, DateOnly baseDate)
     {
         if (string.Equals(range.Type, "numbered", StringComparison.OrdinalIgnoreCase)
             && range.NumberOfOccurrences is { } count)
         {
+            var startDate = TodoJson.TryParseDateOnly(range.StartDate);
+            if (startDate.HasValue && startDate.Value <= baseDate)
+            {
+                // Keep original startDate and total occurrence count to match Web/Apple/Android/CLI parity.
+                return range;
+            }
+
             return range with
             {
-                StartDate = nextDueKey,
                 NumberOfOccurrences = Math.Max(1, count - 1),
             };
         }
 
-        return range with { StartDate = nextDueKey };
+        return range;
     }
 
     private static bool IsWeekdays(IReadOnlyList<string>? days)

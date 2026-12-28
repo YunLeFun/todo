@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 using YunTodo.Core.Repository;
 
 namespace YunTodo.Core.Models;
@@ -53,6 +54,82 @@ public static class TodoReminderSelection
     public const string OverflowGroupTaskId = "__overflow_group__";
     public static readonly TimeSpan OverflowSafetyWindow = TimeSpan.FromSeconds(10);
 
+    private static readonly Regex ExplicitOffsetSuffixRegex = new(
+        @"(Z|[+-]\d{2}:?\d{2})$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    public static bool TryParseReminderUtc(TodoDateTime? reminder, out DateTimeOffset fireAtUtc)
+    {
+        fireAtUtc = default;
+        if (reminder is null || string.IsNullOrWhiteSpace(reminder.DateTime))
+            return false;
+
+        var raw = reminder.DateTime.Trim();
+        var offsetMatch = ExplicitOffsetSuffixRegex.Match(raw);
+        if (offsetMatch.Success)
+        {
+            var suffix = offsetMatch.Groups[1].Value;
+            var normalized = raw;
+            if (!string.Equals(suffix, "Z", StringComparison.OrdinalIgnoreCase) && !suffix.Contains(':'))
+            {
+                normalized = $"{raw[..^suffix.Length]}{suffix[..3]}:{suffix[3..]}";
+            }
+
+            if (DateTimeOffset.TryParse(
+                    normalized,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal,
+                    out var parsedDto))
+            {
+                fireAtUtc = parsedDto.ToUniversalTime();
+                return true;
+            }
+
+            return false;
+        }
+
+        if (!DateTime.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.None, out var localWall))
+            return false;
+
+        localWall = DateTime.SpecifyKind(localWall, DateTimeKind.Unspecified);
+        var tz = ResolveTimeZone(reminder.TimeZone);
+        if (tz.IsInvalidTime(localWall))
+        {
+            var delta = TimeSpan.FromHours(1);
+            foreach (var rule in tz.GetAdjustmentRules())
+            {
+                if (localWall.Date >= rule.DateStart.Date && localWall.Date <= rule.DateEnd.Date && rule.DaylightDelta > TimeSpan.Zero)
+                {
+                    delta = rule.DaylightDelta;
+                    break;
+                }
+            }
+            localWall = localWall.Add(delta);
+        }
+
+        fireAtUtc = new DateTimeOffset(localWall, tz.GetUtcOffset(localWall)).ToUniversalTime();
+        return true;
+    }
+
+    private static TimeZoneInfo ResolveTimeZone(string? identifier)
+    {
+        if (string.IsNullOrWhiteSpace(identifier))
+            return TimeZoneInfo.Local;
+
+        var trimmed = identifier.Trim();
+        if (string.Equals(trimmed, "UTC", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Etc/UTC", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Coordinated Universal Time", StringComparison.OrdinalIgnoreCase))
+        {
+            return TimeZoneInfo.Utc;
+        }
+
+        if (TimeZoneInfo.TryFindSystemTimeZoneById(trimmed, out var tz))
+            return tz;
+
+        return TimeZoneInfo.Local;
+    }
+
     public static string BuildTaskTag(string taskId)
     {
         var compact = new string(taskId.Where(char.IsLetterOrDigit).ToArray());
@@ -87,19 +164,13 @@ public static class TodoReminderSelection
             if (task.IsCompleted || !task.IsReminderOn || task.ReminderDateTime is null)
                 continue;
 
-            if (!DateTimeOffset.TryParse(
-                    task.ReminderDateTime.DateTime,
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                    out var fireAt))
-            {
+            if (!TryParseReminderUtc(task.ReminderDateTime, out var fireAt))
                 continue;
-            }
 
             if (fireAt <= threshold)
                 continue;
 
-            upcoming.Add(new ScheduledReminderEntry(task.Id, task.Title, fireAt.ToUniversalTime()));
+            upcoming.Add(new ScheduledReminderEntry(task.Id, task.Title, fireAt));
         }
 
         if (upcoming.Count == 0)
@@ -139,16 +210,10 @@ public static class TodoReminderSelection
             if (task.IsCompleted || !task.IsReminderOn || task.ReminderDateTime is null)
                 continue;
 
-            if (!DateTimeOffset.TryParse(
-                    task.ReminderDateTime.DateTime,
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                    out var fireAt))
-            {
+            if (!TryParseReminderUtc(task.ReminderDateTime, out var fireAt))
                 continue;
-            }
 
-            var utc = fireAt.ToUniversalTime();
+            var utc = fireAt;
             activeIds.Add(task.Id);
             activeFireTimes[task.Id] = utc;
             if (utc > imminentStart && utc <= imminentEnd)

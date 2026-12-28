@@ -69,10 +69,25 @@ public sealed class TodoRecurrenceEngineTests
         var successor = TodoRecurrenceEngine.ComputeSuccessorTask("parent-1", parent, baseDate, "uid-1");
         Assert.NotNull(successor);
         Assert.Equal(new DateOnly(2026, 12, 15), successor!.NextDueDate);
-        Assert.Equal(1, successor.Value.Recurrence!.Range.NumberOfOccurrences);
+        Assert.Equal("2026-12-14", successor.Value.Recurrence!.Range.StartDate);
+        Assert.Equal(2, successor.Value.Recurrence!.Range.NumberOfOccurrences);
         Assert.Equal(TodoStatus.NotStarted, successor.Value.Status);
         Assert.False(successor.Value.ChecklistItems![0].IsChecked);
         Assert.Null(successor.Value.MyDayDate);
+        Assert.Null(TodoRecurrenceEngine.ComputeNextOccurrenceDate(successor.Value.Recurrence!, successor.NextDueDate));
+
+        var numberedWithoutStart = new TodoRecurrence
+        {
+            Pattern = new TodoRecurrencePattern { Type = "daily", Interval = 1 },
+            Range = new TodoRecurrenceRange { Type = "numbered", NumberOfOccurrences = 3 },
+        };
+        var unanchoredSuccessor = TodoRecurrenceEngine.ComputeSuccessorTask(
+            "parent-2",
+            parent with { Recurrence = numberedWithoutStart },
+            baseDate,
+            "uid-1");
+        Assert.NotNull(unanchoredSuccessor);
+        Assert.Equal(2, unanchoredSuccessor!.Value.Recurrence!.Range.NumberOfOccurrences);
 
         var pastEndDate = new TodoRecurrence
         {
@@ -93,5 +108,10 @@ public sealed class TodoRecurrenceEngineTests
         Assert.NotNull(shifted);
         Assert.Equal("2026-12-20T19:30:00", shifted!.DateTime);
         Assert.Equal("Asia/Shanghai", shifted.TimeZone);
+
+        var offsetReminder = new TodoDateTime { DateTime = "2027-01-14T12:30:00+0800" };
+        var shiftedOffset = TodoRecurrenceEngine.ShiftReminderDateTime(offsetReminder, new DateOnly(2027, 1, 14), new DateOnly(2027, 2, 14));
+        Assert.NotNull(shiftedOffset);
+        Assert.Equal("2027-02-14T12:30:00+08:00", shiftedOffset!.DateTime);
     }
 }
