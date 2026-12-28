@@ -1,0 +1,199 @@
+name: Release CLI (@yunlefun/todo to npm)
+
+# Publishes `@yunlefun/todo` (`ylf-todo`) to npm via Trusted Publishing (OIDC, no token)
+# with automatic provenance. Triggers:
+#   1) Push tag `cli-v<version>` or `@yunlefun/todo@<version>`
+#   2) Manual `workflow_dispatch` (with optional `dry_run=true`)
+#
+# One-time setup on npmjs.com (after the first bootstrap publish):
+#   npm trust github @yunlefun/todo --repo YunLeFun/todo --file release-cli.yml --allow-publish
+# Keep the Environment field empty on npmjs.com to match this job.
+
+on:
+  push:
+    tags:
+      - 'cli-v*'
+      - '@yunlefun/todo@*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate, pack, and smoke-test the tarball without publishing to npm
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-cli
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Validate & Publish @yunlefun/todo
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # Required for npm Trusted Publishing (OIDC) and provenance
+    outputs:
+      name: ${{ steps.meta.outputs.name }}
+      version: ${{ steps.meta.outputs.version }}
+      published: ${{ steps.publish.outputs.published }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve package metadata & guard release ref
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          NAME="$(node -p "require('./packages/cli/package.json').name")"
+          VERSION="$(node -p "require('./packages/cli/package.json').version")"
+
+          if [ "${EVENT_NAME}" = "push" ]; then
+            if [ "${REF_NAME}" != "cli-v${VERSION}" ] && [ "${REF_NAME}" != "${NAME}@${VERSION}" ]; then
+              echo "::error::Tag ${REF_NAME} must match cli-v${VERSION} or ${NAME}@${VERSION}"
+              exit 1
+            fi
+          elif [ "${INPUT_DRY_RUN}" != "true" ] && [ "${REF}" != "refs/heads/main" ]; then
+            echo "::error::Manual npm publish must be dispatched from refs/heads/main (got: ${REF}). Use dry_run=true for other refs."
+            exit 1
+          fi
+
+          if [ "${INPUT_DRY_RUN}" != "true" ]; then
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "${SHA}" refs/remotes/origin/main; then
+              echo "::error::Commit ${SHA} is not an ancestor of origin/main; refusing to publish."
+              exit 1
+            fi
+          fi
+
+          {
+            echo "sha=${SHA}"
+            echo "name=${NAME}"
+            echo "version=${VERSION}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Resolved release: ${NAME}@${VERSION} sha=${SHA} dry_run=${INPUT_DRY_RUN:-false}"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          registry-url: https://registry.npmjs.org
+
+      # Trusted Publishing (OIDC) requires npm >= 11.5.1; pin version to avoid latest drift.
+      - name: Install trusted-publishing npm
+        run: |
+          npm install --global npm@11.16.0
+          npm --version
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Skip if version already published
+        id: check
+        env:
+          PKG_NAME: ${{ steps.meta.outputs.name }}
+          PKG_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if npm view "${PKG_NAME}@${PKG_VERSION}" version >/dev/null 2>&1; then
+            echo "Already published: ${PKG_NAME}@${PKG_VERSION}; will skip publish."
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Lint, typecheck, and test CLI
+        if: inputs.dry_run == true || steps.check.outputs.skip == 'false'
+        run: |
+          pnpm exec eslint packages/cli
+          pnpm cli:typecheck
+          pnpm cli:test
+
+      - name: Pack and smoke-test tarball
+        if: inputs.dry_run == true || steps.check.outputs.skip == 'false'
+        run: |
+          pnpm -C packages/cli pack --out "${RUNNER_TEMP}/package.tgz"
+          rm -rf "${RUNNER_TEMP}/pkg-check"
+          mkdir -p "${RUNNER_TEMP}/pkg-check"
+          tar -xzf "${RUNNER_TEMP}/package.tgz" -C "${RUNNER_TEMP}/pkg-check"
+          for file in \
+            package/bin/ylf-todo.js \
+            package/dist/index.js \
+            package/dist/cli.js \
+            package/skills/ylf-todo/SKILL.md \
+            package/README.md \
+            package/LICENSE; do
+            test -f "${RUNNER_TEMP}/pkg-check/${file}" || { echo "::error::Missing file in tarball: ${file}"; exit 1; }
+          done
+          node "${RUNNER_TEMP}/pkg-check/package/bin/ylf-todo.js" --help >/dev/null
+          node "${RUNNER_TEMP}/pkg-check/package/bin/ylf-todo.js" skill >/dev/null
+
+      - name: Publish to npm (OIDC Trusted Publishing)
+        id: publish
+        if: inputs.dry_run != true && steps.check.outputs.skip == 'false'
+        run: |
+          npm publish "${RUNNER_TEMP}/package.tgz" --access public
+          echo "published=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Write job summary
+        env:
+          PKG_NAME: ${{ steps.meta.outputs.name }}
+          PKG_VERSION: ${{ steps.meta.outputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          SKIPPED: ${{ steps.check.outputs.skip }}
+          PUBLISHED: ${{ steps.publish.outputs.published }}
+        run: |
+          {
+            echo "### CLI Release Summary"
+            echo ""
+            echo "- **Package**: \`${PKG_NAME}@${PKG_VERSION}\`"
+            echo "- **Mode**: \`$([ "${INPUT_DRY_RUN}" = "true" ] && echo "dry-run" || echo "publish")\`"
+            if [ "${PUBLISHED}" = "true" ]; then
+              echo "- **Status**: Published via npm OIDC Trusted Publishing"
+            elif [ "${SKIPPED}" = "true" ]; then
+              echo "- **Status**: Skipped (version already exists on npm)"
+            else
+              echo "- **Status**: Validated & packed (dry-run)"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  # Isolate contents: write from the npm OIDC publish job.
+  release:
+    name: Create GitHub Release
+    if: github.event_name == 'push' && needs.publish.outputs.published == 'true'
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PKG_NAME: ${{ needs.publish.outputs.name }}
+          PKG_VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "GitHub Release already exists for ${TAG}."
+          else
+            gh release create "${TAG}" --verify-tag --generate-notes --title "${PKG_NAME}@${PKG_VERSION}"
+          fi

@@ -8,6 +8,14 @@
 - **跨进程锁保护 refresh_token 轮换**（避免多 Agent 并发刷新触发令牌家族吊销）
 - **随包附带 AI Skill**（`ylf-todo skill --install`）
 
+## 安装
+
+```bash
+pnpm add -g @yunlefun/todo
+# 或: npm install -g @yunlefun/todo
+# 或临时运行: npx @yunlefun/todo --help
+```
+
 ## 快速开始
 
 ```bash
@@ -77,3 +85,23 @@ ylf-todo watch --json  # 订阅 /v1/todos/events SSE 实时变更事件流（可
 - `YLF_TODO_REDIRECT_URI`：覆盖回环回调地址（默认 `http://127.0.0.1:43821/oauth/callback`）
 - `YLF_TODO_TOKEN_STORE`：`auto`（默认，macOS 使用 Keychain）| `keychain` | `file`
 - `YLF_TODO_CONFIG_DIR`：覆盖配置目录（默认 `~/.config/ylf-todo`）
+
+## 发布与 OIDC Trusted Publishing
+
+`@yunlefun/todo` 通过 [`.github/workflows/release-cli.yml`](../../.github/workflows/release-cli.yml) 使用 **npm Trusted Publishing（OIDC，免长期 token）** 自动附带 provenance 发布：
+
+1. **首次新包引导发布（仅执行一次，需 WebAuthn/2FA）**：
+
+   ```bash
+   npm login
+   TMP=$(mktemp -d)
+   pnpm -C packages/cli pack --out "$TMP/package.tgz"
+   npm publish "$TMP/package.tgz" --access public
+   rm -rf "$TMP"
+   npm trust github @yunlefun/todo --repo YunLeFun/todo --file release-cli.yml --allow-publish
+   npm trust list @yunlefun/todo
+   ```
+
+   或在 npmjs.com 包页 **Settings → Trusted Publisher → GitHub Actions** 中填写 Organization `YunLeFun`、Repository `todo`、Workflow `release-cli.yml`、Environment 留空。
+
+2. **后续发版**：更新 `packages/cli/package.json` 的 `version` 并合入 `main` 后，推送 `cli-v<version>` 或 `@yunlefun/todo@<version>` tag（或手动触发 `release-cli.yml`）。

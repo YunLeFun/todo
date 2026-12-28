@@ -3,11 +3,27 @@
   "type": "module",
   "version": "0.1.0",
   "description": "云待办 CLI 与共享项目清单 SDK（ylf-todo）",
+  "author": "YunYouJun",
   "license": "MIT",
+  "homepage": "https://todo.yunle.fun",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/YunLeFun/todo.git",
     "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/YunLeFun/todo/issues"
+  },
+  "keywords": [
+    "yunlefun",
+    "todo",
+    "cli",
+    "ylf-todo",
+    "ai",
+    "agent"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "exports": {
     ".": {
@@ -19,6 +35,7 @@
     "ylf-todo": "./bin/ylf-todo.js"
   },
   "files": [
+    "LICENSE",
     "README.md",
     "bin",
     "dist",
