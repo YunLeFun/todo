@@ -6,6 +6,12 @@
 >
 > 机器可读规范：**OpenAPI 3.1.0**（仓库静态文件：[openapi.json](./openapi.json) · 线上实时地址：[https://todo-api.yunle.fun/openapi.json](https://todo-api.yunle.fun/openapi.json) · 自建实例：`<PUBLIC_ORIGIN>/openapi.json`）
 
+### 模拟账号管理边界
+
+私有管理服务只在官方 PostgreSQL 运行环境的容器内监听 3796 端口。该端口不得发布到网关。五端客户端、SQLite 和 D1 的同步协议保持不变。
+
+后台仅可为已移除的模拟账号发起清理。服务校验签名、受众、短时效和账号范围，检查跨账号共享记录、未完成的上传与对象归属。存在协作记录、未到期的附件预约或不可用的对象存储时阻止清理。确认清理时先核实并移除附件及暂存对象，随后在同一事务中复查清单并删除本账号的数据。若出现中断，保留附件记录供重试。第三方服务中的外部原件不在此操作范围内。
+
 ## 1. 交互式文档与开源工具生态
 
 服务端在 `GET /docs` 内置了基于 Scalar 的交互式 API 参考页（读取同源 `/openapi.json`），可直接在线浏览与查看 Schema；如需在 Scalar 页面内发起试调请求，请直接粘贴已签发的 `at+jwt` Bearer 访问令牌（`bearerAuth`）。
@@ -146,7 +152,7 @@ pnpm docs:openapi
 
 ## 5. 数据库迁移与微软待办导入工具
 
-- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`、`20261214020000_shared_list_collaborator_delete.sql`、`20261214030000_shared_profile_avatar.sql`、`20261214040000_rename_categories_to_tags.sql`、`20261214050000_shared_list_group_tags.sql`、`20261221010000_shared_list_admin.sql`、`20261222010000_todo_completed_cleanup_and_mutations_retention.sql`、`20261224010000_todo_record_created_at_and_timestamp_repair.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
+- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`、`20261214020000_shared_list_collaborator_delete.sql`、`20261214030000_shared_profile_avatar.sql`、`20261214040000_rename_categories_to_tags.sql`、`20261214050000_shared_list_group_tags.sql`、`20261221010000_shared_list_admin.sql`、`20261222010000_todo_completed_cleanup_and_mutations_retention.sql`、`20261224010000_todo_record_created_at_and_timestamp_repair.sql`、`20261228010000_simulation_cleanup.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
 - **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`、`0006_shared_list_collaborator_delete.sql`、`0007_shared_profile_avatar.sql`、`0008_rename_categories_to_tags.sql`、`0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`、`0011_todo_mutations_retention.sql`、`0012_todo_record_created_at.sql`，Node 本地 SQLite 启动时自动按序应用）。
 - **记录顶层时间与无损回填**：`TodoRecord` 顶层包含不可变、服务端持有的 `createdAt: string | null`（历史迁移前记录为 `null`）与 `updatedAt: string`（均统一为 UTC `YYYY-MM-DDTHH:mm:ss.sssZ`）。普通 `/v1/todos/mutations` 不接受客户端自报历史时间；`/v1/todos/import/preview` 与 `/v1/todos/import/apply` 支持在 `version = 0` 新建记录上携带可选历史 `createdAt` / `updatedAt`（不晚于服务端当前时间 + 5 分钟，超出当前时间部分按当前时间截断，且 `todo_mutations.created_at` 始终取真实服务器时间）。`POST /v1/integrations/microsoft-todo/repair-timestamps` 免费开放（无会员门禁），使用短时只读 Graph 访问令牌读取清单任务时间并匹配主 ID、旧 CLI 稳定 ID 及存活的重导代数 ID（`:r1`、`:r2`…），仅推进 `change_seq`（不递增 `version`），无损补齐缺失的 `createdAt` 并在 `version === 1` 时修正 `updatedAt`。
 - **批量清理已完成待办**：`POST /v1/todos/completed/cleanup`（需 `todos:write`，请求体 `{ mode: 'older_than_days' | 'all', olderThanDays?, dryRun?, limit? }`，默认 `limit = 200`、最大 `500`；免费与超限用户永远放行）。`older_than_days` 仅按 `completedDateTime.dateTime`（无时区后缀按 UTC）判断，缺失或非法完成时间的任务跳过不删；`all` 模式清理全部已完成任务。删除写墓碑但不写入个人幂等回执表；非 `dryRun` 且有删除时合并触发 1 次 SSE 与集成推送，并异步回收关联 COS 附件。
