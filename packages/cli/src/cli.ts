@@ -1,26 +1,41 @@
-import type { TaskTarget } from './adapter.js'
+import type { StepMutationRefs, TaskTarget } from './adapter.js'
 import type {
   AuthConfig,
   CredentialStore,
   PersonalListSummary,
+  PersonalSnapshot,
+  PersonalTaskRecord,
   ResolvedBinding,
   SafeLinkInput,
+  SharedListSnapshot,
   SharedListSummary,
+  SharedTaskRecord,
+  TaskQueryFilter,
+  UnifiedTaskPresentation,
 } from './types.js'
-import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
+  comparePresentations,
   createTaskAdapter,
+  filterAndSortPresentations,
   formatUnifiedTaskDetail,
   formatUnifiedTaskSummary,
+  isPersonalTaskInTodayView,
+  toCompactTaskItem,
+  toPersonalPresentation,
+  toSharedPresentation,
 } from './adapter.js'
 import {
+  filterPersonalTasksByTag,
+  filterTasksByTag,
   findPersonalListByIdOrPrefix,
+  findPersonalTaskByIdOrPrefix,
   YunleTodoClient,
 } from './client.js'
 import {
@@ -35,18 +50,31 @@ import {
 } from './oauth.js'
 import {
   BindingStore,
+  buildProfileKey,
   createDefaultCredentialStore,
   detectGitRemote,
+  ensurePrivateTempDir,
+  readRepoBindingSuggestion,
   resolveBinding,
   writeRepoBindingFile,
 } from './storage.js'
 import { YunleTodoError } from './types.js'
 import {
+  addLocalDays,
   assertUuid,
+  buildSafeAttachmentFilename,
   deterministicUuid,
+  extractDueDateKey,
+  formatLocalDateKey,
   isValidUuid,
+  MAX_PERSONAL_VALUE_BYTES,
   normalizeTag,
+  parseDueBeforeFilter,
+  parsePersonalTaskAttachmentEntries,
+  parseTaskSortField,
   parseTodoStatus,
+  parseUpdatedSinceMs,
+  validateDateKey,
 } from './validation.js'
 
 export interface RunCliOptions {
@@ -56,6 +84,7 @@ export interface RunCliOptions {
   store?: CredentialStore
   bindingStore?: BindingStore
   fetchImpl?: typeof fetch
+  stdin?: AsyncIterable<Uint8Array | string> | string
   stdout?: (text: string) => void
   stderr?: (text: string) => void
 }
@@ -85,24 +114,43 @@ const HELP_TEXT = `ylf-todo — 云待办 CLI（@yunlefun/todo）
                                          撤销共享邀请链接
   bind [listId] [--tag <tag>] [--shared | --personal] [--inbox] [--repo] [--no-git-remote]
                                          绑定当前目录到共享清单、个人清单或收件箱（默认仅存本机）
+  bindings [--all]                       查看本机已建立的目录与清单绑定
   unbind [--repo]                        解除当前目录绑定
 
 待办操作:
-  tasks [--all] [--status <csv>] [--tag <tag>] [--assignee me|<uid>]
-  show <id>                              查看待办详情（支持 ID 前缀）
-  add <title> [--note <text>] [--step <text>...] [--link <url>...] [--link-title <t>...]
-              [--tag <t>...] [--important] [--due <iso>] [--assign-me]
-              [--task-id <uuid>] [--mutation-id <uuid>]
+  brief [--limit <1-100>]                 单命令 AI 巡检视图（进行中/待验收/我的一天/逾期/近期）
+  tasks [--all] [--all-scopes] [--status <csv>] [--tag <tag>] [--assignee me|<uid>]
+        [--search <query>] [--my-day] [--important] [--due-before <date>]
+        [--updated-since <date|7d|24h>] [--sort <updated|created|due|importance|status>]
+        [--limit <1-500>] [--compact]
+  search <query> [--personal | --shared | --inbox | --list <id>] [--all] [--compact]
+                 [--status <csv>] [--tag <tag>] [--sort <field>] [--limit <1-500>]
+                                         跨所有清单（或指定范围）检索待办
+  show <id>                              查看待办详情（未绑定目录时自动跨范围定位）
+  attachments <id> [attIdOrIndex] [--download] [--out <dir>] [--force]
+                                         查看或下载个人待办附件（仅只读）
+  add <title> [--note <text> | --note-file <path|->] [--step <text>...]
+              [--link <url>...] [--link-title <t>...] [--tag <t>...] [--important]
+              [--due <iso>] [--my-day | --my-day-date <YYYY-MM-DD>]
+              [--assign-me] [--task-id <uuid>] [--mutation-id <uuid>]
   start <id> [--no-assign]               标记进行中 (inProgress) 并默认指派给自己（仅共享）
-  wait <id> [--note-append <text>] [--link <url>...] [--link-title <t>...]
+  wait <id> [--note-append <text> | --note-append-file <path|->]
+            [--link <url>...] [--link-title <t>...] [--step-check <step|all>...]
                                          标记等待他人验收 (waitingOnOthers)
-  done <id> [--note-append <text>] [--link <url>...] [--link-title <t>...]
+  done <id> [--note-append <text> | --note-append-file <path|->]
+            [--link <url>...] [--link-title <t>...] [--step-check <step|all>...]
                                          标记已完成 (completed)
-  update <id> [--title ...] [--status ...] [--note-append ...] [--note-replace ...]
+  update <id> [--title ...] [--status ...]
+              [--note-append <text> | --note-append-file <path|-> | --note-replace <text> | --note-replace-file <path|->]
               [--link ...] [--link-title ...] [--tag-add ...] [--tag-remove ...]
               [--assign <uid|me|none>] [--important|--normal|--low] [--due <iso|none>]
+              [--my-day | --no-my-day | --my-day-date <YYYY-MM-DD|none>]
+              [--step-add <text>...] [--step-check <step|all>...]
+              [--step-uncheck <step|all>...] [--step-remove <step>...]
+  move <id> (--to <personalListIdOrPrefix> | --to-inbox)
+                                         将个人待办移动到指定个人清单或收件箱
   delete <id> [--mutation-id <uuid>]     删除待办（别名: rm；共享待办受 canDelete 权限校验）
-  step <id> add <text> | check <step> | uncheck <step> | remove <step>
+  step <id> add <text> | check <step...|all> | uncheck <step...|all> | remove <step...>
   watch [--json] [--once]                订阅实时变更事件流（GET /v1/todos/events SSE）
 
 AI Skill:
@@ -110,6 +158,27 @@ AI Skill:
 
 通用选项:
   --json                                 以 JSON 格式输出
+  --compact                              在 tasks/search 中输出节省上下文的精简摘要
+  --all-scopes                           在 tasks 中聚合拉取个人（含收件箱）与共享清单
+  --search <query>                       按关键词筛选标题、备注、标签、子步骤、链接与清单名
+  --my-day                               筛选或设为「我的一天」（当地今日 YYYY-MM-DD）
+  --no-my-day                            移出「我的一天」（仅个人待办 update）
+  --my-day-date <YYYY-MM-DD|none>        显式设置或清除「我的一天」日期（仅个人待办）
+  --due-before <today|YYYY-MM-DD|ISO>    筛选截止时间不晚于指定日期/时间的待办
+  --updated-since <today|date|ISO|7d>    筛选指定时间之后更新的待办（支持 m/h/d/w）
+  --sort <field>                         排序: updated | created | due | importance | status
+  --limit <1-500>                        限制返回条数
+  --to <personalListIdOrPrefix>          move 目标个人清单 ID 或前缀
+  --to-inbox                             move 移动到个人收件箱
+  --step-add <text>                      update 时原子追加子步骤（可重复）
+  --step-check <step|all>                update/wait/done 时原子勾选子步骤（支持逗号/all）
+  --step-uncheck <step|all>              update 时原子取消勾选子步骤（支持逗号/all）
+  --step-remove <step>                   update 时原子删除子步骤（不支持 all）
+  --note-file <path|->                   add 时从文件或 stdin 读取备注（≤64 KiB）
+  --note-append-file <path|->            wait/done/update 时从文件或 stdin 追加备注
+  --note-replace-file <path|->           update 时从文件或 stdin 替换备注
+  --download                             attachments 模式下下载附件到本地
+  --out <dir>                            attachments 下载输出目录（默认私有临时目录）
   --list <uuid|prefix>                   临时指定清单 ID（配合 --personal 支持个人清单前缀）
   --personal                             操作个人清单或个人待办
   --shared                               操作共享清单或共享待办
@@ -285,6 +354,416 @@ function createClientForAuth(
   })
 }
 
+function assertMaxPositionals(positionals: string[], max: number, usage: string): void {
+  if (positionals.length > max) {
+    throw new YunleTodoError(
+      400,
+      'invalid_args',
+      `检测到多余参数: ${positionals.slice(max).join(' ')}。用法: ${usage}`,
+    )
+  }
+}
+
+function concatBytes(chunks: Uint8Array[], total: number): Uint8Array {
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return merged
+}
+
+async function readNoteInput(
+  sourcePath: string,
+  cwd: string,
+  stdinOption?: AsyncIterable<Uint8Array | string> | string,
+): Promise<string> {
+  const maxBytes = MAX_PERSONAL_VALUE_BYTES
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  const decodeStrict = (bytes: Uint8Array): string => {
+    try {
+      return decoder.decode(bytes)
+    }
+    catch {
+      throw new YunleTodoError(400, 'invalid_input', '备注输入不是有效的 UTF-8 文本')
+    }
+  }
+
+  if (sourcePath === '-') {
+    if (typeof stdinOption === 'string') {
+      const bytes = new TextEncoder().encode(stdinOption)
+      if (bytes.byteLength > maxBytes)
+        throw new YunleTodoError(413, 'payload_too_large', '备注输入超出 64 KiB 上限')
+      return stdinOption
+    }
+    const stream = stdinOption ?? process.stdin
+    const chunks: Uint8Array[] = []
+    let total = 0
+    for await (const chunk of stream) {
+      const buf = typeof chunk === 'string'
+        ? new TextEncoder().encode(chunk)
+        : chunk
+      total += buf.byteLength
+      if (total > maxBytes)
+        throw new YunleTodoError(413, 'payload_too_large', '备注输入超出 64 KiB 上限')
+      chunks.push(buf)
+    }
+    return decodeStrict(concatBytes(chunks, total))
+  }
+
+  const resolvedPath = resolve(cwd, sourcePath)
+  let fd: number
+  try {
+    fd = openSync(resolvedPath, 'r')
+  }
+  catch {
+    throw new YunleTodoError(400, 'invalid_input', `无法读取备注文件: ${resolvedPath}`)
+  }
+  try {
+    const chunks: Uint8Array[] = []
+    const buf = new Uint8Array(8192)
+    let total = 0
+    for (;;) {
+      const bytesRead = readSync(fd, buf, 0, buf.byteLength, null)
+      if (bytesRead === 0)
+        break
+      total += bytesRead
+      if (total > maxBytes)
+        throw new YunleTodoError(413, 'payload_too_large', `备注文件超出 64 KiB 上限: ${sourcePath}`)
+      chunks.push(buf.slice(0, bytesRead))
+    }
+    return decodeStrict(concatBytes(chunks, total))
+  }
+  finally {
+    closeSync(fd)
+  }
+}
+
+function buildQueryFilterFromFlags(
+  values: {
+    'all'?: boolean
+    'status'?: string
+    'assignee'?: string
+    'search'?: string
+    'my-day'?: boolean
+    'important'?: boolean
+    'due-before'?: string
+    'updated-since'?: string
+    'sort'?: string
+    'limit'?: string
+  },
+  currentUid: string,
+  searchOverride?: string,
+): TaskQueryFilter {
+  const search = searchOverride ?? values.search
+  const dueFilter = values['due-before'] !== undefined
+    ? parseDueBeforeFilter(values['due-before'])
+    : undefined
+  return {
+    all: Boolean(values.all),
+    statusCsv: values.status,
+    assignee: values.assignee,
+    currentUid,
+    ...(search?.trim()
+      ? {
+          search: search.trim(),
+        }
+      : {}),
+    ...(values['my-day']
+      ? {
+          myDay: true,
+          todayDateKey: formatLocalDateKey(),
+        }
+      : {}),
+    ...(values.important
+      ? { important: true }
+      : {}),
+    ...(dueFilter?.dateKey
+      ? { dueBeforeDateKey: dueFilter.dateKey }
+      : {}),
+    ...(dueFilter?.timestampMs !== undefined
+      ? { dueBeforeMs: dueFilter.timestampMs }
+      : {}),
+    ...(values['updated-since'] !== undefined
+      ? {
+          updatedSinceMs: parseUpdatedSinceMs(values['updated-since']),
+        }
+      : {}),
+    ...(values.sort !== undefined
+      ? {
+          sort: parseTaskSortField(values.sort),
+        }
+      : {}),
+    ...(values.limit !== undefined
+      ? {
+          limit: parsePositiveIntFlag(values.limit, '--limit', 1, 500),
+        }
+      : {}),
+  }
+}
+
+interface AllScopesData {
+  personalSnapshot: PersonalSnapshot
+  sharedSnapshots: SharedListSnapshot[]
+  sharedUnavailable: boolean
+  failedSharedListIds: string[]
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = Array.from<R>({ length: items.length })
+  let nextIndex = 0
+  const workers = Array.from({
+    length: Math.min(Math.max(concurrency, 1), items.length),
+  }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++
+      results[idx] = await fn(items[idx])
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+async function loadAllScopesData(
+  client: YunleTodoClient,
+  options: { skipPersonal?: boolean, skipShared?: boolean, concurrency?: number } = {},
+): Promise<AllScopesData> {
+  let sharedUnavailable = false
+  const failedSharedListIds: string[] = []
+  const emptyPersonal: PersonalSnapshot = {
+    lists: [],
+    tasks: [],
+    listSummaries: [],
+    inbox: { activeTaskCount: 0, completedTaskCount: 0 },
+  }
+
+  const [personalRes, sharedRes] = await Promise.all([
+    options.skipPersonal
+      ? Promise.resolve({ snapshot: emptyPersonal, uid: '' })
+      : client.getPersonalSnapshot(),
+    options.skipShared
+      ? Promise.resolve({ lists: [] as SharedListSummary[], uid: undefined as string | undefined })
+      : client.listSharedLists().catch((error) => {
+          if (isSharedListsUnavailableError(error)) {
+            sharedUnavailable = true
+            return { lists: [] as SharedListSummary[], uid: undefined as string | undefined }
+          }
+          throw error
+        }),
+  ])
+
+  const snapshots = await mapWithConcurrency(
+    sharedRes.lists,
+    options.concurrency ?? 5,
+    async (list) => {
+      try {
+        const snapRes = await client.getSharedListSnapshot(list.id)
+        return snapRes.modified
+          ? snapRes.snapshot
+          : null
+      }
+      catch (error) {
+        if (isSharedListsUnavailableError(error)) {
+          sharedUnavailable = true
+          failedSharedListIds.push(list.id)
+          return null
+        }
+        throw error
+      }
+    },
+  )
+
+  return {
+    personalSnapshot: personalRes.snapshot,
+    sharedSnapshots: snapshots.filter((s): s is SharedListSnapshot => s !== null),
+    sharedUnavailable,
+    failedSharedListIds,
+  }
+}
+
+interface CrossScopeTaskMatch {
+  scope: 'personal' | 'shared'
+  id: string
+  listId: string | null
+  listTitle: string
+  title: string
+  presentation: UnifiedTaskPresentation
+  personalTask?: PersonalTaskRecord
+  sharedSnapshot?: SharedListSnapshot
+  sharedTask?: SharedTaskRecord
+}
+
+function findCrossScopeTasksByIdOrPrefix(data: AllScopesData, idOrPrefix: string): CrossScopeTaskMatch[] {
+  const query = idOrPrefix.trim().toLowerCase()
+  if (!query)
+    throw new YunleTodoError(400, 'invalid_id', '请提供待办 ID 或 ID 前缀')
+  const isFullUuid = isValidUuid(query)
+  const listTitleMap = new Map(data.personalSnapshot.listSummaries.map(l => [l.id, l.title]))
+
+  const matches: CrossScopeTaskMatch[] = []
+  for (const task of data.personalSnapshot.tasks) {
+    if (task.deletedAt !== null || task.value === null)
+      continue
+    const taskIdLower = task.id.toLowerCase()
+    const hit = isFullUuid
+      ? taskIdLower === query
+      : taskIdLower.startsWith(query)
+    if (!hit)
+      continue
+    const listTitle = task.value.listId
+      ? (listTitleMap.get(task.value.listId) ?? task.value.listId)
+      : '收件箱'
+    matches.push({
+      scope: 'personal',
+      id: task.id,
+      listId: task.value.listId ?? null,
+      listTitle,
+      title: task.value.title,
+      presentation: toPersonalPresentation(task, listTitle),
+      personalTask: task,
+    })
+  }
+  for (const snapshot of data.sharedSnapshots) {
+    for (const task of snapshot.tasks) {
+      if (task.deletedAt !== null || task.value === null)
+        continue
+      const taskIdLower = task.id.toLowerCase()
+      const hit = isFullUuid
+        ? taskIdLower === query
+        : taskIdLower.startsWith(query)
+      if (!hit)
+        continue
+      matches.push({
+        scope: 'shared',
+        id: task.id,
+        listId: snapshot.list.id,
+        listTitle: snapshot.list.title,
+        title: task.value.title,
+        presentation: toSharedPresentation(task, snapshot.list.id, snapshot.list.title),
+        sharedSnapshot: snapshot,
+        sharedTask: task,
+      })
+    }
+  }
+  return matches
+}
+
+function throwAmbiguousCrossScopeError(idOrPrefix: string, matches: CrossScopeTaskMatch[]): never {
+  const summary = matches
+    .slice(0, 6)
+    .map(m => `${m.id.slice(0, 8)} [${m.scope}:${m.listTitle}] (${m.title})`)
+    .join(', ')
+  throw new YunleTodoError(
+    409,
+    'ambiguous_task_id',
+    `ID "${idOrPrefix}" 跨范围匹配到多条待办，请显式指定 --personal / --inbox / --list <id>: ${summary}`,
+    {
+      matches: matches.map(m => ({
+        id: m.id,
+        scope: m.scope,
+        listId: m.listId,
+        listTitle: m.listTitle,
+        title: m.title,
+      })),
+    },
+  )
+}
+
+async function queryAllScopesTasks(
+  client: YunleTodoClient,
+  filter: TaskQueryFilter,
+  options: { tag?: string, scopeMode?: 'all' | 'personal' | 'shared' } = {},
+): Promise<{
+  header: string
+  tasks: UnifiedTaskPresentation[]
+  compactTasks: ReturnType<typeof toCompactTaskItem>[]
+  totalCount: number
+  truncated: boolean
+  sharedUnavailable: boolean
+}> {
+  const scopeMode = options.scopeMode ?? 'all'
+  const tag = options.tag
+  const statusSet = filter.statusCsv
+    ? new Set(filter.statusCsv.split(',').map(parseTodoStatus))
+    : null
+  const assigneeUid = filter.assignee
+    ? (filter.assignee === 'me'
+        ? filter.currentUid
+        : filter.assignee.trim())
+    : null
+
+  const skipPersonal = scopeMode === 'shared' || Boolean(assigneeUid)
+  const skipShared = scopeMode === 'personal' || Boolean(filter.myDay)
+  const data = await loadAllScopesData(client, { skipPersonal, skipShared })
+
+  const listTitleMap = new Map(data.personalSnapshot.listSummaries.map(l => [l.id, l.title]))
+  const items: Array<{ presentation: UnifiedTaskPresentation, raw: UnifiedTaskPresentation }> = []
+
+  if (!skipPersonal) {
+    let personalTasks = data.personalSnapshot.tasks.filter(t => t.value !== null && t.deletedAt === null)
+    if (tag)
+      personalTasks = filterPersonalTasksByTag(personalTasks, tag)
+    if (!filter.all && !statusSet)
+      personalTasks = personalTasks.filter(t => t.value?.status !== 'completed')
+    if (statusSet)
+      personalTasks = personalTasks.filter(t => t.value && statusSet.has(t.value.status))
+    for (const task of personalTasks) {
+      const listTitle = task.value?.listId
+        ? (listTitleMap.get(task.value.listId) ?? task.value.listId)
+        : '收件箱'
+      const pres = toPersonalPresentation(task, listTitle)
+      items.push({ presentation: pres, raw: pres })
+    }
+  }
+
+  for (const snapshot of data.sharedSnapshots) {
+    let sharedTasks = snapshot.tasks.filter(t => t.value !== null && t.deletedAt === null)
+    if (tag)
+      sharedTasks = filterTasksByTag(sharedTasks, tag)
+    if (!filter.all && !statusSet)
+      sharedTasks = sharedTasks.filter(t => t.value?.status !== 'completed')
+    if (statusSet)
+      sharedTasks = sharedTasks.filter(t => t.value && statusSet.has(t.value.status))
+    if (assigneeUid)
+      sharedTasks = sharedTasks.filter(t => t.value?.assigneeUid === assigneeUid)
+    for (const task of sharedTasks) {
+      const pres = toSharedPresentation(task, snapshot.list.id, snapshot.list.title)
+      items.push({ presentation: pres, raw: pres })
+    }
+  }
+
+  const filtered = filterAndSortPresentations(items, filter)
+  const finalTasks = filtered.items.map(i => i.presentation)
+  const countLabel = filtered.truncated
+    ? `${finalTasks.length}/${filtered.totalCount} 项`
+    : `${finalTasks.length} 项`
+  const scopeLabel = scopeMode === 'personal'
+    ? '个人待办'
+    : scopeMode === 'shared'
+      ? '共享待办'
+      : '全部清单'
+  const header = `${scopeLabel}${tag
+    ? ` (#${normalizeTag(tag)})`
+    : ''}${filter.search
+    ? ` · 搜索 "${filter.search}"`
+    : ''} · ${countLabel}${data.sharedUnavailable
+    ? '（部分或全部共享清单暂不可用）'
+    : ''}`
+  return {
+    header,
+    tasks: finalTasks,
+    compactTasks: finalTasks.map(toCompactTaskItem),
+    totalCount: filtered.totalCount,
+    truncated: filtered.truncated,
+    sharedUnavailable: data.sharedUnavailable,
+  }
+}
+
 export async function runCli(options: RunCliOptions = {}): Promise<number> {
   const argv = options.argv ?? process.argv.slice(2)
   const cwd = options.cwd ?? process.cwd()
@@ -330,12 +809,33 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         'no-git-remote': { type: 'boolean', default: false },
         'trust-repo': { type: 'boolean', default: false },
         'all': { type: 'boolean', default: false },
+        'all-scopes': { type: 'boolean', default: false },
+        'compact': { type: 'boolean', default: false },
+        'search': { type: 'string' },
+        'my-day': { type: 'boolean', default: false },
+        'no-my-day': { type: 'boolean', default: false },
+        'my-day-date': { type: 'string' },
+        'due-before': { type: 'string' },
+        'updated-since': { type: 'string' },
+        'sort': { type: 'string' },
+        'limit': { type: 'string' },
+        'to': { type: 'string' },
+        'to-inbox': { type: 'boolean', default: false },
         'status': { type: 'string' },
         'assignee': { type: 'string' },
         'note': { type: 'string' },
+        'note-file': { type: 'string' },
         'note-append': { type: 'string' },
+        'note-append-file': { type: 'string' },
         'note-replace': { type: 'string' },
+        'note-replace-file': { type: 'string' },
+        'download': { type: 'boolean', default: false },
+        'out': { type: 'string' },
         'step': { type: 'string', multiple: true },
+        'step-add': { type: 'string', multiple: true },
+        'step-check': { type: 'string', multiple: true },
+        'step-uncheck': { type: 'string', multiple: true },
+        'step-remove': { type: 'string', multiple: true },
         'link': { type: 'string', multiple: true },
         'link-title': { type: 'string', multiple: true },
         'important': { type: 'boolean', default: false },
@@ -360,7 +860,17 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       throw new YunleTodoError(400, 'invalid_args', '--inbox 与 --shared 不能同时指定')
     if (values.inbox && values.list)
       throw new YunleTodoError(400, 'invalid_args', '--inbox 与 --list 不能同时指定')
+    if (values['all-scopes'] && (values.personal || values.shared || values.inbox || values.list))
+      throw new YunleTodoError(400, 'invalid_args', '--all-scopes 不能与 --personal / --shared / --inbox / --list 同时指定')
+    if (values['my-day'] && values['no-my-day'])
+      throw new YunleTodoError(400, 'invalid_args', '--my-day 与 --no-my-day 不能同时指定')
+    if (values['my-day-date'] !== undefined && (values['my-day'] || values['no-my-day']))
+      throw new YunleTodoError(400, 'invalid_args', '--my-day-date 不能与 --my-day / --no-my-day 同时指定')
+    if (values.to !== undefined && values['to-inbox'])
+      throw new YunleTodoError(400, 'invalid_args', '--to 与 --to-inbox 不能同时指定')
     const command = positionals[0]
+    if (values['all-scopes'] && command !== 'tasks' && command !== 'search')
+      throw new YunleTodoError(400, 'invalid_args', '--all-scopes 仅支持用于 tasks 或 search 命令')
     if (values.help || !command || command === 'help') {
       stdout(HELP_TEXT.trimEnd())
       return 0
@@ -1095,6 +1605,127 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       return 0
     }
 
+    if (command === 'bindings') {
+      const allBindings = await bindingStore.list()
+      const profileKey = buildProfileKey(authConfig.authOrigin, authConfig.apiOrigin, authConfig.clientId)
+      let currentUid: string | null = null
+      try {
+        const storedSession = await store.get(profileKey)
+        currentUid = storedSession?.uid ?? null
+      }
+      catch {
+        currentUid = null
+      }
+      let currentBinding: ResolvedBinding | null = null
+      let currentBindingError: string | null = null
+      try {
+        if (currentUid) {
+          currentBinding = await resolveBinding({
+            cwd,
+            bindingStore,
+            apiOrigin: authConfig.apiOrigin,
+            expectedUid: currentUid,
+          })
+        }
+        else {
+          // When logged out or credential lookup failed, never surface another account's local bindings.
+          let dir = realpathSync(cwd)
+          while (true) {
+            const suggestion = readRepoBindingSuggestion(dir)
+            if (suggestion) {
+              currentBinding = {
+                source: 'repo-untrusted',
+                directory: dir,
+                sharedListId: suggestion.sharedListId,
+                tag: suggestion.tag,
+              }
+              break
+            }
+            const parent = dirname(dir)
+            if (parent === dir)
+              break
+            dir = parent
+          }
+        }
+      }
+      catch (error) {
+        if (error instanceof YunleTodoError && (error.code === 'ambiguous_git_remote_binding' || error.code === 'invalid_repo_binding'))
+          currentBindingError = error.message
+        else
+          throw error
+      }
+      const entries = Object.entries(allBindings)
+        .filter(([, binding]) => {
+          if (values.all)
+            return true
+          if (!currentUid)
+            return false
+          if (binding.apiOrigin !== authConfig.apiOrigin)
+            return false
+          if (binding.expectedUid !== currentUid)
+            return false
+          return true
+        })
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([directory, binding]) => ({
+          directory,
+          ...binding,
+        }))
+
+      const lines: string[] = []
+      if (currentBinding) {
+        const currentTarget = currentBinding.scope === 'personal'
+          ? (currentBinding.personalListTitle || (currentBinding.personalListId ?? '收件箱'))
+          : `${currentBinding.sharedListTitle ?? currentBinding.sharedListId} (${currentBinding.sharedListId})`
+        lines.push(`当前目录 (${cwd}): [${currentBinding.source}] ${currentTarget}${currentBinding.tag
+          ? ` #${currentBinding.tag}`
+          : ''}`)
+      }
+      else if (currentBindingError) {
+        lines.push(`当前目录 (${cwd}): 解析失败 - ${currentBindingError}`)
+      }
+      else {
+        lines.push(`当前目录 (${cwd}): 未绑定`)
+      }
+      lines.push('')
+      lines.push(values.all
+        ? `全部本机绑定 (${entries.length}):`
+        : !currentUid
+            ? '当前未登录，未列出账号专属绑定（如需查看全部环境与历史账号绑定请加 --all）。'
+            : `当前环境本机绑定 (${entries.length}):`)
+      if (entries.length === 0 && (values.all || currentUid)) {
+        lines.push('  (暂无本机绑定)')
+      }
+      else {
+        for (const entry of entries) {
+          const scopeLabel = entry.scope === 'personal'
+            ? 'personal'
+            : 'shared'
+          const targetLabel = entry.scope === 'personal'
+            ? (entry.personalListTitle || (entry.personalListId ?? '收件箱'))
+            : `${entry.sharedListTitle ?? entry.sharedListId} (${entry.sharedListId})`
+          const tagLabel = entry.tag
+            ? ` #${entry.tag}`
+            : ''
+          const remoteLabel = entry.gitRemote
+            ? ` [${entry.gitRemote}]`
+            : ''
+          lines.push(`  ${entry.directory} -> (${scopeLabel}) ${targetLabel}${tagLabel}${remoteLabel}`)
+        }
+      }
+      emit({
+        cwd,
+        apiOrigin: authConfig.apiOrigin,
+        currentUid,
+        currentBinding,
+        ...(currentBindingError
+          ? { currentBindingError }
+          : {}),
+        bindings: entries,
+      }, lines.join('\n'))
+      return 0
+    }
+
     if (command === 'unbind') {
       const removed = await bindingStore.delete(cwd)
       let repoRemoved = false
@@ -1122,17 +1753,455 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       fetchImpl: options.fetchImpl,
     })
     const client = createClientForAuth(authConfig, store, env, options.fetchImpl, session.uid)
+    const flagTag = values.tag?.[0]
+
+    const hasExplicitScopeFlag = Boolean(values.personal || values.shared || values.inbox || values.list)
+    if (command === 'brief') {
+      assertMaxPositionals(positionals, 1, 'ylf-todo brief [--limit <1-100>]')
+      const limit = parsePositiveIntFlag(values.limit, '--limit', 1, 100) ?? 20
+      const now = new Date()
+      const todayKey = formatLocalDateKey(now)
+      const dueSoonEndKey = formatLocalDateKey(addLocalDays(now, 3))
+      const recentCutoffMs = now.getTime() - 7 * 86_400_000
+      const [data, allBindings] = await Promise.all([
+        loadAllScopesData(client),
+        bindingStore.list(),
+      ])
+      const listTitleMap = new Map(data.personalSnapshot.listSummaries.map(l => [l.id, l.title]))
+      const activeTasks: UnifiedTaskPresentation[] = []
+      for (const task of data.personalSnapshot.tasks) {
+        if (task.deletedAt !== null || task.value === null || task.value.status === 'completed')
+          continue
+        const listTitle = task.value.listId
+          ? (listTitleMap.get(task.value.listId) ?? task.value.listId)
+          : '收件箱'
+        activeTasks.push(toPersonalPresentation(task, listTitle))
+      }
+      for (const snapshot of data.sharedSnapshots) {
+        for (const task of snapshot.tasks) {
+          if (task.deletedAt !== null || task.value === null || task.value.status === 'completed')
+            continue
+          activeTasks.push(toSharedPresentation(task, snapshot.list.id, snapshot.list.title))
+        }
+      }
+
+      const sortByUpdated = (list: UnifiedTaskPresentation[]) =>
+        [...list].sort((a, b) => comparePresentations(a, b, 'updated'))
+      const sortByDue = (list: UnifiedTaskPresentation[]) =>
+        [...list].sort((a, b) => comparePresentations(a, b, 'due'))
+      const sortMyDay = (list: UnifiedTaskPresentation[]) =>
+        [...list].sort((a, b) => comparePresentations(a, b, 'importance') || comparePresentations(a, b, 'updated'))
+
+      const inProgressAll = sortByUpdated(activeTasks.filter(t => t.status === 'inProgress'))
+      const waitingAll = sortByUpdated(activeTasks.filter(t => t.status === 'waitingOnOthers'))
+      const myDayAll = sortMyDay(activeTasks.filter(t => isPersonalTaskInTodayView(t, todayKey)))
+      const overdueAll = sortByDue(activeTasks.filter((t) => {
+        const k = extractDueDateKey(t.dueDateTime)
+        return Boolean(k && k < todayKey)
+      }))
+      const dueSoonAll = sortByDue(activeTasks.filter((t) => {
+        const k = extractDueDateKey(t.dueDateTime)
+        return Boolean(k && k >= todayKey && k <= dueSoonEndKey)
+      }))
+      const recentAll = sortByUpdated(activeTasks.filter((t) => {
+        if (!t.updatedAt)
+          return false
+        const ms = Date.parse(t.updatedAt)
+        return !Number.isNaN(ms) && ms >= recentCutoffMs
+      }))
+
+      const bindings = Object.entries(allBindings)
+        .filter(([, b]) => b.apiOrigin === authConfig.apiOrigin && b.expectedUid === session.uid)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([directory, b]) => ({
+          directory,
+          scope: b.scope === 'personal'
+            ? 'personal'
+            : 'shared',
+          listId: b.scope === 'personal'
+            ? (b.personalListId ?? null)
+            : b.sharedListId,
+          listTitle: b.scope === 'personal'
+            ? (b.personalListTitle ?? '收件箱')
+            : (b.sharedListTitle ?? b.sharedListId),
+          ...(b.tag
+            ? { tag: b.tag }
+            : {}),
+        }))
+
+      const counts = {
+        activeTotal: activeTasks.length,
+        inProgress: inProgressAll.length,
+        waitingOnOthers: waitingAll.length,
+        myDay: myDayAll.length,
+        overdue: overdueAll.length,
+        dueSoon: dueSoonAll.length,
+        recentUpdates: recentAll.length,
+      }
+      const buckets = {
+        inProgress: inProgressAll.slice(0, limit).map(toCompactTaskItem),
+        waitingOnOthers: waitingAll.slice(0, limit).map(toCompactTaskItem),
+        myDay: myDayAll.slice(0, limit).map(toCompactTaskItem),
+        overdue: overdueAll.slice(0, limit).map(toCompactTaskItem),
+        dueSoon: dueSoonAll.slice(0, limit).map(toCompactTaskItem),
+        recentUpdates: recentAll.slice(0, limit).map(toCompactTaskItem),
+      }
+      const sections: Array<[string, UnifiedTaskPresentation[], number]> = [
+        [
+          '进行中',
+          inProgressAll.slice(0, limit),
+          counts.inProgress,
+        ],
+        [
+          '待验收',
+          waitingAll.slice(0, limit),
+          counts.waitingOnOthers,
+        ],
+        [
+          '我的一天',
+          myDayAll.slice(0, limit),
+          counts.myDay,
+        ],
+        [
+          '已逾期',
+          overdueAll.slice(0, limit),
+          counts.overdue,
+        ],
+        [
+          '3日内到期',
+          dueSoonAll.slice(0, limit),
+          counts.dueSoon,
+        ],
+        [
+          '近7日更新',
+          recentAll.slice(0, limit),
+          counts.recentUpdates,
+        ],
+      ]
+      const lines = [
+        `云待办巡检简报 (${todayKey}) · 活跃 ${counts.activeTotal} 项${data.sharedUnavailable
+          ? '（部分或全部共享清单暂不可用）'
+          : ''}`,
+      ]
+      for (const [label, items, total] of sections) {
+        lines.push(`\n${label} (${total}${total > items.length
+          ? `，显示前 ${items.length}`
+          : ''}):`)
+        if (items.length === 0) {
+          lines.push('  (无)')
+        }
+        else {
+          lines.push(...items.map(t => `  [${t.scope === 'shared'
+            ? '共享'
+            : '个人'}] ${formatUnifiedTaskSummary(t, { showListLabel: true })}`))
+        }
+      }
+      emit({
+        generatedAt: now.toISOString(),
+        todayKey,
+        limit,
+        ...(data.sharedUnavailable
+          ? { sharedUnavailable: true }
+          : {}),
+        counts,
+        bindings,
+        buckets,
+      }, lines.join('\n'))
+      return 0
+    }
+
+    if (command === 'search' || (command === 'tasks' && values['all-scopes'])) {
+      const searchQuery = command === 'search'
+        ? positionals.slice(1).join(' ').trim()
+        : values.search
+      if (command === 'search' && !searchQuery)
+        throw new YunleTodoError(400, 'invalid_args', '用法: ylf-todo search <query> [...]')
+      const hasPinnedListTarget = Boolean(values.list || values.inbox)
+      const runAggregated = Boolean(values['all-scopes']) || (command === 'search' && !hasPinnedListTarget)
+      if (runAggregated) {
+        const scopeMode: 'all' | 'personal' | 'shared' = values['all-scopes']
+          ? 'all'
+          : values.personal
+            ? 'personal'
+            : values.shared
+              ? 'shared'
+              : 'all'
+        const filter = buildQueryFilterFromFlags(values, session.uid, searchQuery)
+        const result = await queryAllScopesTasks(client, filter, {
+          tag: flagTag,
+          scopeMode,
+        })
+        const text = result.tasks.length === 0
+          ? `${result.header}\n(无匹配待办)`
+          : `${result.header}\n${result.tasks.map(t => `[${t.scope === 'shared'
+            ? '共享'
+            : '个人'}] ${formatUnifiedTaskSummary(t, { showListLabel: true })}`).join('\n')}`
+        const outTasks = values.compact
+          ? result.compactTasks
+          : result.tasks
+        emit({
+          scope: scopeMode,
+          ...(flagTag
+            ? {
+                tag: normalizeTag(flagTag),
+              }
+            : {}),
+          ...(filter.search
+            ? { query: filter.search }
+            : {}),
+          ...(result.sharedUnavailable
+            ? { sharedUnavailable: true }
+            : {}),
+          totalCount: result.totalCount,
+          returnedCount: outTasks.length,
+          truncated: result.truncated,
+          tasks: outTasks,
+        }, text)
+        return 0
+      }
+    }
+
+    if (command === 'show' && !hasExplicitScopeFlag) {
+      assertMaxPositionals(positionals, 2, 'ylf-todo show <id>')
+      const idOrPrefix = positionals[1]
+      if (!idOrPrefix)
+        throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo show <id>')
+      const existingBinding = await resolveBinding({
+        cwd,
+        bindingStore,
+        flagTag,
+        apiOrigin: authConfig.apiOrigin,
+        expectedUid: session.uid,
+      })
+      if (!existingBinding) {
+        const data = await loadAllScopesData(client)
+        const matches = findCrossScopeTasksByIdOrPrefix(data, idOrPrefix)
+        if (matches.length > 1)
+          throwAmbiguousCrossScopeError(idOrPrefix, matches)
+        if (data.sharedUnavailable) {
+          throw new YunleTodoError(
+            503,
+            'shared_lists_unavailable',
+            `部分或全部共享清单暂不可用，无法确认 "${idOrPrefix}" 在跨范围内的唯一性；请稍后重试或显式指定 --personal --list <id> / --inbox / --list <id>`,
+          )
+        }
+        if (matches.length === 0)
+          throw new YunleTodoError(404, 'task_not_found', `未找到匹配 "${idOrPrefix}" 的待办`)
+        const matched = matches[0]
+        if (matched.scope === 'personal') {
+          emit({ scope: 'personal', task: matched.personalTask }, formatUnifiedTaskDetail(matched.presentation))
+          return 0
+        }
+        emit({ list: matched.sharedSnapshot!.list, task: matched.sharedTask }, formatUnifiedTaskDetail(matched.presentation))
+        return 0
+      }
+    }
+
+    if (command === 'attachments') {
+      assertMaxPositionals(positionals, 3, 'ylf-todo attachments <taskId> [attachmentIdOrIndex] [--download] [--out <dir>] [--force]')
+      const idOrPrefix = positionals[1]
+      const selector = positionals[2]
+      if (!idOrPrefix)
+        throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo attachments <taskId> [attachmentIdOrIndex] [--download] [--out <dir>] [--force]')
+      if (values.shared)
+        throw new YunleTodoError(400, 'unsupported_for_shared', '共享待办不支持附件，仅支持个人待办附件查看与下载')
+
+      let task: PersonalTaskRecord | null = null
+      let taskTitle = ''
+      if (values.inbox || values.personal || values.list) {
+        const resolvedPersonal = await client.getPersonalSnapshot()
+        let scoped = resolvedPersonal.snapshot.tasks.filter(t => t.deletedAt === null && t.value !== null)
+        if (values.inbox) {
+          scoped = scoped.filter(t => !t.value?.listId)
+        }
+        else if (values.list) {
+          const list = findPersonalListByIdOrPrefix(resolvedPersonal.snapshot, values.list)
+          scoped = scoped.filter(t => t.value?.listId === list.id)
+        }
+        task = findPersonalTaskByIdOrPrefix(scoped, idOrPrefix)
+        taskTitle = task.value?.title ?? ''
+      }
+      else {
+        const binding = await resolveBindingForCommand({
+          cwd,
+          bindingStore,
+          flagTag,
+          apiOrigin: authConfig.apiOrigin,
+          uid: session.uid,
+          write: false,
+          trustRepo: Boolean(values['trust-repo']),
+        }).catch((error) => {
+          if (error instanceof YunleTodoError && error.code === 'binding_required')
+            return null
+          throw error
+        })
+        if (binding && binding.scope !== 'personal')
+          throw new YunleTodoError(400, 'unsupported_for_shared', '共享待办不支持附件，仅支持个人待办附件查看与下载')
+        if (binding && binding.scope === 'personal') {
+          const { snapshot } = await client.getPersonalSnapshot()
+          const scoped = snapshot.tasks.filter((t) => {
+            if (t.deletedAt !== null || t.value === null)
+              return false
+            return binding.personalListId
+              ? t.value.listId === binding.personalListId
+              : !t.value.listId
+          })
+          task = findPersonalTaskByIdOrPrefix(scoped, idOrPrefix)
+          taskTitle = task.value?.title ?? ''
+        }
+        else {
+          const data = await loadAllScopesData(client)
+          const matches = findCrossScopeTasksByIdOrPrefix(data, idOrPrefix)
+          if (matches.length > 1)
+            throwAmbiguousCrossScopeError(idOrPrefix, matches)
+          if (data.sharedUnavailable) {
+            throw new YunleTodoError(
+              503,
+              'shared_lists_unavailable',
+              `部分或全部共享清单暂不可用，无法确认 "${idOrPrefix}" 在跨范围内的唯一性；请稍后重试或显式指定 --personal / --inbox`,
+            )
+          }
+          if (matches.length === 0)
+            throw new YunleTodoError(404, 'task_not_found', `未找到匹配 "${idOrPrefix}" 的待办`)
+          if (matches[0].scope !== 'personal' || !matches[0].personalTask)
+            throw new YunleTodoError(400, 'unsupported_for_shared', '共享待办不支持附件，仅支持个人待办附件查看与下载')
+          task = matches[0].personalTask
+          taskTitle = matches[0].title
+        }
+      }
+
+      const entries = parsePersonalTaskAttachmentEntries(task.value?.attachments)
+      let selectedEntries = entries.map((entry, idx) => ({ ...entry, index: idx + 1 }))
+      if (selector) {
+        const trimmedSel = selector.trim()
+        const exact = selectedEntries.filter(e => e.id === trimmedSel)
+        if (exact.length === 1) {
+          selectedEntries = exact
+        }
+        else if (exact.length > 1) {
+          throw new YunleTodoError(409, 'ambiguous_attachment_id', `附件 ID "${trimmedSel}" 存在重复项，请使用 1 开始的序号`)
+        }
+        else if (/^[1-9]\d*$/.test(trimmedSel)) {
+          const idx = Number(trimmedSel) - 1
+          if (idx < 0 || idx >= selectedEntries.length)
+            throw new YunleTodoError(404, 'attachment_not_found', `附件序号超出范围 (1-${selectedEntries.length}): ${trimmedSel}`)
+          selectedEntries = [selectedEntries[idx]]
+        }
+        else {
+          const lower = trimmedSel.toLowerCase()
+          const prefixHits = selectedEntries.filter(e => e.id.toLowerCase().startsWith(lower))
+          if (prefixHits.length === 0)
+            throw new YunleTodoError(404, 'attachment_not_found', `未找到匹配 "${trimmedSel}" 的附件`)
+          if (prefixHits.length > 1)
+            throw new YunleTodoError(409, 'ambiguous_attachment_id', `附件前缀 "${trimmedSel}" 匹配到多项，请提供完整 ID 或序号`)
+          selectedEntries = prefixHits
+        }
+      }
+
+      if (!values.download) {
+        const list = selectedEntries.map(e => e.meta
+          ? e.meta
+          : { id: e.id, invalidMetadata: true as const })
+        const lines = [
+          `附件列表: ${taskTitle} (${task.id}) · ${selectedEntries.length} 项`,
+        ]
+        if (selectedEntries.length === 0) {
+          lines.push('  (无附件)')
+        }
+        else {
+          for (const entry of selectedEntries) {
+            if (!entry.meta) {
+              lines.push(`  ${entry.index}. [元数据不完整] [${entry.id}]`)
+              continue
+            }
+            const att = entry.meta
+            const dims = att.width && att.height
+              ? `, ${att.width}x${att.height}`
+              : ''
+            lines.push(`  ${entry.index}. ${att.name} (${att.contentType}, ${att.size} B${dims}) [${att.id}]`)
+          }
+        }
+        emit({
+          scope: 'personal',
+          taskId: task.id,
+          title: taskTitle,
+          attachments: list,
+        }, lines.join('\n'))
+        return 0
+      }
+
+      if (selectedEntries.length === 0) {
+        emit({
+          scope: 'personal',
+          taskId: task.id,
+          outDir: null,
+          downloaded: [],
+        }, `任务无附件: ${taskTitle} (${task.id})`)
+        return 0
+      }
+
+      for (const entry of selectedEntries) {
+        if (!entry.meta)
+          throw new YunleTodoError(422, 'invalid_attachment_metadata', `附件 ${entry.id} 元数据不完整（缺少合法 sha256、size 或类型）`)
+      }
+
+      const uidHash = createHash('sha256').update(session.uid).digest('hex').slice(0, 12)
+      const outDir = values.out?.trim()
+        ? resolve(cwd, values.out.trim())
+        : join(tmpdir(), `ylf-todo-attachments-${uidHash}`)
+      if (values.out?.trim()) {
+        if (!existsSync(outDir))
+          mkdirSync(outDir, { recursive: true })
+      }
+      else {
+        ensurePrivateTempDir(outDir)
+      }
+
+      const downloaded: Array<{
+        id: string
+        name: string
+        savedPath: string
+        size: number
+        sha256: string
+        contentType: string
+      }> = []
+      for (const entry of selectedEntries) {
+        const meta = entry.meta!
+        const fileName = buildSafeAttachmentFilename(meta.id, meta.name)
+        const destPath = join(outDir, fileName)
+        const saved = await client.downloadAttachment(meta, destPath, {
+          force: Boolean(values.force),
+        })
+        downloaded.push({
+          id: meta.id,
+          name: meta.name,
+          ...saved,
+        })
+      }
+      const lines = [
+        `已下载 ${downloaded.length} 个附件到: ${outDir}`,
+        ...downloaded.map(d => `  - ${d.name} (${d.size} B) -> ${d.savedPath}`),
+      ]
+      emit({
+        scope: 'personal',
+        taskId: task.id,
+        outDir,
+        downloaded,
+      }, lines.join('\n'))
+      return 0
+    }
+
     const isWriteCommand = [
       'add',
       'start',
       'wait',
       'done',
       'update',
+      'move',
       'step',
       'delete',
       'rm',
     ].includes(command)
-    const flagTag = values.tag?.[0]
 
     // Resolve a unified TaskTarget and delegate all task commands through TaskAdapter.
     let target: TaskTarget
@@ -1263,21 +2332,47 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
     const adapter = createTaskAdapter(client, target)
     const showListLabel = target.scope === 'personal' && !target.inbox && !target.listId
 
-    if (command === 'tasks') {
-      const result = await adapter.listTasks({
-        all: Boolean(values.all),
-        statusCsv: values.status,
-        assignee: values.assignee,
-        currentUid: session.uid,
-      })
+    if (command === 'tasks' || command === 'search') {
+      const searchQuery = command === 'search'
+        ? positionals.slice(1).join(' ').trim()
+        : values.search
+      const filter = buildQueryFilterFromFlags(values, session.uid, searchQuery)
+      const result = await adapter.listTasks(filter)
       const text = result.tasks.length === 0
         ? `${result.header}\n(无匹配待办)`
         : `${result.header}\n${result.tasks.map(t => formatUnifiedTaskSummary(t, { showListLabel })).join('\n')}`
-      emit(result.json, text)
+      if (values.compact) {
+        emit({
+          scope: target.scope,
+          ...(target.scope === 'personal'
+            ? {
+                inbox: Boolean(target.inbox),
+                listId: target.listId ?? null,
+              }
+            : {
+                listId: target.listId,
+                listTitle: target.listTitle ?? null,
+              }),
+          ...(target.tag
+            ? { tag: target.tag }
+            : {}),
+          ...(filter.search
+            ? { query: filter.search }
+            : {}),
+          totalCount: result.totalCount,
+          returnedCount: result.compactTasks.length,
+          truncated: result.truncated,
+          tasks: result.compactTasks,
+        }, text)
+      }
+      else {
+        emit(result.json, text)
+      }
       return 0
     }
 
     if (command === 'show') {
+      assertMaxPositionals(positionals, 2, 'ylf-todo show <id>')
       const idOrPrefix = positionals[1]
       if (!idOrPrefix)
         throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo show <id>')
@@ -1290,9 +2385,16 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       const title = positionals.slice(1).join(' ').trim()
       if (!title)
         throw new YunleTodoError(400, 'invalid_title', '用法: ylf-todo add <title> [...]')
+      if (values.note !== undefined && values['note-file'] !== undefined)
+        throw new YunleTodoError(400, 'invalid_args', '--note 与 --note-file 不能同时指定')
       const explicitMutationId = values['mutation-id']
         ? assertUuid(values['mutation-id'], 'mutationId')
         : undefined
+      if (explicitMutationId && values['my-day'])
+        throw new YunleTodoError(400, 'invalid_args', '使用 --mutation-id 幂等创建时请显式传入 --my-day-date YYYY-MM-DD，避免跨午夜重试改变载荷')
+      const note = values['note-file'] !== undefined
+        ? await readNoteInput(values['note-file'], cwd, options.stdin)
+        : values.note
       const explicitTaskId = values['task-id']
         ? assertUuid(values['task-id'], 'taskId')
         : undefined
@@ -1302,10 +2404,15 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           ? 'low'
           : undefined
       const links = buildLinks(values.link, values['link-title'], explicitMutationId)
+      const myDayDate = values['my-day']
+        ? formatLocalDateKey()
+        : values['my-day-date'] !== undefined
+          ? validateDateKey(values['my-day-date'], '--my-day-date')
+          : undefined
       const result = await adapter.addTask({
         title,
-        ...(values.note
-          ? { note: values.note }
+        ...(note
+          ? { note }
           : {}),
         ...(values.step?.length
           ? { steps: values.step }
@@ -1321,6 +2428,9 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           : {}),
         ...(values.due
           ? { due: values.due }
+          : {}),
+        ...(myDayDate
+          ? { myDayDate }
           : {}),
         ...(values['assign-me']
           ? { assignMeUid: session.uid }
@@ -1340,6 +2450,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
     }
 
     if (command === 'start') {
+      assertMaxPositionals(positionals, 2, 'ylf-todo start <id> [--no-assign]')
       const idOrPrefix = positionals[1]
       if (!idOrPrefix)
         throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo start <id>')
@@ -1353,46 +2464,69 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       return 0
     }
 
-    if (command === 'wait') {
+    if (command === 'wait' || command === 'done') {
+      const targetStatus = command === 'wait'
+        ? 'waitingOnOthers'
+        : 'completed'
+      const actionLabel = command === 'wait'
+        ? '已提交待验收'
+        : '已完成'
+      assertMaxPositionals(positionals, 2, `ylf-todo ${command} <id> [--note-append ...] [--link ...] [--step-check ...]`)
       const idOrPrefix = positionals[1]
       if (!idOrPrefix)
-        throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo wait <id> [--note-append ...] [--link ...]')
+        throw new YunleTodoError(400, 'invalid_id', `用法: ylf-todo ${command} <id> [--note-append ...] [--link ...] [--step-check ...]`)
+      if (values['note-append'] !== undefined && values['note-append-file'] !== undefined)
+        throw new YunleTodoError(400, 'invalid_args', '--note-append 与 --note-append-file 不能同时指定')
+      const noteAppend = values['note-append-file'] !== undefined
+        ? await readNoteInput(values['note-append-file'], cwd, options.stdin)
+        : values['note-append']
       const links = buildLinks(values.link, values['link-title'])
-      const result = await adapter.updateTask(idOrPrefix, {
-        status: 'waitingOnOthers',
-        ...(values['note-append']
-          ? { noteAppend: values['note-append'] }
-          : {}),
-        ...(links.length
-          ? { addLinks: links }
-          : {}),
-      })
-      emit(result.json, `已提交待验收: ${formatUnifiedTaskSummary(result.task)}`)
-      return 0
-    }
-
-    if (command === 'done') {
-      const idOrPrefix = positionals[1]
-      if (!idOrPrefix)
-        throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo done <id> [--note-append ...] [--link ...]')
-      const links = buildLinks(values.link, values['link-title'])
-      const result = await adapter.updateTask(idOrPrefix, {
-        status: 'completed',
-        ...(values['note-append']
-          ? { noteAppend: values['note-append'] }
-          : {}),
-        ...(links.length
-          ? { addLinks: links }
-          : {}),
-      })
-      emit(result.json, `已完成: ${formatUnifiedTaskSummary(result.task)}`)
+      const stepRefs: StepMutationRefs | undefined = values['step-check']?.length
+        ? { check: values['step-check'] }
+        : undefined
+      const result = await adapter.updateTask(
+        idOrPrefix,
+        {
+          status: targetStatus,
+          ...(noteAppend
+            ? { noteAppend }
+            : {}),
+          ...(links.length
+            ? { addLinks: links }
+            : {}),
+        },
+        stepRefs
+          ? { stepRefs }
+          : undefined,
+      )
+      emit(result.json, `${actionLabel}: ${formatUnifiedTaskSummary(result.task)}`)
       return 0
     }
 
     if (command === 'update') {
+      assertMaxPositionals(positionals, 2, 'ylf-todo update <id> [...]')
       const idOrPrefix = positionals[1]
       if (!idOrPrefix)
         throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo update <id> [...]')
+      const noteFlagCount = [
+        values['note-append'] !== undefined,
+        values['note-append-file'] !== undefined,
+        values['note-replace'] !== undefined,
+        values['note-replace-file'] !== undefined,
+      ].filter(Boolean).length
+      if (noteFlagCount > 1) {
+        throw new YunleTodoError(
+          400,
+          'invalid_args',
+          '--note-append / --note-append-file / --note-replace / --note-replace-file 互斥，最多只能指定一个',
+        )
+      }
+      const noteAppend = values['note-append-file'] !== undefined
+        ? await readNoteInput(values['note-append-file'], cwd, options.stdin)
+        : values['note-append']
+      const noteReplace = values['note-replace-file'] !== undefined
+        ? await readNoteInput(values['note-replace-file'], cwd, options.stdin)
+        : values['note-replace']
       const links = buildLinks(values.link, values['link-title'])
       const importance = values.important
         ? 'high'
@@ -1415,52 +2549,114 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
                 dateTime: values.due.trim(),
               })
         : undefined
-      const result = await adapter.updateTask(idOrPrefix, {
-        ...(values.title !== undefined
-          ? { title: values.title }
+      const myDayDate = values['my-day']
+        ? formatLocalDateKey()
+        : values['no-my-day']
+          ? null
+          : values['my-day-date'] !== undefined
+            ? (values['my-day-date'].trim().toLowerCase() === 'none'
+                ? null
+                : validateDateKey(values['my-day-date'], '--my-day-date'))
+            : undefined
+      const stepRefs: StepMutationRefs | undefined = (
+        values['step-check']?.length
+        || values['step-uncheck']?.length
+        || values['step-remove']?.length
+      )
+        ? {
+            ...(values['step-check']?.length
+              ? { check: values['step-check'] }
+              : {}),
+            ...(values['step-uncheck']?.length
+              ? { uncheck: values['step-uncheck'] }
+              : {}),
+            ...(values['step-remove']?.length
+              ? { remove: values['step-remove'] }
+              : {}),
+          }
+        : undefined
+      const result = await adapter.updateTask(
+        idOrPrefix,
+        {
+          ...(values.title !== undefined
+            ? { title: values.title }
+            : {}),
+          ...(values.status !== undefined
+            ? {
+                status: parseTodoStatus(values.status),
+              }
+            : {}),
+          ...(importance !== undefined
+            ? { importance }
+            : {}),
+          ...(myDayDate !== undefined
+            ? { myDayDate }
+            : {}),
+          ...(noteAppend !== undefined
+            ? { noteAppend }
+            : {}),
+          ...(noteReplace !== undefined
+            ? { noteReplace }
+            : {}),
+          ...(dueDateTime !== undefined
+            ? { dueDateTime }
+            : {}),
+          ...(assignUid !== undefined
+            ? { assignUid }
+            : {}),
+          ...(links.length
+            ? { addLinks: links }
+            : {}),
+          ...(values['tag-add']?.length
+            ? { addTags: values['tag-add'] }
+            : {}),
+          ...(values['tag-remove']?.length
+            ? { removeTags: values['tag-remove'] }
+            : {}),
+          ...(values['step-add']?.length
+            ? { addSteps: values['step-add'] }
+            : {}),
+        },
+        stepRefs
+          ? { stepRefs }
+          : undefined,
+      )
+      emit(result.json, `已更新: ${formatUnifiedTaskSummary(result.task)}`)
+      return 0
+    }
+
+    if (command === 'move') {
+      assertMaxPositionals(positionals, 2, 'ylf-todo move <id> (--to <personalListIdOrPrefix> | --to-inbox)')
+      const idOrPrefix = positionals[1]
+      if (!idOrPrefix)
+        throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo move <id> (--to <personalListIdOrPrefix> | --to-inbox)')
+      if (!values.to && !values['to-inbox'])
+        throw new YunleTodoError(400, 'invalid_args', '用法: ylf-todo move <id> (--to <personalListIdOrPrefix> | --to-inbox)')
+      const result = await adapter.moveTask(idOrPrefix, {
+        ...(values.to
+          ? { toListIdOrPrefix: values.to }
           : {}),
-        ...(values.status !== undefined
-          ? {
-              status: parseTodoStatus(values.status),
-            }
-          : {}),
-        ...(importance !== undefined
-          ? { importance }
-          : {}),
-        ...(values['note-append'] !== undefined
-          ? { noteAppend: values['note-append'] }
-          : {}),
-        ...(values['note-replace'] !== undefined
-          ? { noteReplace: values['note-replace'] }
-          : {}),
-        ...(dueDateTime !== undefined
-          ? { dueDateTime }
-          : {}),
-        ...(assignUid !== undefined
-          ? { assignUid }
-          : {}),
-        ...(links.length
-          ? { addLinks: links }
-          : {}),
-        ...(values['tag-add']?.length
-          ? { addTags: values['tag-add'] }
-          : {}),
-        ...(values['tag-remove']?.length
-          ? { removeTags: values['tag-remove'] }
+        ...(values['to-inbox']
+          ? { toInbox: true }
           : {}),
       })
-      emit(result.json, `已更新: ${formatUnifiedTaskSummary(result.task)}`)
+      emit(result.json, `已移动到「${result.targetListTitle}」: ${formatUnifiedTaskSummary(result.task)}`)
       return 0
     }
 
     if (command === 'step') {
       const idOrPrefix = positionals[1]
       const action = positionals[2]
-      const arg = positionals.slice(3).join(' ').trim()
-      if (!idOrPrefix || !action || !arg)
-        throw new YunleTodoError(400, 'invalid_args', '用法: ylf-todo step <id> add|check|uncheck|remove <text|stepIdOrIndex>')
+      const rest = positionals.slice(3)
+      if (!idOrPrefix || !action || rest.length === 0)
+        throw new YunleTodoError(400, 'invalid_args', '用法: ylf-todo step <id> add <text> | check <step...|all> | uncheck <step...|all> | remove <step...>')
       if (action !== 'add' && action !== 'check' && action !== 'uncheck' && action !== 'remove')
         throw new YunleTodoError(400, 'invalid_args', `未知的子步骤操作: ${action}（可选: add | check | uncheck | remove）`)
+      const arg = action === 'add'
+        ? rest.join(' ').trim()
+        : rest
+      if (action === 'add' && !arg)
+        throw new YunleTodoError(400, 'invalid_args', '用法: ylf-todo step <id> add <text>')
       const result = await adapter.stepTask(idOrPrefix, action, arg)
       const prefix = action === 'add'
         ? '已添加子步骤'
@@ -1470,6 +2666,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
     }
 
     if (command === 'delete' || command === 'rm') {
+      assertMaxPositionals(positionals, 2, 'ylf-todo delete <id> [--mutation-id <uuid>]')
       const idOrPrefix = positionals[1]
       if (!idOrPrefix)
         throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo delete <id> [--mutation-id <uuid>]')

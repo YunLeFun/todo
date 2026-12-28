@@ -1,9 +1,13 @@
+import type { PersonalTaskRecord } from '../types.js'
+import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../cli.js'
 import { BindingStore, buildProfileKey, FileCredentialStore } from '../storage.js'
+import { formatLocalDateKey } from '../validation.js'
 
 const tempDirs: string[] = []
 function makeTempDir(): string {
@@ -966,5 +970,1321 @@ describe('ylf-todo CLI', () => {
       fetchImpl: mockFetch,
       stdout: () => {},
     })).toBe(0)
+  })
+
+  it('supports bindings, cross-scope compact tasks/search with filters, move, my-day, and atomic batch step updates', async () => {
+    const dir = makeTempDir()
+    const repoDir = join(dir, 'saier')
+    mkdirSync(repoDir, { recursive: true })
+    const env = { ...process.env, YLF_TODO_CONFIG_DIR: dir }
+    const store = new FileCredentialStore({
+      filePath: join(dir, 'creds.json'),
+      lockPath: join(dir, 'creds.lock'),
+    })
+    const bindingStore = new BindingStore({
+      filePath: join(dir, 'bindings.json'),
+      lockPath: join(dir, 'bindings.lock'),
+    })
+    const key = buildProfileKey('https://auth.yunle.fun', 'https://todo-api.yunle.fun', 'todo-cli')
+    await store.set(key, {
+      sessionId: 'sess-ai',
+      uid: 'u1',
+      accessToken: 'valid-at',
+      refreshToken: 'valid-rt',
+      expiresAt: Date.now() + 300_000,
+      scope: 'openid offline_access todos:read todos:write',
+      issuer: 'https://auth.yunle.fun/api/auth',
+      authOrigin: 'https://auth.yunle.fun',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      clientId: 'todo-cli',
+    })
+
+    const personalListId = '11111111-1111-4111-8111-0000000000a1'
+    const otherPersonalListId = '22222222-2222-4222-8222-0000000000b2'
+    const sharedListId = '33333333-3333-4333-8333-0000000000c3'
+    const memberId = '44444444-4444-4444-8444-0000000000d4'
+    const taskInboxId = '55555551-5555-4555-8555-000000000001'
+    const taskProjectId = '55555552-5555-4555-8555-000000000002'
+    const taskSharedId = '55555553-5555-4555-8555-000000000003'
+    const todayKey = formatLocalDateKey()
+    const nowIso = new Date().toISOString()
+    const oldIso = '2026-01-01T00:00:00.000Z'
+
+    await bindingStore.set(repoDir, {
+      sharedListId,
+      sharedListTitle: '一起做项目',
+      tag: 'saier',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      authOrigin: 'https://auth.yunle.fun',
+      expectedUid: 'u1',
+      updatedAt: nowIso,
+    })
+
+    const personalTasks: PersonalTaskRecord[] = [
+      {
+        id: taskInboxId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '整理 saier 灵感',
+          status: 'notStarted',
+          importance: 'high',
+          myDayDate: todayKey,
+          dueDateTime: { dateTime: todayKey },
+          body: {
+            content: '这是一段非常长的备注 '.repeat(20),
+            contentType: 'text',
+          },
+          checklistItems: [
+            { id: 'st-1', displayName: '拆分需求', isChecked: false },
+            { id: 'st-2', displayName: '补充链接', isChecked: false },
+          ],
+          linkedResources: [
+            { webUrl: 'https://example.com', displayName: '设计稿' },
+          ],
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        deletedAt: null,
+      },
+      {
+        id: taskProjectId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '归档旧笔记',
+          status: 'notStarted',
+          importance: 'normal',
+          listId: personalListId,
+        },
+        createdAt: oldIso,
+        updatedAt: oldIso,
+        deletedAt: null,
+      },
+    ]
+
+    const sharedTasks = [
+      {
+        id: taskSharedId,
+        version: 1,
+        value: {
+          title: 'saier 水印插件',
+          status: 'waitingOnOthers' as const,
+          importance: 'normal' as const,
+          tags: ['saier'],
+          assigneeUid: 'u1',
+          checklistItems: [
+            { id: 'sh-1', displayName: '实现导出', isChecked: false },
+            { id: 'sh-2', displayName: '加单测', isChecked: false },
+          ],
+        },
+        createdByUid: 'u1',
+        updatedByUid: 'u1',
+        completedByUid: null,
+        completedAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        deletedAt: null,
+        canDelete: true,
+      },
+    ]
+
+    let sharedUnavailable = false
+    const personalMutations: Array<Record<string, unknown>> = []
+    const sharedMutations: Array<Record<string, unknown>> = []
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/v1/todos/export') {
+        return new Response(JSON.stringify({
+          records: [
+            {
+              id: personalListId,
+              kind: 'list',
+              version: 1,
+              value: { title: '项目' },
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+            {
+              id: otherPersonalListId,
+              kind: 'list',
+              version: 1,
+              value: { title: '灵感池' },
+              updatedAt: nowIso,
+              deletedAt: null,
+            },
+            ...personalTasks,
+          ],
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (url.pathname === '/v1/todos/mutations' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        personalMutations.push(body)
+        const idx = personalTasks.findIndex(t => t.id === body.id)
+        if (idx >= 0) {
+          personalTasks[idx] = {
+            ...personalTasks[idx],
+            version: personalTasks[idx].version + 1,
+            value: body.value as typeof personalTasks[number]['value'],
+          }
+          return new Response(JSON.stringify({ record: personalTasks[idx] }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'u1' },
+          })
+        }
+        const created: PersonalTaskRecord = {
+          id: body.id as string,
+          kind: 'task',
+          version: 1,
+          value: body.value as PersonalTaskRecord['value'],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          deletedAt: null,
+        }
+        personalTasks.push(created)
+        return new Response(JSON.stringify({ record: created }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (url.pathname === '/v1/shared-lists') {
+        if (sharedUnavailable) {
+          return new Response(JSON.stringify({ error: 'shared_lists_unavailable', message: 'unavailable' }), {
+            status: 503,
+            headers: { 'Yunle-Todo-Subject': 'u1' },
+          })
+        }
+        return new Response(JSON.stringify({
+          lists: [
+            {
+              id: sharedListId,
+              title: '一起做项目',
+              ownerUid: 'u1',
+              role: 'owner',
+              membershipInstanceId: memberId,
+              listRevision: '1',
+              allowCollaboratorDelete: false,
+              groupTags: ['saier'],
+              activeTaskCount: 1,
+              completedTaskCount: 0,
+              memberCount: 1,
+              membersPreview: [],
+              updatedAt: nowIso,
+            },
+          ],
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (url.pathname === `/v1/shared-lists/${sharedListId}/snapshot`) {
+        return new Response(JSON.stringify({
+          list: {
+            id: sharedListId,
+            title: '一起做项目',
+            ownerUid: 'u1',
+            role: 'owner',
+            membershipInstanceId: memberId,
+            listRevision: '1',
+            allowCollaboratorDelete: false,
+            groupTags: ['saier'],
+            updatedAt: nowIso,
+          },
+          members: [],
+          tasks: sharedTasks,
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (url.pathname === `/v1/shared-lists/${sharedListId}/mutations` && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        sharedMutations.push(body)
+        sharedTasks[0] = {
+          ...sharedTasks[0],
+          version: sharedTasks[0].version + 1,
+          value: body.value as typeof sharedTasks[0]['value'],
+        }
+        return new Response(JSON.stringify({ task: sharedTasks[0], listRevision: '2' }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const out: string[] = []
+    const err: string[] = []
+
+    // 1. bindings --json (pure local read)
+    expect(await runCli({
+      argv: ['bindings', '--json'],
+      cwd: repoDir,
+      env,
+      store,
+      bindingStore,
+      stdout: s => out.push(s),
+      stderr: s => err.push(s),
+    })).toBe(0)
+    const bindingsJson = JSON.parse(out.join('\n')) as {
+      currentBinding: { source: string, sharedListId: string }
+      bindings: Array<{ directory: string, sharedListId: string }>
+    }
+    expect(bindingsJson.currentBinding.source).toBe('local')
+    expect(bindingsJson.currentBinding.sharedListId).toBe(sharedListId)
+    expect(bindingsJson.bindings).toHaveLength(1)
+
+    // 2. tasks --all-scopes --compact --sort updated --limit 2 --json
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'tasks',
+        '--all-scopes',
+        '--compact',
+        '--sort',
+        'updated',
+        '--limit',
+        '2',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const compactAll = JSON.parse(out.join('\n')) as {
+      scope: string
+      totalCount: number
+      returnedCount: number
+      truncated: boolean
+      tasks: Array<{ id: string, scope: string, notePreview?: string, hasNote: boolean, stepProgress?: string }>
+    }
+    expect(compactAll.scope).toBe('all')
+    expect(compactAll.totalCount).toBe(3)
+    expect(compactAll.returnedCount).toBe(2)
+    expect(compactAll.truncated).toBe(true)
+    const inboxCompact = compactAll.tasks.find(t => t.id === taskInboxId)
+    expect(inboxCompact?.hasNote).toBe(true)
+    expect(inboxCompact?.notePreview?.endsWith('…')).toBe(true)
+    expect(inboxCompact?.stepProgress).toBe('0/2')
+
+    // 3. search across all scopes with compact output + graceful 503 degradation
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'search',
+        'saier',
+        '--compact',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const searchRes = JSON.parse(out.join('\n')) as { totalCount: number, tasks: Array<{ id: string }> }
+    expect(searchRes.totalCount).toBe(2)
+
+    sharedUnavailable = true
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'tasks',
+        '--all-scopes',
+        '--compact',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const degradedRes = JSON.parse(out.join('\n')) as { sharedUnavailable?: boolean, totalCount: number }
+    expect(degradedRes.sharedUnavailable).toBe(true)
+    expect(degradedRes.totalCount).toBe(2)
+    sharedUnavailable = false
+
+    // 4. filter flags: --my-day, --important, --due-before, --updated-since
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'tasks',
+        '--personal',
+        '--my-day',
+        '--important',
+        '--due-before',
+        'today',
+        '--updated-since',
+        '24h',
+        '--compact',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const filteredPersonal = JSON.parse(out.join('\n')) as { totalCount: number, tasks: Array<{ id: string }> }
+    expect(filteredPersonal.totalCount).toBe(1)
+    expect(filteredPersonal.tasks[0].id).toBe(taskInboxId)
+
+    // 5. move personal task inbox -> list, list -> inbox; shared task move rejected
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'move',
+        taskInboxId.slice(0, 8),
+        '--inbox',
+        '--to',
+        otherPersonalListId.slice(0, 8),
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const moveRes = JSON.parse(out.join('\n')) as { targetListId: string, targetListTitle: string }
+    expect(moveRes.targetListId).toBe(otherPersonalListId)
+    expect(moveRes.targetListTitle).toBe('灵感池')
+
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'move',
+        taskInboxId.slice(0, 8),
+        '--personal',
+        '--to-inbox',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).targetListId).toBeNull()
+
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'move',
+        taskSharedId.slice(0, 8),
+        '--to-inbox',
+        '--json',
+      ],
+      cwd: repoDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('unsupported_for_shared')
+
+    // 6. add & update with --my-day / --no-my-day / --my-day-date and atomic steps
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'add',
+        '今日新任务',
+        '--inbox',
+        '--my-day',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const createdRec = JSON.parse(out.join('\n')).record as { value: { myDayDate?: string } }
+    expect(createdRec.value.myDayDate).toBe(todayKey)
+
+    const mutCountBefore = personalMutations.length
+    expect(await runCli({
+      argv: [
+        'update',
+        taskInboxId.slice(0, 8),
+        '--inbox',
+        '--no-my-day',
+        '--step-check',
+        '1,2',
+        '--step-add',
+        '回归验收',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+    expect(personalMutations.length).toBe(mutCountBefore + 1)
+    const updatedVal = personalMutations[personalMutations.length - 1].value as {
+      myDayDate?: string
+      checklistItems: Array<{ displayName: string, isChecked: boolean }>
+    }
+    expect(updatedVal.myDayDate).toBeUndefined()
+    expect(updatedVal.checklistItems.map(s => s.isChecked)).toEqual([true, true, false])
+
+    // 7. step remove all MUST be rejected; wait --step-check all works atomically on shared task
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'step',
+        taskSharedId.slice(0, 8),
+        'remove',
+        'all',
+        '--json',
+      ],
+      cwd: repoDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_step')
+
+    const sharedMutBefore = sharedMutations.length
+    expect(await runCli({
+      argv: [
+        'wait',
+        taskSharedId.slice(0, 8),
+        '--step-check',
+        'all',
+        '--note-append',
+        '全部就绪',
+        '--json',
+      ],
+      cwd: repoDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+    expect(sharedMutations.length).toBe(sharedMutBefore + 1)
+    const sharedVal = sharedMutations[sharedMutations.length - 1].value as {
+      status: string
+      checklistItems: Array<{ isChecked: boolean }>
+    }
+    expect(sharedVal.status).toBe('waitingOnOthers')
+    expect(sharedVal.checklistItems.every(s => s.isChecked)).toBe(true)
+
+    // 8. step check 1 2 (space-separated) works in a single mutation
+    const mutBeforeSpace = personalMutations.length
+    expect(await runCli({
+      argv: [
+        'step',
+        taskInboxId.slice(0, 8),
+        'uncheck',
+        '1',
+        '2',
+        '--inbox',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+    expect(personalMutations.length).toBe(mutBeforeSpace + 1)
+    const uncheckedVal = personalMutations[personalMutations.length - 1].value as {
+      checklistItems: Array<{ isChecked: boolean }>
+    }
+    expect(uncheckedVal.checklistItems.map(s => s.isChecked)).toEqual([false, false, false])
+  })
+
+  it('covers Round-2 review fixes, cross-scope show, brief, attachments, and note-file/stdin', async () => {
+    const dir = makeTempDir()
+    const unboundDir = join(dir, 'unbound')
+    const repoDir = join(dir, 'bound-other')
+    mkdirSync(unboundDir, { recursive: true })
+    mkdirSync(repoDir, { recursive: true })
+    const env = { ...process.env, YLF_TODO_CONFIG_DIR: dir }
+    const store = new FileCredentialStore({
+      filePath: join(dir, 'creds.json'),
+      lockPath: join(dir, 'creds.lock'),
+    })
+    const bindingStore = new BindingStore({
+      filePath: join(dir, 'bindings.json'),
+      lockPath: join(dir, 'bindings.lock'),
+    })
+    const key = buildProfileKey('https://auth.yunle.fun', 'https://todo-api.yunle.fun', 'todo-cli')
+    const now = new Date()
+    const todayKey = formatLocalDateKey(now)
+    const nowIso = now.toISOString()
+
+    // Seed binding for another account to confirm logged-out `bindings` does not leak it
+    await bindingStore.set(repoDir, {
+      sharedListId: LIST_ID,
+      sharedListTitle: '别人清单',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      authOrigin: 'https://auth.yunle.fun',
+      expectedUid: 'other-user',
+      updatedAt: nowIso,
+    })
+
+    const out: string[] = []
+    const err: string[] = []
+    expect(await runCli({
+      argv: ['bindings', '--json'],
+      cwd: repoDir,
+      env,
+      store,
+      bindingStore,
+      stdout: s => out.push(s),
+      stderr: s => err.push(s),
+    })).toBe(0)
+    const loggedOutBindings = JSON.parse(out.join('\n')) as { currentUid: string | null, currentBinding: unknown, bindings: unknown[] }
+    expect(loggedOutBindings.currentUid).toBeNull()
+    expect(loggedOutBindings.currentBinding).toBeNull()
+    expect(loggedOutBindings.bindings).toHaveLength(0)
+
+    await store.set(key, {
+      sessionId: 'sess-r2',
+      uid: 'u1',
+      accessToken: 'at',
+      refreshToken: 'rt',
+      expiresAt: Date.now() + 300_000,
+      scope: 'openid offline_access todos:read todos:write',
+      issuer: 'https://auth.yunle.fun/api/auth',
+      authOrigin: 'https://auth.yunle.fun',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      clientId: 'todo-cli',
+    })
+
+    const attBytes = new Uint8Array(Buffer.from('png-mock-data'))
+    const attSha = createHash('sha256').update(attBytes).digest('hex')
+    const sharedListA = '11111111-1111-4111-8111-0000000000aa'
+    const sharedListB = '22222222-2222-4222-8222-0000000000bb'
+    const collidingUuid = '99999999-9999-4999-8999-999999999999'
+    const personalTaskId = '77777771-7777-4777-8777-000000000001'
+    const overdueTaskId = '77777772-7777-4777-8777-000000000002'
+    const completedTaskId = '77777773-7777-4777-8777-000000000003'
+    const personalMutations: Array<Record<string, unknown>> = []
+    let sharedSnapshot503 = false
+
+    const personalTasks: PersonalTaskRecord[] = [
+      {
+        id: personalTaskId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '带附件 HTML 笔记',
+          status: 'notStarted',
+          body: { content: '<p>R&amp;D 验收截图</p>', contentType: 'html' },
+          checklistItems: [
+            { id: '1,2', displayName: '字面逗号ID步骤', isChecked: false },
+            { id: 'dup', displayName: '重复ID-1', isChecked: false },
+            { id: 'dup', displayName: '重复ID-2', isChecked: false },
+            { id: 'legacy', isChecked: false } as unknown as { id: string, displayName: string, isChecked: boolean },
+          ],
+          attachments: [
+            {
+              id: 'att_1234aaaa',
+              name: '../shot.png',
+              contentType: 'image/png',
+              size: attBytes.byteLength,
+              sha256: attSha,
+            },
+          ],
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        deletedAt: null,
+      },
+      {
+        id: overdueTaskId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '逾期任务应出现在我的一天',
+          status: 'inProgress',
+          dueDateTime: { dateTime: '2026-01-01T00:00:00.000Z' },
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        deletedAt: null,
+      },
+      {
+        id: completedTaskId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '已完成任务也能被 show 查到',
+          status: 'completed',
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        deletedAt: null,
+      },
+      {
+        id: collidingUuid,
+        kind: 'task',
+        version: 1,
+        value: { title: '个人侧冲突UUID', status: 'notStarted' },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        deletedAt: null,
+      },
+    ]
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/v1/todos/export') {
+        return new Response(JSON.stringify({
+          records: personalTasks,
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (url.pathname === '/v1/todos/mutations' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        personalMutations.push(body)
+        const idx = personalTasks.findIndex(t => t.id === body.id)
+        if (idx >= 0) {
+          personalTasks[idx] = {
+            ...personalTasks[idx],
+            version: personalTasks[idx].version + 1,
+            value: body.value as PersonalTaskRecord['value'],
+          }
+          return new Response(JSON.stringify({ record: personalTasks[idx] }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'u1' },
+          })
+        }
+        return new Response('not found', { status: 404 })
+      }
+      if (url.pathname === '/v1/todos/attachments/att_1234aaaa/download-url') {
+        return new Response(JSON.stringify({
+          url: 'https://cos.example.com/att_1234aaaa?q-signature=TOPSECRET',
+          expiresAt: '2026-12-28T15:00:00.000Z',
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (url.hostname === 'cos.example.com') {
+        return new Response(attBytes, { status: 200 })
+      }
+      if (url.pathname === '/v1/shared-lists') {
+        return new Response(JSON.stringify({
+          lists: [
+            {
+              id: sharedListA,
+              title: '共享A',
+              ownerUid: 'u1',
+              role: 'owner',
+              membershipInstanceId: MEMBER_ID,
+              listRevision: '1',
+              allowCollaboratorDelete: false,
+              groupTags: [],
+              activeTaskCount: 1,
+              completedTaskCount: 0,
+              memberCount: 1,
+              membersPreview: [],
+              updatedAt: nowIso,
+            },
+            {
+              id: sharedListB,
+              title: '共享B',
+              ownerUid: 'u1',
+              role: 'owner',
+              membershipInstanceId: MEMBER_ID,
+              listRevision: '1',
+              allowCollaboratorDelete: false,
+              groupTags: [],
+              activeTaskCount: 1,
+              completedTaskCount: 0,
+              memberCount: 1,
+              membersPreview: [],
+              updatedAt: nowIso,
+            },
+          ],
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (url.pathname === `/v1/shared-lists/${sharedListA}/snapshot`) {
+        if (sharedSnapshot503) {
+          return new Response(JSON.stringify({ error: 'shared_storage_not_ready', message: 'not ready' }), {
+            status: 503,
+            headers: { 'Yunle-Todo-Subject': 'u1' },
+          })
+        }
+        return new Response(JSON.stringify({
+          list: {
+            id: sharedListA,
+            title: '共享A',
+            ownerUid: 'u1',
+            role: 'owner',
+            membershipInstanceId: MEMBER_ID,
+            listRevision: '1',
+            allowCollaboratorDelete: false,
+            groupTags: [],
+            updatedAt: nowIso,
+          },
+          members: [],
+          tasks: [
+            {
+              id: collidingUuid,
+              version: 1,
+              value: { title: '共享侧冲突UUID', status: 'notStarted' },
+              createdByUid: 'u1',
+              updatedByUid: 'u1',
+              completedByUid: null,
+              completedAt: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              deletedAt: null,
+              canDelete: true,
+            },
+          ],
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (url.pathname === `/v1/shared-lists/${sharedListB}/snapshot`) {
+        return new Response(JSON.stringify({
+          list: {
+            id: sharedListB,
+            title: '共享B',
+            ownerUid: 'u1',
+            role: 'owner',
+            membershipInstanceId: MEMBER_ID,
+            listRevision: '1',
+            allowCollaboratorDelete: false,
+            groupTags: [],
+            updatedAt: nowIso,
+          },
+          members: [],
+          tasks: [
+            {
+              id: '88888888-8888-4888-8888-000000000001',
+              version: 1,
+              value: {
+                title: '共享关键词任务',
+                status: 'waitingOnOthers',
+                tags: ['ai'],
+              },
+              createdByUid: 'u1',
+              updatedByUid: 'u1',
+              completedByUid: null,
+              completedAt: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              deletedAt: null,
+              canDelete: true,
+            },
+          ],
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    // 1. HTML search + legacy undefined step displayName must not crash
+    out.length = 0
+    expect(await runCli({
+      argv: ['search', 'R&D', '--compact', '--json'],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const htmlSearch = JSON.parse(out.join('\n')) as { totalCount: number, tasks: Array<{ notePreview?: string, attachmentCount?: number }> }
+    expect(htmlSearch.totalCount).toBe(1)
+    expect(htmlSearch.tasks[0].notePreview).toContain('R&D')
+    expect(htmlSearch.tasks[0].attachmentCount).toBe(1)
+
+    // 2. search --shared works outside any bound directory
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'search',
+        '共享关键词',
+        '--shared',
+        '--compact',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).totalCount).toBe(1)
+
+    // 3. My Day includes overdue unfinished personal task (default includeOverdue semantics)
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'tasks',
+        '--personal',
+        '--my-day',
+        '--compact',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).tasks.map((t: { id: string }) => t.id)).toContain(overdueTaskId)
+
+    // 4. Cross-scope show: completed task found with original shape, duplicate FULL UUID throws 409
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'show',
+        completedTaskId.slice(0, 8),
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const showCompleted = JSON.parse(out.join('\n')) as { scope: string, task: { id: string } }
+    expect(showCompleted.scope).toBe('personal')
+    expect(showCompleted.task.id).toBe(completedTaskId)
+
+    err.length = 0
+    expect(await runCli({
+      argv: ['show', collidingUuid, '--json'],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('ambiguous_task_id')
+
+    // 5. Shared snapshot 503 degradation in brief & show (no false 404)
+    sharedSnapshot503 = true
+    out.length = 0
+    expect(await runCli({
+      argv: ['brief', '--limit', '1', '--json'],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const briefJson = JSON.parse(out.join('\n')) as {
+      todayKey: string
+      sharedUnavailable?: boolean
+      counts: { activeTotal: number, overdue: number, waitingOnOthers: number }
+      buckets: { overdue: unknown[] }
+    }
+    expect(briefJson.todayKey).toBe(todayKey)
+    expect(briefJson.sharedUnavailable).toBe(true)
+    expect(briefJson.counts.overdue).toBe(1)
+    expect(briefJson.counts.waitingOnOthers).toBe(1)
+    expect(briefJson.buckets.overdue).toHaveLength(1)
+
+    err.length = 0
+    expect(await runCli({
+      argv: ['show', 'missing-id-xyz', '--json'],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('shared_lists_unavailable')
+    sharedSnapshot503 = false
+
+    // 6. attachments list + download (no presigned URL leakage) + shared rejected
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'attachments',
+        personalTaskId.slice(0, 8),
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).attachments).toHaveLength(1)
+
+    const downloadDir = join(dir, 'downloads')
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'attachments',
+        personalTaskId.slice(0, 8),
+        '1',
+        '--download',
+        '--out',
+        downloadDir,
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const rawOut = out.join('\n')
+    expect(rawOut).not.toContain('TOPSECRET')
+    const dlJson = JSON.parse(rawOut) as { downloaded: Array<{ savedPath: string }> }
+    expect(readFileSync(dlJson.downloaded[0].savedPath)).toEqual(Buffer.from(attBytes))
+
+    err.length = 0
+    expect(await runCli({
+      argv: ['attachments', '88888888', '--json'],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('unsupported_for_shared')
+
+    // 7. Extra positionals, empty step selector, literal comma step ID, duplicate ID check all, note-file conflicts
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'done',
+        personalTaskId.slice(0, 8),
+        '--inbox',
+        '--step-check',
+        '1',
+        '2',
+        '3',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_args')
+
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'done',
+        personalTaskId.slice(0, 8),
+        '--inbox',
+        '--step-check',
+        '',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_step')
+
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'add',
+        '幂等任务',
+        '--inbox',
+        '--my-day',
+        '--mutation-id',
+        'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_args')
+
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'update',
+        personalTaskId.slice(0, 8),
+        '--inbox',
+        '--note-append-file',
+        'a',
+        '--note-replace-file',
+        'b',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_args')
+
+    // check all toggles BOTH duplicate-ID steps
+    expect(await runCli({
+      argv: [
+        'step',
+        personalTaskId.slice(0, 8),
+        'check',
+        'all',
+        '--inbox',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+    const afterAll = personalTasks[0].value?.checklistItems ?? []
+    expect(afterAll.every(s => s.isChecked)).toBe(true)
+
+    // literal comma ID '1,2' removes ONLY that step, not steps 1 and 2
+    expect(await runCli({
+      argv: [
+        'step',
+        personalTaskId.slice(0, 8),
+        'remove',
+        '1,2',
+        '--inbox',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+    const afterRemoveComma = personalTasks[0].value?.checklistItems ?? []
+    expect(afterRemoveComma.map(s => s.displayName)).toEqual(['重复ID-1', '重复ID-2', undefined])
+
+    // --note-append-file - reads multiline text from stdin
+    expect(await runCli({
+      argv: [
+        'update',
+        personalTaskId.slice(0, 8),
+        '--inbox',
+        '--note-append-file',
+        '-',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdin: '【进展】\n第一行\n第二行',
+      stdout: () => {},
+    })).toBe(0)
+    expect((personalTasks[0].value?.body as { content: string }).content).toContain('【进展】\n第一行\n第二行')
+
+    // Round-2 follow-up regressions:
+    // a) --all-scopes rejected on write commands
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'delete',
+        personalTaskId.slice(0, 8),
+        '--all-scopes',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_args')
+
+    // b) hashtag search '#ai' matches tag 'ai'
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'search',
+        '#ai',
+        '--compact',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).totalCount).toBe(1)
+
+    // c) partial snapshot 503 must NOT return a single personal match as unique
+    sharedSnapshot503 = true
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'show',
+        personalTaskId.slice(0, 8),
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('shared_lists_unavailable')
+    sharedSnapshot503 = false
+
+    // d) attachments list respects selector (invalid selector -> 404)
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'attachments',
+        personalTaskId.slice(0, 8),
+        '99',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('attachment_not_found')
+
+    // e) case-distinct step IDs ('abc' and 'ABC') are both toggled in one batch
+    personalTasks[0].value!.checklistItems = [
+      { id: 'abc', displayName: 'lower', isChecked: false },
+      { id: 'ABC', displayName: 'upper', isChecked: false },
+    ]
+    expect(await runCli({
+      argv: [
+        'step',
+        personalTaskId.slice(0, 8),
+        'check',
+        'abc',
+        'ABC',
+        '--inbox',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+    expect(personalTasks[0].value!.checklistItems.every(s => s.isChecked)).toBe(true)
+
+    // f) relative --note-append-file resolves against CLI cwd override, not process.cwd()
+    const noteFile = join(unboundDir, 'note.md')
+    writeFileSync(noteFile, '来自 cwd 的说明', 'utf8')
+    expect(await runCli({
+      argv: [
+        'update',
+        personalTaskId.slice(0, 8),
+        '--inbox',
+        '--note-append-file',
+        './note.md',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+    expect((personalTasks[0].value?.body as { content: string }).content).toContain('来自 cwd 的说明')
+
+    // g) empty HTML body '<p><br></p>' yields hasNote: false and does not match 'br'
+    personalTasks[0].value!.body = { content: '<p><br></p>', contentType: 'html' }
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'search',
+        'br',
+        '--personal',
+        '--compact',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).totalCount).toBe(0)
+
+    // h) --my-day --all includes completed overdue tasks
+    personalTasks[1].value!.status = 'completed'
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'tasks',
+        '--personal',
+        '--my-day',
+        '--all',
+        '--compact',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).tasks.map((t: { id: string }) => t.id)).toContain(overdueTaskId)
   })
 })

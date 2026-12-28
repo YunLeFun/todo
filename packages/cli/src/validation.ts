@@ -1,5 +1,6 @@
 import type {
   PersonalListValue,
+  PersonalTaskAttachmentMeta,
   PersonalTaskBody,
   PersonalTaskLinkedResource,
   PersonalTaskValue,
@@ -8,6 +9,7 @@ import type {
   SharedTaskChecklistItem,
   SharedTaskLinkedResource,
   SharedTaskValue,
+  TaskSortField,
   TodoStatus,
 } from './types.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -23,6 +25,9 @@ export const MAX_SHARED_TAGS = 10
 export const MAX_SHARED_TAG_LENGTH = 32
 export const MAX_SHARED_TITLE_LENGTH = 512
 export const MAX_SHARED_BODY_LENGTH = 20_000
+export const MAX_ATTACHMENT_DOWNLOAD_BYTES = 10 * 1024 * 1024
+export const ATTACHMENT_ID_RE = /^[\w.-]{8,128}$/
+export const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
 
 const VALID_STATUSES = new Set<TodoStatus>([
   'notStarted',
@@ -31,6 +36,17 @@ const VALID_STATUSES = new Set<TodoStatus>([
   'waitingOnOthers',
   'deferred',
 ])
+
+const VALID_SORT_FIELDS = new Set<TaskSortField>([
+  'updated',
+  'created',
+  'due',
+  'importance',
+  'status',
+])
+
+const DATE_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
+const RELATIVE_TIME_RE = /^(\d+)([mhdw])$/i
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -84,6 +100,200 @@ export function parseTodoStatus(raw: string): TodoStatus {
   if (!VALID_STATUSES.has(trimmed))
     throw new YunleTodoError(400, 'invalid_status', `无效的任务状态: ${raw}（可选: ${[...VALID_STATUSES].join(', ')}）`)
   return trimmed
+}
+
+export function parseTaskSortField(raw: string): TaskSortField {
+  const trimmed = raw.trim().toLowerCase() as TaskSortField
+  if (!VALID_SORT_FIELDS.has(trimmed))
+    throw new YunleTodoError(400, 'invalid_args', `无效的排序字段: ${raw}（可选: ${[...VALID_SORT_FIELDS].join(', ')}）`)
+  return trimmed
+}
+
+export function formatLocalDateKey(date = new Date()): string {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+export function validateDateKey(raw: string, label = '日期'): string {
+  assertNoControlUnsafeText(raw, label)
+  const trimmed = raw.trim()
+  const match = DATE_KEY_RE.exec(trimmed)
+  if (!match)
+    throw new YunleTodoError(400, 'invalid_date', `${label}必须是 YYYY-MM-DD 格式: ${raw}`)
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const probe = new Date(year, month - 1, day)
+  if (
+    probe.getFullYear() !== year
+    || probe.getMonth() !== month - 1
+    || probe.getDate() !== day
+  ) {
+    throw new YunleTodoError(400, 'invalid_date', `${label}不是有效的日历日期: ${raw}`)
+  }
+  return trimmed
+}
+
+export function addLocalDays(date: Date, days: number): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + days)
+}
+
+export function extractDueDateKey(raw: string | undefined): string | null {
+  if (!raw)
+    return null
+  const trimmed = raw.trim()
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed)
+  if (!match)
+    return null
+  const candidate = match[1]
+  const [year, month, day] = candidate.split('-').map(Number)
+  const probe = new Date(year, month - 1, day)
+  if (
+    probe.getFullYear() !== year
+    || probe.getMonth() !== month - 1
+    || probe.getDate() !== day
+  ) {
+    return null
+  }
+  return candidate
+}
+
+export function parseDueBeforeFilter(raw: string, now = new Date()): { dateKey?: string, timestampMs?: number } {
+  const trimmed = raw.trim()
+  if (!trimmed)
+    throw new YunleTodoError(400, 'invalid_date', '截止筛选时间不能为空')
+  if (trimmed.toLowerCase() === 'today') {
+    return {
+      dateKey: formatLocalDateKey(now),
+    }
+  }
+  if (DATE_KEY_RE.test(trimmed)) {
+    return {
+      dateKey: validateDateKey(trimmed, '--due-before'),
+    }
+  }
+  const parsed = Date.parse(trimmed)
+  if (Number.isNaN(parsed))
+    throw new YunleTodoError(400, 'invalid_date', `无效的截止筛选时间: ${raw}（支持 today / YYYY-MM-DD / ISO 时间）`)
+  return { timestampMs: parsed }
+}
+
+function wallClockMsInTimeZone(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  ms: number,
+  timeZone: string,
+): number | null {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hour12: false,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+    const naiveUtc = Date.UTC(year, month - 1, day, hour, minute, second, ms)
+    let guess = naiveUtc
+    for (let i = 0; i < 2; i += 1) {
+      const parts = formatter.formatToParts(new Date(guess))
+      const get = (type: string) => Number(parts.find(p => p.type === type)?.value ?? '0')
+      const h = get('hour') === 24
+        ? 0
+        : get('hour')
+      const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), h, get('minute'), get('second'), ms)
+      const diff = naiveUtc - asUtc
+      if (diff === 0)
+        return guess
+      guess += diff
+    }
+    return guess
+  }
+  catch {
+    return null
+  }
+}
+
+export function parseTaskDueTimestampMs(raw: string | undefined, timeZone?: string): number | null {
+  if (!raw)
+    return null
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return null
+  const match = DATE_KEY_RE.exec(trimmed)
+  if (match) {
+    const year = Number(match[1])
+    const month = Number(match[2])
+    const day = Number(match[3])
+    const probe = new Date(year, month - 1, day, 0, 0, 0, 0)
+    if (
+      probe.getFullYear() !== year
+      || probe.getMonth() !== month - 1
+      || probe.getDate() !== day
+    ) {
+      return null
+    }
+    return probe.getTime()
+  }
+  const hasExplicitOffset = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)
+  if (!hasExplicitOffset && timeZone?.trim()) {
+    const dtMatch = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(trimmed)
+    if (dtMatch) {
+      const zone = timeZone.trim()
+      const ms = dtMatch[7]
+        ? Number(dtMatch[7].padEnd(3, '0'))
+        : 0
+      const resolved = zone.toUpperCase() === 'UTC' || zone.toUpperCase() === 'GMT'
+        ? Date.UTC(Number(dtMatch[1]), Number(dtMatch[2]) - 1, Number(dtMatch[3]), Number(dtMatch[4]), Number(dtMatch[5]), Number(dtMatch[6] ?? '0'), ms)
+        : wallClockMsInTimeZone(Number(dtMatch[1]), Number(dtMatch[2]), Number(dtMatch[3]), Number(dtMatch[4]), Number(dtMatch[5]), Number(dtMatch[6] ?? '0'), ms, zone)
+      if (resolved !== null && !Number.isNaN(resolved))
+        return resolved
+    }
+  }
+  const parsed = Date.parse(trimmed)
+  return Number.isNaN(parsed)
+    ? null
+    : parsed
+}
+
+export function parseUpdatedSinceMs(raw: string, now = new Date()): number {
+  const trimmed = raw.trim()
+  if (!trimmed)
+    throw new YunleTodoError(400, 'invalid_date', '更新时间筛选不能为空')
+  if (trimmed.toLowerCase() === 'today')
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime()
+  const relMatch = RELATIVE_TIME_RE.exec(trimmed)
+  if (relMatch) {
+    const amount = Number(relMatch[1])
+    const unit = relMatch[2].toLowerCase()
+    if (!Number.isInteger(amount) || amount < 1)
+      throw new YunleTodoError(400, 'invalid_date', `相对时间必须是正整数: ${raw}`)
+    const unitMs = unit === 'm'
+      ? 60_000
+      : unit === 'h'
+        ? 3_600_000
+        : unit === 'd'
+          ? 86_400_000
+          : 7 * 86_400_000
+    return now.getTime() - amount * unitMs
+  }
+  if (DATE_KEY_RE.test(trimmed)) {
+    const valid = validateDateKey(trimmed, '--updated-since')
+    const [year, month, day] = valid.split('-').map(Number)
+    return new Date(year, month - 1, day, 0, 0, 0, 0).getTime()
+  }
+  const parsed = Date.parse(trimmed)
+  if (Number.isNaN(parsed))
+    throw new YunleTodoError(400, 'invalid_date', `无效的更新时间筛选: ${raw}（支持 today / YYYY-MM-DD / ISO / 如 24h、7d、2w、30m）`)
+  return parsed
 }
 
 export function normalizeOrigin(raw: string, label: string, allowLoopbackHttp = true): string {
@@ -277,6 +487,127 @@ export function mergeLinkedResources(
   return result as SharedTaskLinkedResource[]
 }
 
+export function validateStepDisplayName(raw: string): string {
+  assertNoControlUnsafeText(raw, '子步骤名称')
+  const trimmed = raw.trim()
+  if (!trimmed || codePointLength(trimmed) > MAX_SHARED_TITLE_LENGTH)
+    throw new YunleTodoError(400, 'invalid_checklist', `子步骤名称不能为空且不超过 ${MAX_SHARED_TITLE_LENGTH} 个字符`)
+  return trimmed
+}
+
+export function assertAttachmentId(raw: string): string {
+  const trimmed = raw.trim()
+  if (!ATTACHMENT_ID_RE.test(trimmed))
+    throw new YunleTodoError(400, 'invalid_id', `attachmentId 格式无效: ${raw}`)
+  return trimmed
+}
+
+function normalizeAttachmentMeta(raw: unknown): { meta: PersonalTaskAttachmentMeta | null, rawId: string | null } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    return { meta: null, rawId: null }
+  const rec = raw as Record<string, unknown>
+  const id = typeof rec.id === 'string'
+    ? rec.id.trim()
+    : ''
+  const rawId = id || null
+  if (!id || !ATTACHMENT_ID_RE.test(id))
+    return { meta: null, rawId }
+  const name = typeof rec.name === 'string'
+    ? rec.name.trim()
+    : ''
+  const contentType = typeof rec.contentType === 'string'
+    ? rec.contentType.trim().toLowerCase()
+    : ''
+  const size = typeof rec.size === 'number'
+    ? rec.size
+    : Number.NaN
+  const sha256 = typeof rec.sha256 === 'string'
+    ? rec.sha256.trim().toLowerCase()
+    : ''
+  if (!name || !contentType || !Number.isInteger(size) || size < 0 || size > MAX_ATTACHMENT_DOWNLOAD_BYTES || !SHA256_HEX_RE.test(sha256))
+    return { meta: null, rawId }
+  const meta: PersonalTaskAttachmentMeta = {
+    id,
+    name,
+    contentType,
+    size,
+    sha256,
+  }
+  if (typeof rec.width === 'number' && Number.isInteger(rec.width) && rec.width > 0)
+    meta.width = rec.width
+  if (typeof rec.height === 'number' && Number.isInteger(rec.height) && rec.height > 0)
+    meta.height = rec.height
+  if (typeof rec.createdAt === 'string' && rec.createdAt.trim())
+    meta.createdAt = rec.createdAt.trim()
+  return { meta, rawId }
+}
+
+export function parsePersonalTaskAttachments(raw: unknown): PersonalTaskAttachmentMeta[] {
+  if (!Array.isArray(raw))
+    return []
+  const result: PersonalTaskAttachmentMeta[] = []
+  for (const item of raw) {
+    const { meta } = normalizeAttachmentMeta(item)
+    if (meta)
+      result.push(meta)
+  }
+  return result
+}
+
+export function parsePersonalTaskAttachmentEntries(raw: unknown): Array<{
+  raw: Record<string, unknown>
+  id: string
+  meta: PersonalTaskAttachmentMeta | null
+}> {
+  if (!Array.isArray(raw))
+    return []
+  const entries: Array<{ raw: Record<string, unknown>, id: string, meta: PersonalTaskAttachmentMeta | null }> = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item))
+      continue
+    const rec = item as Record<string, unknown>
+    const { meta, rawId } = normalizeAttachmentMeta(rec)
+    if (!rawId)
+      continue
+    entries.push({ raw: rec, id: rawId, meta })
+  }
+  return entries
+}
+
+export function buildSafeAttachmentFilename(id: string, rawName: string): string {
+  const safeId = id.replace(/[^\w.-]/g, '_').slice(0, 128) || 'attachment'
+  const stripped = rawName
+    .normalize('NFC')
+    .replaceAll('\0', '')
+    .replace(/[/\\]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1F\x7F-\x9F]/g, '_')
+    .trim()
+  const baseName = stripped.replace(/^[._-]+/, '') || 'file'
+  const dotIdx = baseName.lastIndexOf('.')
+  const ext = dotIdx > 0 && baseName.length - dotIdx <= 12
+    ? baseName.slice(dotIdx).replace(/[^\w.]/g, '')
+    : ''
+  const rawStem = (ext
+    ? baseName.slice(0, dotIdx)
+    : baseName)
+    .replace(/[.\s]+$/g, '') || 'file'
+  const fixedBytes = textEncoder.encode(safeId).byteLength + 1 + textEncoder.encode(ext).byteLength
+  const maxStemBytes = Math.max(1, 255 - fixedBytes)
+  let stem = ''
+  let usedBytes = 0
+  for (const ch of rawStem) {
+    const chBytes = textEncoder.encode(ch).byteLength
+    if (usedBytes + chBytes > maxStemBytes)
+      break
+    stem += ch
+    usedBytes += chBytes
+  }
+  stem = stem.replace(/[.\s]+$/g, '') || 'file'
+  return `${safeId}-${stem}${ext}`
+}
+
 export function validateChecklistItems(items: SharedTaskChecklistItem[]): SharedTaskChecklistItem[] {
   if (items.length > MAX_SHARED_CHECKLIST_ITEMS)
     throw new YunleTodoError(400, 'invalid_checklist', `子步骤数量不能超过 ${MAX_SHARED_CHECKLIST_ITEMS} 条`)
@@ -389,6 +720,8 @@ export function assertPersonalTaskPayloadLimit(value: PersonalTaskValue): void {
     throw new YunleTodoError(400, 'invalid_status', `无效的任务状态: ${value.status}`)
   if (value.listId !== undefined && value.listId !== null)
     assertUuid(value.listId, 'listId')
+  if (typeof value.myDayDate === 'string')
+    assertNoControlUnsafeText(value.myDayDate, 'myDayDate')
   if (value.tags !== undefined) {
     for (const tag of value.tags)
       assertNoControlUnsafeText(tag, '标签')

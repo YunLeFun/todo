@@ -45,7 +45,7 @@ function decodeHtmlEntities(raw: string): string {
     .replace(/&amp;/gi, '&')
 }
 
-function extractPlainTextNote(body: string | { content: string, contentType: 'text' | 'html' } | undefined): string {
+export function extractPlainTextNote(body: string | { content: string, contentType: 'text' | 'html' } | undefined): string {
   if (!body)
     return ''
   if (typeof body === 'string')

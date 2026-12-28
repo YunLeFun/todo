@@ -8,6 +8,7 @@ import type {
   PersonalMutationResult,
   PersonalRecord,
   PersonalSnapshot,
+  PersonalTaskAttachmentMeta,
   PersonalTaskChecklistItem,
   PersonalTaskRecord,
   PersonalTaskValue,
@@ -26,23 +27,29 @@ import type {
   TodoStatus,
   TodoStreamEvent,
 } from './types.js'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { atomicWriteBinaryFile } from './storage.js'
 import { YunleTodoError } from './types.js'
 import {
   appendNote,
+  assertAttachmentId,
   assertPersonalListPayloadLimit,
   assertPersonalTaskPayloadLimit,
   assertSharedTaskPayloadLimit,
   assertUuid,
   deterministicUuid,
   isValidUuid,
+  MAX_ATTACHMENT_DOWNLOAD_BYTES,
   mergeLinkedResources,
   normalizeOrigin,
   normalizePersonalTags,
   normalizeTag,
   normalizeTags,
+  SHA256_HEX_RE,
   validateChecklistItems,
+  validateDateKey,
   validateListTitle,
+  validateStepDisplayName,
 } from './validation.js'
 
 export interface YunleTodoClientOptions {
@@ -68,6 +75,12 @@ interface ResolvedTaskUpdate {
 function isAdditiveOnlySpec(spec: SafeTaskUpdateSpec): boolean {
   if (spec.title !== undefined)
     return false
+  if (spec.targetListId !== undefined)
+    return false
+  if (spec.myDayDate !== undefined)
+    return false
+  if (spec.requireExactVersion)
+    return false
   if (spec.noteReplace !== undefined)
     return false
   if (spec.dueDateTime !== undefined)
@@ -84,6 +97,13 @@ function isAdditiveOnlySpec(spec: SafeTaskUpdateSpec): boolean {
 }
 
 function applyUpdateSpec(base: SharedTaskValue, spec: SafeTaskUpdateSpec): ResolvedTaskUpdate {
+  if (spec.targetListId !== undefined)
+    throw new YunleTodoError(400, 'unsupported_for_shared', '共享待办暂不支持跨清单移动')
+  if (spec.myDayDate !== undefined)
+    throw new YunleTodoError(400, 'invalid_args', '共享待办不支持「我的一天」字段')
+  if (spec.noteAppend !== undefined && spec.noteReplace !== undefined)
+    throw new YunleTodoError(400, 'invalid_args', 'noteAppend 与 noteReplace 不能同时指定')
+
   const next: SharedTaskValue = {
     ...base,
     ...(base.body
@@ -204,7 +224,7 @@ function applyUpdateSpec(base: SharedTaskValue, spec: SafeTaskUpdateSpec): Resol
     if (spec.addSteps && spec.addSteps.length > 0) {
       addedSteps = spec.addSteps.map(displayName => ({
         id: randomUUID(),
-        displayName: displayName.trim(),
+        displayName: validateStepDisplayName(displayName),
         isChecked: false,
       }))
       next.checklistItems = [
@@ -404,6 +424,8 @@ function applyPersonalUpdateSpec(
 ): { resolved: ResolvedPersonalTaskUpdate, changedFields: number } {
   if (spec.assignUid !== undefined)
     throw new YunleTodoError(400, 'invalid_args', '个人待办不支持负责人字段')
+  if (spec.noteAppend !== undefined && spec.noteReplace !== undefined)
+    throw new YunleTodoError(400, 'invalid_args', 'noteAppend 与 noteReplace 不能同时指定')
 
   const next = clonePersonalTaskValue(base)
   let changedFields = 0
@@ -425,6 +447,20 @@ function applyPersonalUpdateSpec(
   }
   if (spec.importance !== undefined) {
     next.importance = spec.importance
+    changedFields += 1
+  }
+  if (spec.targetListId !== undefined) {
+    if (spec.targetListId === null)
+      delete next.listId
+    else
+      next.listId = assertUuid(spec.targetListId, 'targetListId')
+    changedFields += 1
+  }
+  if (spec.myDayDate !== undefined) {
+    if (spec.myDayDate === null)
+      delete next.myDayDate
+    else
+      next.myDayDate = validateDateKey(spec.myDayDate, 'myDayDate')
     changedFields += 1
   }
   if (spec.noteReplace !== undefined) {
@@ -522,7 +558,7 @@ function applyPersonalUpdateSpec(
     if (spec.addSteps && spec.addSteps.length > 0) {
       addedSteps = spec.addSteps.map(displayName => ({
         id: randomUUID(),
-        displayName: displayName.trim(),
+        displayName: validateStepDisplayName(displayName),
         isChecked: false,
       }))
       next.checklistItems = [
@@ -737,10 +773,15 @@ export function resolvePersonalStepTarget(
   const raw = stepIdOrIndex.trim()
   if (!raw)
     throw new YunleTodoError(400, 'invalid_step', '请提供子步骤 ID 或序号')
+
   if (isValidUuid(raw)) {
-    const idx = items.findIndex(item => item.id?.toLowerCase() === raw.toLowerCase())
-    if (idx !== -1)
-      return { stepId: items[idx].id, stepIndex: idx }
+    const uuidMatches = items
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => typeof item.id === 'string' && item.id.toLowerCase() === raw.toLowerCase())
+    if (uuidMatches.length === 1)
+      return { stepId: uuidMatches[0].item.id, stepIndex: uuidMatches[0].index }
+    if (uuidMatches.length > 1)
+      throw new YunleTodoError(409, 'ambiguous_step_id', `子步骤 ID "${raw}" 存在重复项，请使用 1 开始的子步骤序号`)
   }
   if (/^[1-9]\d*$/.test(raw)) {
     const index = Number(raw) - 1
@@ -754,9 +795,16 @@ export function resolvePersonalStepTarget(
     }
     throw new YunleTodoError(404, 'step_not_found', `子步骤序号超出范围 (1-${items.length}): ${raw}`)
   }
+  const exactIdMatches = items
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => typeof item.id === 'string' && item.id === raw)
+  if (exactIdMatches.length === 1)
+    return { stepId: exactIdMatches[0].item.id, stepIndex: exactIdMatches[0].index }
+  if (exactIdMatches.length > 1)
+    throw new YunleTodoError(409, 'ambiguous_step_id', `子步骤 ID "${raw}" 存在重复项，请使用 1 开始的子步骤序号`)
   const matches = items
     .map((item, index) => ({ item, index }))
-    .filter(({ item }) => Boolean(item.id) && (item.id === raw || item.id!.toLowerCase().startsWith(raw.toLowerCase())))
+    .filter(({ item }) => typeof item.id === 'string' && item.id.toLowerCase().startsWith(raw.toLowerCase()))
   if (matches.length === 1)
     return { stepId: matches[0].item.id, stepIndex: matches[0].index }
   if (matches.length > 1)
@@ -1466,5 +1514,119 @@ export class YunleTodoClient {
       value: null,
     })
     return { record: result.record as PersonalTaskRecord, deletedTask: target }
+  }
+
+  async getAttachmentDownloadUrl(attachmentId: string): Promise<{ url: string, expiresAt: string }> {
+    const validId = assertAttachmentId(attachmentId)
+    const { response } = await this.request(`/v1/todos/attachments/${encodeURIComponent(validId)}/download-url`, {
+      method: 'GET',
+    })
+    if (!response.ok)
+      throw await this.parseError(response)
+    const data = await response.json() as { url?: unknown, expiresAt?: unknown }
+    if (typeof data?.url !== 'string' || !data.url.trim() || typeof data?.expiresAt !== 'string' || !data.expiresAt.trim())
+      throw new YunleTodoError(502, 'invalid_download_url', '服务端未返回有效的附件下载地址')
+    return {
+      url: data.url.trim(),
+      expiresAt: data.expiresAt.trim(),
+    }
+  }
+
+  async downloadAttachment(
+    meta: PersonalTaskAttachmentMeta,
+    destPath: string,
+    options: { force?: boolean } = {},
+  ): Promise<{ savedPath: string, size: number, sha256: string, contentType: string }> {
+    const validId = assertAttachmentId(meta.id)
+    const expectedSha = meta.sha256.trim().toLowerCase()
+    if (!SHA256_HEX_RE.test(expectedSha))
+      throw new YunleTodoError(422, 'invalid_attachment_metadata', `附件 ${validId} 缺少有效的 sha256 校验值`)
+    if (!Number.isInteger(meta.size) || meta.size < 0 || meta.size > MAX_ATTACHMENT_DOWNLOAD_BYTES)
+      throw new YunleTodoError(422, 'invalid_attachment_metadata', `附件 ${validId} 大小元数据无效或超出 10 MiB 上限`)
+
+    const presigned = await this.getAttachmentDownloadUrl(validId)
+    let parsedUrl: URL
+    try {
+      parsedUrl = new URL(presigned.url)
+    }
+    catch {
+      throw new YunleTodoError(502, 'invalid_download_url', '附件下载地址格式无效')
+    }
+
+    const apiParsed = new URL(this.apiOrigin)
+    const isApiLoopbackHttp = apiParsed.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(apiParsed.hostname)
+    const isTargetLoopbackHttp = parsedUrl.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(parsedUrl.hostname)
+    if (parsedUrl.protocol !== 'https:' && !(isApiLoopbackHttp && isTargetLoopbackHttp))
+      throw new YunleTodoError(502, 'invalid_download_url', '附件下载地址必须使用 HTTPS 协议')
+    if (parsedUrl.username || parsedUrl.password)
+      throw new YunleTodoError(502, 'invalid_download_url', '附件下载地址不能包含凭据')
+
+    let response: Response
+    try {
+      // Never forward Authorization headers to COS presigned URLs, and disallow redirects.
+      response = await this.fetchImpl(parsedUrl.toString(), {
+        method: 'GET',
+        redirect: 'error',
+        signal: AbortSignal.timeout(30_000),
+      })
+    }
+    catch {
+      throw new YunleTodoError(502, 'attachment_download_failed', `下载附件 ${validId} 失败（网络错误或发生重定向）`)
+    }
+
+    if (!response.ok)
+      throw new YunleTodoError(response.status, 'attachment_download_failed', `下载附件 ${validId} 失败 (HTTP ${response.status})`)
+    if (!response.body)
+      throw new YunleTodoError(502, 'attachment_download_failed', `下载附件 ${validId} 未返回响应体`)
+
+    const maxAllowed = Math.min(meta.size, MAX_ATTACHMENT_DOWNLOAD_BYTES)
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done)
+          break
+        if (!value || value.byteLength === 0)
+          continue
+        totalBytes += value.byteLength
+        if (totalBytes > maxAllowed) {
+          await reader.cancel().catch(() => {})
+          throw new YunleTodoError(413, 'attachment_too_large', `附件 ${validId} 响应体超出预期大小限制`)
+        }
+        chunks.push(value)
+      }
+    }
+    catch (error) {
+      await reader.cancel().catch(() => {})
+      if (error instanceof YunleTodoError)
+        throw error
+      throw new YunleTodoError(502, 'attachment_download_failed', `读取附件 ${validId} 数据流失败`)
+    }
+
+    if (totalBytes !== meta.size)
+      throw new YunleTodoError(502, 'attachment_integrity_mismatch', `附件 ${validId} 大小校验失败（预期 ${meta.size} 字节，实际 ${totalBytes} 字节）`)
+
+    const combined = new Uint8Array(totalBytes)
+    let offset = 0
+    for (const chunk of chunks) {
+      combined.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    const actualSha = createHash('sha256').update(combined).digest('hex').toLowerCase()
+    if (actualSha !== expectedSha)
+      throw new YunleTodoError(502, 'attachment_integrity_mismatch', `附件 ${validId} SHA-256 校验失败，已中止写入`)
+
+    atomicWriteBinaryFile(destPath, combined, {
+      mode: 0o600,
+      exclusive: !options.force,
+    })
+    return {
+      savedPath: destPath,
+      size: totalBytes,
+      sha256: actualSha,
+      contentType: meta.contentType,
+    }
   }
 }

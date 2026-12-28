@@ -6,6 +6,7 @@ import {
   chmodSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -80,6 +81,65 @@ export function atomicWriteFile(filePath: string, content: string, mode?: number
 export function atomicWritePrivateFile(filePath: string, content: string): void {
   ensurePrivateDir(dirname(filePath))
   atomicWriteFile(filePath, content, 0o600)
+}
+
+export function ensurePrivateTempDir(dirPath: string): void {
+  if (!existsSync(dirPath)) {
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 })
+  }
+  const stat = lstatSync(dirPath)
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new YunleTodoError(403, 'unsafe_download_dir', `下载目录不是安全的普通目录: ${dirPath}`)
+  }
+  if (typeof process.getuid === 'function') {
+    if (stat.uid !== process.getuid())
+      throw new YunleTodoError(403, 'unsafe_download_dir', `下载目录所有者不匹配: ${dirPath}`)
+    if ((stat.mode & 0o077) !== 0)
+      throw new YunleTodoError(403, 'unsafe_download_dir', `下载目录权限过于宽松（需 0700）: ${dirPath}`)
+  }
+}
+
+export function atomicWriteBinaryFile(
+  filePath: string,
+  data: Uint8Array,
+  options: { mode?: number, exclusive?: boolean } = {},
+): void {
+  const mode = options.mode ?? 0o600
+  const exclusive = options.exclusive !== false
+  const dir = dirname(filePath)
+  const tmpPath = join(dir, `.dl-${randomUUID()}.tmp`)
+  try {
+    writeFileSync(tmpPath, data, { mode })
+    try {
+      chmodSync(tmpPath, mode)
+    }
+    catch {
+      // Ignore chmod failures on filesystems that do not support POSIX modes.
+    }
+    if (exclusive) {
+      try {
+        linkSync(tmpPath, filePath)
+      }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        if (code === 'EEXIST')
+          throw new YunleTodoError(409, 'file_exists', `目标文件已存在（如需覆盖请附加 --force）: ${filePath}`)
+        throw error
+      }
+    }
+    else {
+      renameSync(tmpPath, filePath)
+    }
+  }
+  finally {
+    try {
+      if (existsSync(tmpPath))
+        unlinkSync(tmpPath)
+    }
+    catch {
+      // Best-effort temp cleanup.
+    }
+  }
 }
 
 export function buildProfileKey(authOrigin: string, apiOrigin: string, clientId: string): string {

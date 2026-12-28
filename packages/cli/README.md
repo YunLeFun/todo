@@ -46,13 +46,25 @@ ylf-todo bind <sharedListId> --tag saier
 ylf-todo skill --install
 
 # 6. 日常使用（默认作用于当前绑定；也可临时传 --personal / --inbox / --list <id>）
+ylf-todo bindings --json
+ylf-todo brief --limit 10 --json
 ylf-todo tasks
+ylf-todo tasks --all-scopes --compact --sort updated --limit 20 --json
+ylf-todo tasks --personal --my-day --compact
+ylf-todo search "水印" --compact --json
+ylf-todo show <id>   # 未绑定目录时自动跨个人+共享定位
+ylf-todo attachments <taskId> [--download] [--out <dir>] [--force]  # 个人待办附件只读查看与下载
 ylf-todo tasks --personal
 ylf-todo tasks --inbox
-ylf-todo add "买牛奶" --inbox
+ylf-todo add "买牛奶" --inbox --my-day
+ylf-todo add "复杂需求" --personal --note-file ./spec.md
+ylf-todo move <id> --to <personalListIdOrPrefix>   # 或 --to-inbox（仅个人待办）
 ylf-todo start <id>
-ylf-todo wait <id> --note-append "已实现水印插件导出，请试用确认" --link https://...
+ylf-todo wait <id> --note-append "已实现水印插件导出，请试用确认" --link https://... --step-check all
+ylf-todo wait <id> --note-append-file -   # 从 stdin 安全追加多行验收说明
 ylf-todo done <id> --link https://github.com/YunYouJun/saier/pull/123
+ylf-todo update <id> --my-day --step-add "补测试" --step-check 1,2
+ylf-todo step <id> check 1 2 3   # 或 step <id> check all（remove 不支持 all）
 ylf-todo delete <id>   # 别名: rm；共享待办受服务端 canDelete 权限校验
 ylf-todo watch --json  # 订阅 /v1/todos/events SSE 实时变更事件流（可加 --once）
 ```

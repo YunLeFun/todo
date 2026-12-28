@@ -1,4 +1,9 @@
 import type { SharedListSnapshot, StoredSession } from '../types.js'
+import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { findTaskByIdOrPrefix, resolveStepId, YunleTodoClient } from '../client.js'
 
@@ -617,5 +622,338 @@ describe('YunleTodoClient', () => {
     const deleted = await client.deletePersonalTask(personalTaskId)
     expect(deleted.deletedTask.id).toBe(personalTaskId)
     expect(mutations[5].value).toBeNull()
+  })
+
+  it('supports moving personal tasks, toggling myDayDate without auto-retry on 409, and rejects them on shared tasks', async () => {
+    const listA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const listB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const taskId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const sharedListId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+    const sharedTaskId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+    const memberId = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
+
+    let currentRecord = {
+      id: taskId,
+      kind: 'task' as const,
+      version: 1,
+      value: {
+        title: '整理任务',
+        status: 'notStarted' as const,
+        listId: listA,
+        myDayDate: '2026-12-27',
+        checklistItems: [
+          { id: 's1', displayName: '第一步', isChecked: false },
+          { id: 's2', displayName: '第二步', isChecked: false },
+        ],
+      },
+      updatedAt: '2026-12-27T00:00:00.000Z',
+      deletedAt: null,
+    }
+    const personalMutations: Array<Record<string, unknown>> = []
+    let simulateConflict = false
+
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession('at-1', 'u1'),
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input))
+        if (url.pathname === '/v1/todos/export') {
+          return new Response(JSON.stringify({
+            records: [
+              {
+                id: listA,
+                kind: 'list',
+                version: 1,
+                value: { title: 'A' },
+                updatedAt: '2026-12-27T00:00:00.000Z',
+                deletedAt: null,
+              },
+              {
+                id: listB,
+                kind: 'list',
+                version: 1,
+                value: { title: 'B' },
+                updatedAt: '2026-12-27T00:00:00.000Z',
+                deletedAt: null,
+              },
+              currentRecord,
+            ],
+          }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'u1' },
+          })
+        }
+        if (url.pathname === '/v1/todos/mutations' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>
+          personalMutations.push(body)
+          if (simulateConflict) {
+            return new Response(JSON.stringify({
+              error: 'version_conflict',
+              message: '版本冲突',
+              record: { ...currentRecord, version: currentRecord.version + 1 },
+            }), {
+              status: 409,
+              headers: { 'Yunle-Todo-Subject': 'u1' },
+            })
+          }
+          currentRecord = {
+            ...currentRecord,
+            version: currentRecord.version + 1,
+            value: body.value as typeof currentRecord.value,
+          }
+          return new Response(JSON.stringify({ record: currentRecord }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'u1' },
+          })
+        }
+        if (url.pathname === `/v1/shared-lists/${sharedListId}/snapshot`) {
+          return new Response(JSON.stringify({
+            list: {
+              id: sharedListId,
+              title: '共享',
+              ownerUid: 'u1',
+              role: 'owner',
+              membershipInstanceId: memberId,
+              listRevision: '1',
+              allowCollaboratorDelete: false,
+              groupTags: [],
+              updatedAt: '2026-12-27T00:00:00.000Z',
+            },
+            members: [],
+            tasks: [
+              {
+                id: sharedTaskId,
+                version: 1,
+                value: { title: '共享任务', status: 'notStarted' },
+                createdByUid: 'u1',
+                updatedByUid: 'u1',
+                completedByUid: null,
+                completedAt: null,
+                createdAt: '2026-12-27T00:00:00.000Z',
+                updatedAt: '2026-12-27T00:00:00.000Z',
+                deletedAt: null,
+                canDelete: true,
+              },
+            ],
+          }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'u1' },
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    })
+
+    // Move to listB and clear myDayDate and batch check steps in a single mutation
+    const moved = await client.updatePersonalTask(taskId, {
+      targetListId: listB,
+      myDayDate: null,
+      toggleSteps: [
+        { stepId: 's1', isChecked: true },
+        { stepId: 's2', isChecked: true },
+      ],
+    })
+    expect(personalMutations).toHaveLength(1)
+    expect(moved.record.value?.listId).toBe(listB)
+    expect(moved.record.value?.myDayDate).toBeUndefined()
+    expect(moved.record.value?.checklistItems?.every(s => s.isChecked)).toBe(true)
+
+    // Move back to inbox deletes listId
+    const toInbox = await client.updatePersonalTask(taskId, { targetListId: null, myDayDate: '2026-12-28' })
+    expect(toInbox.record.value?.listId).toBeUndefined()
+    expect(toInbox.record.value?.myDayDate).toBe('2026-12-28')
+
+    // Non-additive move/myDayDate MUST NOT auto-retry on 409 version_conflict
+    simulateConflict = true
+    const countBefore = personalMutations.length
+    await expect(client.updatePersonalTask(taskId, { targetListId: listA })).rejects.toMatchObject({ code: 'version_conflict' })
+    await expect(client.updatePersonalTask(taskId, { myDayDate: '2026-12-29' })).rejects.toMatchObject({ code: 'version_conflict' })
+    expect(personalMutations.length).toBe(countBefore + 2)
+
+    // Shared task rejects targetListId and myDayDate
+    await expect(client.updateSharedTask(sharedListId, sharedTaskId, { targetListId: listA })).rejects.toMatchObject({ code: 'unsupported_for_shared' })
+    await expect(client.updateSharedTask(sharedListId, sharedTaskId, { myDayDate: '2026-12-28' })).rejects.toMatchObject({ code: 'invalid_args' })
+  })
+
+  it('downloads attachments securely with SHA-256 verification, redirect blocking, exclusive write, and URL redaction', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ylf-todo-att-'))
+    try {
+      const payload = new Uint8Array(Buffer.from('hello-image-bytes'))
+      const sha256 = createHash('sha256').update(payload).digest('hex')
+      const signedUrl = 'https://cos.example.com/obj/att_12345678?q-signature=SECRET_SIG'
+      let cosAuthHeader: string | null = null
+      let mode: 'ok' | 'bad-sha' | 'oversize' | 'http' = 'ok'
+
+      const client = new YunleTodoClient({
+        apiOrigin: 'https://todo-api.yunle.fun',
+        getSession: async () => makeSession('secret-token', 'u1'),
+        fetchImpl: async (input, init) => {
+          const url = String(input)
+          if (url.endsWith('/v1/todos/attachments/att_12345678/download-url')) {
+            return new Response(JSON.stringify({
+              url: mode === 'http'
+                ? 'http://cos.example.com/obj/att_12345678?q-signature=SECRET_SIG'
+                : signedUrl,
+              expiresAt: '2026-12-28T15:00:00.000Z',
+            }), {
+              status: 200,
+              headers: { 'Yunle-Todo-Subject': 'u1' },
+            })
+          }
+          if (url.includes('cos.example.com')) {
+            cosAuthHeader = new Headers(init?.headers).get('authorization')
+            expect(init?.redirect).toBe('error')
+            if (mode === 'bad-sha')
+              return new Response(new Uint8Array(Buffer.from('tampered-12345678')), { status: 200 })
+            if (mode === 'oversize')
+              return new Response(new Uint8Array(payload.byteLength + 10), { status: 200 })
+            return new Response(payload, { status: 200 })
+          }
+          return new Response('not found', { status: 404 })
+        },
+      })
+
+      const meta = {
+        id: 'att_12345678',
+        name: 'demo.png',
+        contentType: 'image/png',
+        size: payload.byteLength,
+        sha256,
+      }
+      const destPath = join(dir, 'att_12345678-demo.png')
+      const saved = await client.downloadAttachment(meta, destPath)
+      expect(cosAuthHeader).toBeNull()
+      expect(saved.sha256).toBe(sha256)
+      expect(readFileSync(destPath)).toEqual(Buffer.from(payload))
+      if (process.platform !== 'win32')
+        expect(statSync(destPath).mode & 0o777).toBe(0o600)
+
+      // Exclusive write rejects overwrite without force; force succeeds
+      await expect(client.downloadAttachment(meta, destPath)).rejects.toMatchObject({ code: 'file_exists' })
+      await expect(client.downloadAttachment(meta, destPath, { force: true })).resolves.toMatchObject({ size: payload.byteLength })
+
+      // Reject non-https download URL without leaking signature
+      mode = 'http'
+      await expect(client.downloadAttachment(meta, join(dir, 'http.png'))).rejects.toSatisfy((err: Error) => {
+        return !err.message.includes('SECRET_SIG')
+      })
+
+      // Reject bad SHA-256 and do not commit file
+      mode = 'bad-sha'
+      await expect(client.downloadAttachment(meta, join(dir, 'bad.png'))).rejects.toMatchObject({ code: 'attachment_integrity_mismatch' })
+
+      // Abort oversized stream
+      mode = 'oversize'
+      await expect(client.downloadAttachment(meta, join(dir, 'big.png'))).rejects.toMatchObject({ code: 'attachment_too_large' })
+    }
+    finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects blank steps and conflicting noteAppend + noteReplace', async () => {
+    const taskId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession('at', 'u1'),
+      fetchImpl: async () => new Response(JSON.stringify({
+        records: [
+          {
+            id: taskId,
+            kind: 'task',
+            version: 1,
+            value: { title: 'T', status: 'notStarted' },
+            updatedAt: '2026-12-28T00:00:00.000Z',
+            deletedAt: null,
+          },
+        ],
+      }), {
+        status: 200,
+        headers: { 'Yunle-Todo-Subject': 'u1' },
+      }),
+    })
+    await expect(client.updatePersonalTask(taskId, {
+      addSteps: ['   '],
+    })).rejects.toMatchObject({ code: 'invalid_checklist' })
+    await expect(client.updatePersonalTask(taskId, { noteAppend: 'a', noteReplace: 'b' })).rejects.toMatchObject({ code: 'invalid_args' })
+  })
+
+  it('gives 1-based position precedence over numeric personal step IDs and aborts requireExactVersion on 409', async () => {
+    const taskId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    let attempts = 0
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession('at', 'u1'),
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input))
+        if (url.pathname === '/v1/todos/export') {
+          return new Response(JSON.stringify({
+            records: [
+              {
+                id: taskId,
+                kind: 'task',
+                version: 1,
+                value: {
+                  title: 'T',
+                  status: 'notStarted',
+                  checklistItems: [
+                    { id: 'a', displayName: '第一项', isChecked: false },
+                    { id: '1', displayName: 'ID为1的第二项', isChecked: false },
+                  ],
+                },
+                updatedAt: '2026-12-28T00:00:00.000Z',
+                deletedAt: null,
+              },
+            ],
+          }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'u1' },
+          })
+        }
+        if (url.pathname === '/v1/todos/mutations' && init?.method === 'POST') {
+          attempts += 1
+          return new Response(JSON.stringify({
+            error: 'version_conflict',
+            message: 'conflict',
+            record: {
+              id: taskId,
+              kind: 'task',
+              version: 2,
+              value: { title: 'T', status: 'notStarted', checklistItems: [] },
+              updatedAt: '2026-12-28T00:00:00.000Z',
+              deletedAt: null,
+            },
+          }), {
+            status: 409,
+            headers: { 'Yunle-Todo-Subject': 'u1' },
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    })
+    const { resolvePersonalStepTarget } = await import('../client.js')
+    expect(resolvePersonalStepTarget({
+      id: taskId,
+      kind: 'task',
+      version: 1,
+      value: {
+        title: 'T',
+        status: 'notStarted',
+        checklistItems: [
+          { id: 'a', displayName: '第一项', isChecked: false },
+          { id: '1', displayName: 'ID为1的第二项', isChecked: false },
+        ],
+      },
+      updatedAt: '2026-12-28T00:00:00.000Z',
+      deletedAt: null,
+    }, '1').stepIndex).toBe(0)
+
+    await expect(client.updatePersonalTask(taskId, {
+      requireExactVersion: true,
+      toggleSteps: [
+        { stepId: 'a', isChecked: true },
+      ],
+    })).rejects.toMatchObject({ code: 'version_conflict' })
+    expect(attempts).toBe(1)
   })
 })

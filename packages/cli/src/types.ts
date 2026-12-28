@@ -40,6 +40,17 @@ export interface PersonalTaskLinkedResource {
   externalId?: string
 }
 
+export interface PersonalTaskAttachmentMeta {
+  id: string
+  name: string
+  contentType: string
+  size: number
+  sha256: string
+  width?: number
+  height?: number
+  createdAt?: string
+}
+
 export interface PersonalTaskValue {
   title: string
   status: TodoStatus
@@ -337,6 +348,9 @@ export interface SafeTaskUpdateSpec {
   title?: string
   status?: TodoStatus
   importance?: SharedTaskImportance
+  targetListId?: string | null
+  myDayDate?: string | null
+  requireExactVersion?: boolean
   noteAppend?: string
   noteReplace?: string
   dueDateTime?: SharedTaskDueDateTime | null
@@ -391,6 +405,45 @@ export interface TaskPermissions {
   canDelete: boolean
 }
 
+export type TaskSortField = 'updated' | 'created' | 'due' | 'importance' | 'status'
+
+export interface TaskQueryFilter {
+  all?: boolean
+  statusCsv?: string
+  assignee?: string
+  currentUid: string
+  search?: string
+  myDay?: boolean
+  important?: boolean
+  dueBeforeDateKey?: string
+  dueBeforeMs?: number
+  updatedSinceMs?: number
+  sort?: TaskSortField
+  limit?: number
+  todayDateKey?: string
+}
+
+export interface CompactTaskItem {
+  id: string
+  shortId: string
+  scope: TodoListScope
+  listId: string | null
+  listTitle: string
+  title: string
+  status: TodoStatus
+  importance: SharedTaskImportance
+  tags: string[]
+  assigneeUid?: string | null
+  myDayDate?: string
+  dueDateTime?: string
+  updatedAt?: string
+  stepProgress?: string
+  linkCount?: number
+  attachmentCount?: number
+  hasNote: boolean
+  notePreview?: string
+}
+
 export interface UnifiedTaskPresentation {
   scope: TodoListScope
   id: string
@@ -398,14 +451,21 @@ export interface UnifiedTaskPresentation {
   title: string
   status: TodoStatus
   importance: SharedTaskImportance
+  listId?: string | null
   listTitle?: string
   tags?: string[]
   assigneeUid?: string | null
+  myDayDate?: string
   dueDateTime?: string
+  dueTimeZone?: string
   completedDateTime?: string
+  createdAt?: string | null
+  updatedAt?: string
   bodyContent?: string
+  plainBodyContent?: string
   checklistItems?: Array<{ id?: string, displayName: string, isChecked: boolean }>
   linkedResources?: Array<{ webUrl?: string, displayName?: string }>
+  attachments?: PersonalTaskAttachmentMeta[]
   permissions: TaskPermissions
 }
 

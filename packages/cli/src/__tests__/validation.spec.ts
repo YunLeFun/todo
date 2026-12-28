@@ -4,6 +4,9 @@ import {
   assertPersonalListPayloadLimit,
   assertPersonalTaskPayloadLimit,
   assertSharedTaskPayloadLimit,
+  buildSafeAttachmentFilename,
+  extractDueDateKey,
+  formatLocalDateKey,
   MAX_PERSONAL_VALUE_BYTES,
   MAX_SHARED_TASK_VALUE_BYTES,
   measurePgJsonbTextBytes,
@@ -11,8 +14,15 @@ import {
   normalizePersonalTags,
   normalizeTag,
   normalizeTags,
+  parseDueBeforeFilter,
+  parsePersonalTaskAttachments,
+  parseTaskDueTimestampMs,
+  parseTaskSortField,
+  parseUpdatedSinceMs,
+  validateDateKey,
   validateListTitle,
   validateLoopbackRedirectUri,
+  validateStepDisplayName,
 } from '../validation.js'
 
 describe('validation', () => {
@@ -141,5 +151,94 @@ describe('validation', () => {
       status: 'notStarted',
       body: 'a'.repeat(MAX_PERSONAL_VALUE_BYTES),
     })).toThrow(/64 KiB/)
+  })
+
+  it('validates date keys, relative time filters, due cutoffs, and sort fields', () => {
+    const now = new Date(2026, 11, 28, 13, 0, 0, 0)
+    expect(formatLocalDateKey(now)).toBe('2026-12-28')
+    expect(validateDateKey('2026-12-28')).toBe('2026-12-28')
+    expect(() => validateDateKey('2026-02-31')).toThrow(/日历日期/)
+    expect(() => validateDateKey('2026/12/28')).toThrow(/YYYY-MM-DD/)
+
+    expect(parseDueBeforeFilter('2026-12-28')).toEqual({ dateKey: '2026-12-28' })
+    expect(parseDueBeforeFilter('today', now)).toEqual({ dateKey: '2026-12-28' })
+    expect(parseDueBeforeFilter('2026-12-28T12:00:00.000Z')).toEqual({
+      timestampMs: Date.parse('2026-12-28T12:00:00.000Z'),
+    })
+    expect(() => parseDueBeforeFilter('not-a-date', now)).toThrow()
+
+    expect(parseTaskDueTimestampMs('2026-12-28')).toBe(new Date(2026, 11, 28, 0, 0, 0, 0).getTime())
+    expect(parseTaskDueTimestampMs('2026-02-30')).toBeNull()
+    expect(parseTaskDueTimestampMs(undefined)).toBeNull()
+
+    expect(parseUpdatedSinceMs('today', now)).toBe(new Date(2026, 11, 28, 0, 0, 0, 0).getTime())
+    expect(parseUpdatedSinceMs('30m', now)).toBe(now.getTime() - 30 * 60_000)
+    expect(parseUpdatedSinceMs('24h', now)).toBe(now.getTime() - 24 * 3_600_000)
+    expect(parseUpdatedSinceMs('7d', now)).toBe(now.getTime() - 7 * 86_400_000)
+    expect(parseUpdatedSinceMs('2w', now)).toBe(now.getTime() - 14 * 86_400_000)
+    expect(parseUpdatedSinceMs('2026-12-01', now)).toBe(new Date(2026, 11, 1, 0, 0, 0, 0).getTime())
+    expect(() => parseUpdatedSinceMs('0d', now)).toThrow()
+    expect(() => parseUpdatedSinceMs('yesterday', now)).toThrow()
+
+    expect(parseTaskSortField('updated')).toBe('updated')
+    expect(parseTaskSortField('IMPORTANCE')).toBe('importance')
+    expect(() => parseTaskSortField('random')).toThrow()
+  })
+
+  it('normalizes calendar due dates, validates attachment metadata, and sanitizes filenames', () => {
+    expect(extractDueDateKey('2026-12-29T00:00:00.000Z')).toBe('2026-12-29')
+    expect(extractDueDateKey('2026-12-29T00:00:00')).toBe('2026-12-29')
+    expect(extractDueDateKey('2026-02-30')).toBeNull()
+    expect(parseDueBeforeFilter('2026-12-28')).toEqual({ dateKey: '2026-12-28' })
+    expect(parseDueBeforeFilter('today', new Date(2026, 11, 28))).toEqual({ dateKey: '2026-12-28' })
+    expect(parseDueBeforeFilter('2026-12-28T12:00:00.000Z')).toEqual({
+      timestampMs: Date.parse('2026-12-28T12:00:00.000Z'),
+    })
+
+    expect(() => validateStepDisplayName('   ')).toThrow()
+    expect(validateStepDisplayName('  完成验证  ')).toBe('完成验证')
+
+    const validSha = 'a'.repeat(64)
+    const parsed = parsePersonalTaskAttachments([
+      {
+        id: 'att_12345678',
+        name: 'shot.png',
+        contentType: 'image/png',
+        size: 123,
+        sha256: validSha,
+        width: 100,
+        height: 200,
+      },
+      {
+        id: 'att_missing_sha',
+        name: 'bad.png',
+        contentType: 'image/png',
+        size: 123,
+      },
+      {
+        id: 'bad',
+        name: 'short.png',
+        contentType: 'image/png',
+        size: 10,
+        sha256: validSha,
+      },
+    ])
+    expect(parsed).toHaveLength(1)
+    expect(parsed[0].id).toBe('att_12345678')
+
+    const f1 = buildSafeAttachmentFilename('att_1234aaaa', '../evil/a\\b.png')
+    const f2 = buildSafeAttachmentFilename('att_1234bbbb', '../evil/a\\b.png')
+    expect(f1).not.toBe(f2)
+    expect(f1).toContain('att_1234aaaa-')
+    expect(f1).not.toContain('..')
+    expect(f1).not.toContain('/')
+    expect(f1).not.toContain('\\')
+
+    const longCjk = buildSafeAttachmentFilename('att_1234567890abcdef123456', `${'测试截图'.repeat(40)}.png`)
+    expect(new TextEncoder().encode(longCjk).byteLength).toBeLessThanOrEqual(255)
+    expect(longCjk.endsWith('.png')).toBe(true)
+
+    expect(parseTaskDueTimestampMs('2026-12-28T09:00:00', 'UTC')).toBe(Date.parse('2026-12-28T09:00:00Z'))
+    expect(parseTaskDueTimestampMs('2026-12-28T09:00:00', 'Asia/Shanghai')).toBe(Date.parse('2026-12-28T01:00:00Z'))
   })
 })
