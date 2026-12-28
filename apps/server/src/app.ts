@@ -47,6 +47,7 @@ export interface CreateServerAppOptions {
   integrationProviders?: Array<IntegrationProvider<any>>
   integrationDebounceMs?: number
   sseHeartbeatMs?: number
+  shutdownSignal?: AbortSignal
   dotApiBaseUrl?: string
   callbackSyncTimeoutMs?: number
 }
@@ -462,6 +463,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     webClientIds: config.webClientIds,
     eventHub,
     sseHeartbeatMs: options.sseHeartbeatMs,
+    shutdownSignal: options.shutdownSignal,
     entitlementResolver: resolvedEntitlementResolver,
     onTodosChanged: integrationDispatcher
       ? (uid, waitUntil) => integrationDispatcher.schedulePushForUser(uid, waitUntil)

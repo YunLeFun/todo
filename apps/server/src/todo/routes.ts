@@ -24,6 +24,7 @@ export interface CreateTodoRoutesOptions {
   webClientIds?: string[]
   eventHub?: TodoEventHub
   sseHeartbeatMs?: number
+  shutdownSignal?: AbortSignal
   entitlementResolver?: EntitlementResolver
   onTodosChanged?: (uid: string, waitUntil?: (promise: Promise<unknown>) => void) => void
   onTaskDeleted?: (uid: string, taskId: string, waitUntil?: (promise: Promise<unknown>) => void) => Promise<void> | void
@@ -428,6 +429,7 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
         let heartbeatTimer: ReturnType<typeof setInterval> | null = null
         let unsubscribe: (() => void) | null = null
         let onAbortListener: (() => void) | null = null
+        let onShutdownListener: (() => void) | null = null
 
         const teardown = (shouldCloseController: boolean) => {
           if (closed)
@@ -443,6 +445,10 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
             c.req.raw.signal.removeEventListener('abort', onAbortListener)
             onAbortListener = null
           }
+          if (onShutdownListener && options.shutdownSignal) {
+            options.shutdownSignal.removeEventListener('abort', onShutdownListener)
+            onShutdownListener = null
+          }
           if (shouldCloseController) {
             try {
               controller.close()
@@ -454,14 +460,16 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
         }
 
         onAbortListener = () => teardown(true)
+        onShutdownListener = () => teardown(true)
         cleanup = () => teardown(false)
 
-        if (c.req.raw.signal.aborted) {
+        if (c.req.raw.signal.aborted || options.shutdownSignal?.aborted) {
           teardown(true)
           return
         }
 
         c.req.raw.signal.addEventListener('abort', onAbortListener, { once: true })
+        options.shutdownSignal?.addEventListener('abort', onShutdownListener, { once: true })
 
         controller.enqueue(formatSseFrame('connected', {
           uid,
@@ -500,6 +508,8 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
               teardown(false)
             }
           }, heartbeatMs)
+          if (typeof heartbeatTimer === 'object' && heartbeatTimer !== null && 'unref' in heartbeatTimer && typeof heartbeatTimer.unref === 'function')
+            heartbeatTimer.unref()
         }
       },
       cancel() {

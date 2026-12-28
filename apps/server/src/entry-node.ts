@@ -150,11 +150,13 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
     }
   }
 
+  const shutdownController = new AbortController()
   const app = createServerApp({
     config,
     store,
     cosClient,
     serveRuntimeConfig: Boolean(staticDir),
+    shutdownSignal: shutdownController.signal,
   })
 
   if (staticDir && existsSync(staticDir)) {
@@ -252,10 +254,32 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
           port: info.port,
           close: () =>
             new Promise<void>((closeResolve, closeReject) => {
+              shutdownController.abort()
+              const closeIdle = () => {
+                if ('closeIdleConnections' in server && typeof server.closeIdleConnections === 'function')
+                  server.closeIdleConnections()
+                if (control && 'closeIdleConnections' in control && typeof control.closeIdleConnections === 'function')
+                  control.closeIdleConnections()
+              }
+              // Reap keep-alive sockets as in-flight responses (e.g. SSE streams ending via abort) finish.
+              const idleSweepTimer = setInterval(closeIdle, 100)
+              idleSweepTimer.unref()
+              const forceCloseTimer = setTimeout(() => {
+                if ('closeAllConnections' in server && typeof server.closeAllConnections === 'function')
+                  server.closeAllConnections()
+                if (control && 'closeAllConnections' in control && typeof control.closeAllConnections === 'function')
+                  control.closeAllConnections()
+              }, 5_000)
+              forceCloseTimer.unref()
               server.close(async (err) => {
+                clearInterval(idleSweepTimer)
+                clearTimeout(forceCloseTimer)
                 try {
-                  if (control)
+                  if (control) {
+                    if ('closeIdleConnections' in control && typeof control.closeIdleConnections === 'function')
+                      control.closeIdleConnections()
                     await new Promise<void>(resolve => control!.close(() => resolve()))
+                  }
                   await closeStore()
                 }
                 catch (closeError) {
@@ -267,6 +291,7 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
                 else
                   closeResolve()
               })
+              closeIdle()
             }),
         })
       },
@@ -346,13 +371,13 @@ if (isDirectEntry && process.argv.includes('--check')) {
 else if (isDirectEntry) {
   startNodeServer()
     .then((handle) => {
-      console.warn(`[yunle-todo-server] listening on ${handle.url}`)
+      process.stdout.write(`[yunle-todo-server] listening on ${handle.url}\n`)
       let shuttingDown = false
       const shutdown = (signal: NodeJS.Signals) => {
         if (shuttingDown)
           return
         shuttingDown = true
-        console.warn(`[yunle-todo-server] received ${signal}, shutting down`)
+        process.stdout.write(`[yunle-todo-server] received ${signal}, shutting down\n`)
         const forceTimer = setTimeout(() => {
           console.error('[yunle-todo-server] forced shutdown after timeout')
           process.exit(1)
