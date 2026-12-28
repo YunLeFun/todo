@@ -144,6 +144,24 @@ function toValidHttpOrigin(raw: string | undefined): string | null {
   }
 }
 
+export function resolveAttachmentClient(options: Pick<CreateServerAppOptions, 'config' | 'cosClient' | 'fetchImpl' | 'now'>) {
+  const { config } = options
+  return options.cosClient ?? (
+    config.attachmentsEnabled
+      ? createCosAttachmentClient({
+          bucket: config.attachmentCosBucket,
+          region: config.attachmentCosRegion,
+          secretId: config.attachmentCosSecretId,
+          secretKey: config.attachmentCosSecretKey,
+          sessionToken: config.attachmentCosSessionToken || undefined,
+          publicHost: config.attachmentCosPublicHost || undefined,
+          fetchImpl: options.fetchImpl,
+          now: options.now,
+        })
+      : undefined
+  )
+}
+
 /**
  * Assemble the Hono application with health probes, CORS, optional self-hosted auth, and `/v1/todos` sync routes.
  */
@@ -323,20 +341,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   }
 
   const eventHub = createTodoEventHub()
-  const resolvedCosClient = options.cosClient ?? (
-    config.attachmentsEnabled
-      ? createCosAttachmentClient({
-          bucket: config.attachmentCosBucket,
-          region: config.attachmentCosRegion,
-          secretId: config.attachmentCosSecretId,
-          secretKey: config.attachmentCosSecretKey,
-          sessionToken: config.attachmentCosSessionToken || undefined,
-          publicHost: config.attachmentCosPublicHost || undefined,
-          fetchImpl: options.fetchImpl,
-          now: options.now,
-        })
-      : undefined
-  )
+  const resolvedCosClient = resolveAttachmentClient(options)
 
   let resolvedQuotaResolver: AttachmentQuotaResolver
   const resolvedEntitlementResolver: EntitlementResolver = options.entitlementResolver ?? createEntitlementResolver({

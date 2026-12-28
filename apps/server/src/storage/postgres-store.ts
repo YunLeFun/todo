@@ -12,6 +12,8 @@ import type {
 import type { TodoUsageSummary } from '../entitlements/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type { SharedListStore } from '../shared/types.js'
+import type { SimulationStatus } from '../simulation-control.js'
+import type { SimulationAttachment, SimulationStore } from '../todo-simulation.js'
 import type {
   MicrosoftIntegrationStore,
   StoredMicrosoftConnection,
@@ -76,6 +78,7 @@ export interface CreatePostgresTodoStoreOptions {
 }
 
 const OPERATION_SQL = {
+  control_simulation: 'select todo_sync.control_simulation($1::boolean, $2::jsonb) as result',
   todo_sync_pull: 'select todo_sync.todo_sync_pull($1::bigint, $2::integer) as result',
   todo_sync_apply: 'select todo_sync.todo_sync_apply($1::uuid, $2::uuid, $3::text, $4::integer, $5::jsonb) as result',
   todo_sync_export: 'select todo_sync.todo_sync_export() as result',
@@ -85,6 +88,7 @@ const OPERATION_SQL = {
 } as const
 
 interface TodoOperations {
+  control_simulation: [purge: boolean, objects: string | null]
   todo_sync_pull: [cursor: string, limit: number]
   todo_sync_apply: [mutationId: string, id: string, kind: 'list' | 'task', version: number, value: unknown]
   todo_sync_export: []
@@ -207,7 +211,7 @@ const ISSUER_BINDING_RECORD_ID = '00000000-0000-0000-0000-000000000001'
  */
 export function createPostgresTodoStore(
   options: CreatePostgresTodoStoreOptions,
-): TodoStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore & SharedListStore & { close: () => Promise<void> } {
+): TodoStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore & SharedListStore & SimulationStore & { close: () => Promise<void> } {
   const pool: PgPoolLike | undefined = options.pool ?? (
     options.connectionString
       ? new Pool(buildPgPoolConfig(options.connectionString, options.sslCa))
@@ -271,6 +275,17 @@ export function createPostgresTodoStore(
 
   return {
     ...sharedStore,
+    async controlSimulation(uid, objects) {
+      const result = await runForUser(uid, 'control_simulation', [
+        objects !== undefined,
+        objects
+          ? JSON.stringify(objects)
+          : null,
+      ])
+      if (!['ready', 'blocked', 'purged'].includes(String(result.state)))
+        throw new StoreUnavailableError('模拟账号清理结果无效')
+      return result as unknown as SimulationStatus & { objects?: SimulationAttachment[] }
+    },
     dialect: 'postgres',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
       const result = await runForUser(uid, 'todo_sync_pull', [

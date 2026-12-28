@@ -5,10 +5,12 @@ import process from 'node:process'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { serve } from '@hono/node-server'
-import { createServerApp } from './app.js'
+import { createServerApp, resolveAttachmentClient } from './app.js'
 import { resolveServerConfig } from './config.js'
+import { createSimulationServer } from './simulation-control.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from './storage/node-sqlite-store.js'
 import { createPostgresTodoStore } from './storage/postgres-store.js'
+import { todoSimulation } from './todo-simulation.js'
 
 const MIME_TYPES = new Map<string, string>([
   ['.html', 'text/html; charset=utf-8'],
@@ -101,6 +103,8 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
     ? path.resolve(staticDirRaw)
     : null
 
+  const cosClient = resolveAttachmentClient({ config })
+  let control: ReturnType<typeof createSimulationServer> | undefined
   let store: TodoStore & Partial<AuthStore>
   let closeStore: () => Promise<void>
 
@@ -110,6 +114,10 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
       sslCa: config.databaseCa || undefined,
     })
     store = pgStore
+    if (env.NODE_ENV === 'production' && config.authMode === 'external'
+      && config.externalAuthIssuer === 'https://auth.yunle.fun/api/auth' && config.todoResource === 'https://todo-api.yunle.fun') {
+      control = createSimulationServer('todo', todoSimulation(pgStore, cosClient))
+    }
     closeStore = () => pgStore.close()
   }
   else {
@@ -145,6 +153,7 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
   const app = createServerApp({
     config,
     store,
+    cosClient,
     serveRuntimeConfig: Boolean(staticDir),
   })
 
@@ -214,6 +223,19 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
     })
   }
 
+  if (control) {
+    const listener = control
+    await new Promise<void>((resolve, reject) => {
+      listener.once('error', reject)
+      listener.listen(3796, hostname, () => {
+        listener.removeListener('error', reject)
+        resolve()
+      })
+    }).catch(async (error) => {
+      await closeStore()
+      throw error
+    })
+  }
   return new Promise((resolve) => {
     const server = serve(
       {
@@ -232,6 +254,8 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
             new Promise<void>((closeResolve, closeReject) => {
               server.close(async (err) => {
                 try {
+                  if (control)
+                    await new Promise<void>(resolve => control!.close(() => resolve()))
                   await closeStore()
                 }
                 catch (closeError) {
