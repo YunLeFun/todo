@@ -325,6 +325,72 @@ class TodoWidgetTest {
 
         val manualOnly = queryTasksForWidget(snapshot, "today", showCompleted = false, today = today, myDayDisplayMode = MyDayDisplayMode.MANUAL_ONLY)
         assertEquals(listOf("manual"), manualOnly.activeTasks.map { it.id })
+
+        val completedSnapshot = TodoUiSnapshot(
+            tasks = listOf(
+                TodoTaskItem(
+                    id = "old-done-overdue",
+                    version = 1,
+                    value = TodoTaskValue(
+                        title = "历史已完成逾期",
+                        status = TodoStatus.COMPLETED,
+                        dueDateTime = TodoDateTime(dateTime = "2026-12-15T00:00:00.0000000", timeZone = "UTC"),
+                        completedDateTime = TodoDateTime(dateTime = "2026-12-16T00:00:00.0000000", timeZone = "UTC"),
+                        rawJson = "{}",
+                    ),
+                    updatedAt = "2026-12-16T00:00:00Z",
+                ),
+                TodoTaskItem(
+                    id = "today-done-overdue",
+                    version = 1,
+                    value = TodoTaskValue(
+                        title = "今日完成逾期",
+                        status = TodoStatus.COMPLETED,
+                        dueDateTime = TodoDateTime(dateTime = "2026-12-15T00:00:00.0000000", timeZone = "UTC"),
+                        completedDateTime = TodoDateTime(dateTime = "2026-12-21T04:00:00Z", timeZone = "UTC"),
+                        rawJson = "{}",
+                    ),
+                    updatedAt = "2026-12-21T04:00:00Z",
+                ),
+                TodoTaskItem(
+                    id = "today-done-due-today",
+                    version = 1,
+                    value = TodoTaskValue(
+                        title = "今日到期已完成",
+                        status = TodoStatus.COMPLETED,
+                        dueDateTime = TodoDateTime(dateTime = "2026-12-21T00:00:00.0000000", timeZone = "UTC"),
+                        completedDateTime = TodoDateTime(dateTime = "2026-12-20T00:00:00Z", timeZone = "UTC"),
+                        rawJson = "{}",
+                    ),
+                    updatedAt = "2026-12-20T00:00:00Z",
+                ),
+                TodoTaskItem(
+                    id = "today-done-myday",
+                    version = 1,
+                    value = TodoTaskValue(
+                        title = "我的一天已完成",
+                        status = TodoStatus.COMPLETED,
+                        dueDateTime = TodoDateTime(dateTime = "2026-12-15T00:00:00.0000000", timeZone = "UTC"),
+                        myDayDate = "2026-12-21",
+                        completedDateTime = TodoDateTime(dateTime = "2026-12-20T00:00:00Z", timeZone = "UTC"),
+                        rawJson = "{}",
+                    ),
+                    updatedAt = "2026-12-20T00:00:00Z",
+                ),
+            ),
+        )
+        assertEquals(
+            setOf("today-done-overdue", "today-done-due-today", "today-done-myday"),
+            queryTasksForWidget(completedSnapshot, "today", showCompleted = true, today = today, myDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE).completedTasks.map { it.id }.toSet(),
+        )
+        assertEquals(
+            setOf("today-done-due-today", "today-done-myday"),
+            queryTasksForWidget(completedSnapshot, "today", showCompleted = true, today = today, myDayDisplayMode = MyDayDisplayMode.TODAY_ONLY).completedTasks.map { it.id }.toSet(),
+        )
+        assertEquals(
+            setOf("today-done-myday"),
+            queryTasksForWidget(completedSnapshot, "today", showCompleted = true, today = today, myDayDisplayMode = MyDayDisplayMode.MANUAL_ONLY).completedTasks.map { it.id }.toSet(),
+        )
     }
 
     @Test

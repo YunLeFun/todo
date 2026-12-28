@@ -305,6 +305,36 @@ class TodoJsonAndDateTest {
         assertEquals(listOf(false, false, false, true), buckets.map { it.isUncategorized })
     }
 
+    @Test
+    fun formatReminderDisplayOmitsDateMatchingDueKeyAndMatchesMyDayExcludesOldCompletedOverdue() {
+        val zone = java.time.ZoneId.systemDefault()
+        val now = java.time.ZonedDateTime.of(2026, 12, 28, 10, 0, 0, 0, zone)
+        val reminder = `fun`.yunle.todo.data.model.TodoDateTime(
+            dateTime = "2027-01-14T12:30:00",
+            timeZone = zone.id,
+        )
+        assertEquals("12:30", TodoDateUtils.formatReminderDisplay(reminder, now = now, omitDateMatchingDueKey = "2027-01-14"))
+        assertEquals("2027/1/14 12:30", TodoDateUtils.formatReminderDisplay(reminder, now = now, omitDateMatchingDueKey = "2027-01-15"))
+        assertEquals("2027/1/14 12:30", TodoDateUtils.formatReminderDisplay(reminder, now = now, omitDateMatchingDueKey = null))
+
+        val today = LocalDate.of(2026, 12, 28)
+        val oldDone = `fun`.yunle.todo.data.model.TodoTaskValue(
+            title = "old",
+            status = `fun`.yunle.todo.data.model.TodoStatus.COMPLETED,
+            dueDateTime = `fun`.yunle.todo.data.model.TodoDateTime("2026-12-20T00:00:00.0000000", "UTC"),
+            completedDateTime = `fun`.yunle.todo.data.model.TodoDateTime("2026-12-21T00:00:00.0000000", "UTC"),
+            rawJson = "{}",
+        )
+        val doneToday = oldDone.copy(
+            title = "today-done",
+            completedDateTime = `fun`.yunle.todo.data.model.TodoDateTime("2026-12-28T04:00:00Z", "UTC"),
+        )
+        assertFalse(oldDone.matchesMyDayMode(`fun`.yunle.todo.data.model.MyDayDisplayMode.INCLUDE_OVERDUE, today))
+        assertTrue(doneToday.matchesMyDayMode(`fun`.yunle.todo.data.model.MyDayDisplayMode.INCLUDE_OVERDUE, today))
+        assertFalse(doneToday.matchesMyDayMode(`fun`.yunle.todo.data.model.MyDayDisplayMode.TODAY_ONLY, today))
+        assertFalse(doneToday.matchesMyDayMode(`fun`.yunle.todo.data.model.MyDayDisplayMode.MANUAL_ONLY, today))
+    }
+
     private fun assertNotNullOrError(value: String?) {
         assertTrue(value != null && value.isNotBlank())
     }

@@ -47,6 +47,7 @@ import {
   hasUnpairedSurrogate,
   isReminderActive,
   matchesTagSearch,
+  parseReminderDate,
   readTaskTags,
   readTaskValueTags,
   shiftReminderDateTime,
@@ -248,8 +249,24 @@ export function isTaskInMyDay(task: Pick<TodoTaskValue, 'myDayDate'>, today: str
   return typeof task.myDayDate === 'string' && task.myDayDate.trim() === today
 }
 
+export function isTaskCompletedOnDate(
+  task: Partial<Pick<TodoTaskValue, 'status' | 'completedDateTime'>>,
+  today: string,
+): boolean {
+  if (task.status !== 'completed')
+    return false
+  const rawDt = task.completedDateTime?.dateTime?.trim()
+  if (!rawDt)
+    return false
+  const normalizedTz = task.completedDateTime?.timeZone?.trim() || 'UTC'
+  const parsed = parseReminderDate({ dateTime: rawDt, timeZone: normalizedTz })
+  if (!parsed)
+    return false
+  return formatLocalDateKey(parsed) === today
+}
+
 export function isTaskInTodayView(
-  task: Pick<TodoTaskValue, 'myDayDate' | 'dueDateTime'>,
+  task: Pick<TodoTaskValue, 'myDayDate' | 'dueDateTime'> & Partial<Pick<TodoTaskValue, 'status' | 'completedDateTime'>>,
   today: string,
   strategy: MyDayDisplayStrategy = 'includeOverdue',
 ): boolean {
@@ -260,9 +277,13 @@ export function isTaskInTodayView(
   const dueDateKey = extractDueDateInput(task as TodoTaskValue)
   if (!dueDateKey)
     return false
+  if (dueDateKey === today)
+    return true
   if (strategy === 'todayOnly')
-    return dueDateKey === today
-  return dueDateKey <= today
+    return false
+  if (dueDateKey < today)
+    return task.status !== 'completed' || isTaskCompletedOnDate(task, today)
+  return false
 }
 
 function getSearchableNoteText(taskValue: TodoTaskValue): string {

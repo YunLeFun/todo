@@ -86,11 +86,74 @@ export function extractDueDateKey(task: TodoTaskValue): string {
   return match ? match[1] : ''
 }
 
-export function isTaskInToday(task: TodoTaskValue, todayKey: string): boolean {
+const COMPLETED_ISO_RE = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/i
+
+function isCompletedOnDateInTimeZone(
+  task: TodoTaskValue,
+  todayKey: string,
+  timeZone: string,
+): boolean {
+  if (task.status !== 'completed')
+    return false
+  const completed = task.completedDateTime as { dateTime?: unknown, timeZone?: unknown } | undefined
+  if (!completed || typeof completed.dateTime !== 'string')
+    return false
+  const raw = completed.dateTime.trim()
+  const match = COMPLETED_ISO_RE.exec(raw)
+  if (!match)
+    return false
+  const targetTz = isValidTimeZone(timeZone)
+    ? timeZone.trim()
+    : 'Asia/Shanghai'
+  const frac = match[3]
+    ? `.${match[3].slice(0, 3).padEnd(3, '0')}`
+    : ''
+  const rawTz = match[4]
+  if (rawTz) {
+    const normalizedOffset = rawTz.toUpperCase() === 'Z'
+      ? 'Z'
+      : (rawTz.includes(':')
+          ? rawTz
+          : `${rawTz.slice(0, 3)}:${rawTz.slice(3)}`)
+    const parsed = new Date(`${match[1]}T${match[2]}${frac}${normalizedOffset}`)
+    if (Number.isNaN(parsed.getTime()))
+      return false
+    return formatDateKeyInTimeZone(parsed, targetTz) === todayKey
+  }
+
+  const declaredTz = typeof completed.timeZone === 'string' && completed.timeZone.trim()
+    ? completed.timeZone.trim()
+    : 'UTC'
+  if (declaredTz.toUpperCase() === 'UTC' || declaredTz.toUpperCase() === 'ETC/UTC') {
+    const parsed = new Date(`${match[1]}T${match[2]}${frac}Z`)
+    if (Number.isNaN(parsed.getTime()))
+      return false
+    return formatDateKeyInTimeZone(parsed, targetTz) === todayKey
+  }
+  if (declaredTz === targetTz)
+    return match[1] === todayKey
+
+  const parsedFallback = new Date(`${match[1]}T${match[2]}${frac}Z`)
+  if (Number.isNaN(parsedFallback.getTime()))
+    return false
+  return formatDateKeyInTimeZone(parsedFallback, targetTz) === todayKey
+}
+
+export function isTaskInToday(
+  task: TodoTaskValue,
+  todayKey: string,
+  timeZone: string = 'Asia/Shanghai',
+): boolean {
   if (typeof task.myDayDate === 'string' && task.myDayDate.trim() === todayKey)
     return true
   const dueKey = extractDueDateKey(task)
-  return Boolean(dueKey && dueKey <= todayKey)
+  if (!dueKey)
+    return false
+  if (dueKey === todayKey)
+    return true
+  if (dueKey < todayKey)
+    return task.status !== 'completed' || isCompletedOnDateInTimeZone(task, todayKey, timeZone)
+  return false
 }
 
 function extractCompletedDateKey(task: TodoTaskValue): string {
@@ -162,7 +225,7 @@ export function buildBotTodoSummary(
 
   const openTasks = liveTasks.filter(item => item.value.status !== 'completed')
   const todayTasks = openTasks
-    .filter(item => isTaskInToday(item.value, todayKey))
+    .filter(item => isTaskInToday(item.value, todayKey, tz))
     .sort((a, b) => {
       const aHigh = a.value.importance === 'high'
         ? 1
@@ -270,7 +333,7 @@ export function buildTodoCardSummary(
   const matched = tasks.filter(({ value }) => {
     switch (options.scope) {
       case 'today':
-        return isTaskInToday(value, todayKey)
+        return isTaskInToday(value, todayKey, options.timeZone)
       case 'important':
         return value.importance === 'high'
       case 'planned':

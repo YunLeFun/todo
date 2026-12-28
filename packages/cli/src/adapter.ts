@@ -31,6 +31,7 @@ import { extractPlainTextNote } from './copy-projection.js'
 import {
   formatRecurrenceLabel,
   parseDueDateInput,
+  parseReminderDate,
 } from './schedule.js'
 import { YunleTodoError } from './types.js'
 import {
@@ -201,7 +202,12 @@ export function toPersonalPresentation(task: PersonalTaskRecord, listTitle?: str
       ? { dueTimeZone: v.dueDateTime.timeZone }
       : {}),
     ...(v?.completedDateTime?.dateTime
-      ? { completedDateTime: v.completedDateTime.dateTime }
+      ? {
+          completedDateTime: v.completedDateTime.dateTime,
+          ...(v.completedDateTime.timeZone
+            ? { completedTimeZone: v.completedDateTime.timeZone }
+            : {}),
+        }
       : {}),
     ...(task.createdAt !== undefined
       ? { createdAt: task.createdAt }
@@ -365,8 +371,27 @@ export function toCompactTaskItem(task: UnifiedTaskPresentation): CompactTaskIte
   }
 }
 
+function isCompletedOnLocalDate(
+  task: Pick<UnifiedTaskPresentation, 'status' | 'completedDateTime' | 'completedTimeZone'>,
+  todayKey: string,
+): boolean {
+  if (task.status !== 'completed')
+    return false
+  const rawDt = task.completedDateTime?.trim()
+  if (!rawDt)
+    return false
+  const normalizedTz = task.completedTimeZone?.trim() || 'UTC'
+  const parsed = parseReminderDate({
+    dateTime: rawDt.replace(' ', 'T'),
+    timeZone: normalizedTz,
+  })
+  if (!parsed)
+    return false
+  return formatLocalDateKey(parsed) === todayKey
+}
+
 export function isPersonalTaskInTodayView(
-  task: Pick<UnifiedTaskPresentation, 'scope' | 'status' | 'myDayDate' | 'dueDateTime'>,
+  task: Pick<UnifiedTaskPresentation, 'scope' | 'status' | 'myDayDate' | 'dueDateTime' | 'completedDateTime' | 'completedTimeZone'>,
   todayKey: string,
 ): boolean {
   if (task.scope !== 'personal')
@@ -374,7 +399,13 @@ export function isPersonalTaskInTodayView(
   if (task.myDayDate === todayKey)
     return true
   const dueKey = extractDueDateKey(task.dueDateTime)
-  return Boolean(dueKey && dueKey <= todayKey)
+  if (!dueKey)
+    return false
+  if (dueKey === todayKey)
+    return true
+  if (dueKey < todayKey)
+    return task.status !== 'completed' || isCompletedOnLocalDate(task, todayKey)
+  return false
 }
 
 export function expandStepTargets(rawArgs: string[], existingIds?: Set<string>): string[] {

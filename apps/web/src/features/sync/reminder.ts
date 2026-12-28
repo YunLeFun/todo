@@ -189,7 +189,7 @@ export function isReminderActive(task: Pick<TodoTaskValue, 'isReminderOn' | 'rem
 export function parseReminderDate(dt?: TodoDateTime): Date | null {
   if (typeof dt?.dateTime !== 'string')
     return null
-  const raw = dt.dateTime.trim()
+  const raw = dt.dateTime.trim().replace(' ', 'T')
   if (!raw)
     return null
 
@@ -293,6 +293,7 @@ export function formatReminderDisplay(
   dt: TodoDateTime | undefined,
   todayKey: string,
   nowMs: number = Date.now(),
+  options?: { omitDateMatchingDueKey?: string | null },
 ): { label: string, isPast: boolean } | null {
   const date = parseReminderDate(dt)
   if (!date)
@@ -300,6 +301,12 @@ export function formatReminderDisplay(
 
   const dateKey = formatLocalDateKey(date)
   const timeStr = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+  if (options?.omitDateMatchingDueKey && dateKey === options.omitDateMatchingDueKey) {
+    return {
+      label: timeStr,
+      isPast: date.getTime() < nowMs,
+    }
+  }
   const delta = diffDateKeysUtc(dateKey, todayKey)
 
   let dayLabel: string

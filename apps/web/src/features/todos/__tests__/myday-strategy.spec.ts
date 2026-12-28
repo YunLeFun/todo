@@ -75,4 +75,53 @@ describe('myday-strategy', () => {
     expect(isTaskInTodayView(overdueTask, today, 'manualOnly')).toBe(false)
     expect(isTaskInTodayView(futureTask, today, 'manualOnly')).toBe(false)
   })
+
+  it('excludes historically completed overdue tasks while keeping completed today/myDay tasks', () => {
+    const today = '2026-12-28'
+    const overdueDue = { dateTime: '2026-12-20T00:00:00.0000000', timeZone: 'UTC' }
+    const todayDue = { dateTime: '2026-12-28T00:00:00.0000000', timeZone: 'UTC' }
+
+    const oldDoneOverdue = {
+      status: 'completed' as const,
+      dueDateTime: overdueDue,
+      completedDateTime: { dateTime: '2026-12-21T00:00:00.0000000', timeZone: 'UTC' },
+    }
+    const oldDoneNoTs = {
+      status: 'completed' as const,
+      dueDateTime: overdueDue,
+    }
+    const doneTodayOverdue = {
+      status: 'completed' as const,
+      dueDateTime: overdueDue,
+      completedDateTime: { dateTime: '2026-12-28T04:00:00.000Z', timeZone: 'UTC' },
+    }
+    const doneTodayDueToday = {
+      status: 'completed' as const,
+      dueDateTime: todayDue,
+      completedDateTime: { dateTime: '2026-12-20T00:00:00Z', timeZone: 'UTC' },
+    }
+    const doneTodayMyDay = {
+      status: 'completed' as const,
+      myDayDate: today,
+      dueDateTime: overdueDue,
+      completedDateTime: { dateTime: '2026-12-20T00:00:00Z', timeZone: 'UTC' },
+    }
+
+    expect(isTaskInTodayView(oldDoneOverdue, today, 'includeOverdue')).toBe(false)
+    expect(isTaskInTodayView(oldDoneOverdue, today, 'todayOnly')).toBe(false)
+    expect(isTaskInTodayView(oldDoneOverdue, today, 'manualOnly')).toBe(false)
+
+    expect(isTaskInTodayView(oldDoneNoTs, today, 'includeOverdue')).toBe(false)
+    expect(isTaskInTodayView(doneTodayOverdue, today, 'includeOverdue')).toBe(true)
+    expect(isTaskInTodayView(doneTodayOverdue, today, 'todayOnly')).toBe(false)
+    expect(isTaskInTodayView(doneTodayOverdue, today, 'manualOnly')).toBe(false)
+
+    expect(isTaskInTodayView(doneTodayDueToday, today, 'includeOverdue')).toBe(true)
+    expect(isTaskInTodayView(doneTodayDueToday, today, 'todayOnly')).toBe(true)
+    expect(isTaskInTodayView(doneTodayDueToday, today, 'manualOnly')).toBe(false)
+
+    expect(isTaskInTodayView(doneTodayMyDay, today, 'includeOverdue')).toBe(true)
+    expect(isTaskInTodayView(doneTodayMyDay, today, 'todayOnly')).toBe(true)
+    expect(isTaskInTodayView(doneTodayMyDay, today, 'manualOnly')).toBe(true)
+  })
 })

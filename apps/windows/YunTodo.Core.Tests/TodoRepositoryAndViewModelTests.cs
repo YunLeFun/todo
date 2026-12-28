@@ -239,20 +239,49 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
         var overdue2Id = await repo.CreateTaskAsync("逾期2", listId: listA, dueDate: twoDaysAgo, addToMyDay: false, today: today);
         var doneOverdueId = await repo.CreateTaskAsync("已完成逾期", dueDate: yesterday, addToMyDay: false, today: today);
         await repo.ToggleTaskCompletedAsync(doneOverdueId, today);
+        var doneOverdueTask = (await repo.GetTaskAsync(doneOverdueId))!;
+        await repo.UpdateTaskAsync(doneOverdueTask with
+        {
+            Value = doneOverdueTask.Value with
+            {
+                CompletedDateTime = new TodoDateTime
+                {
+                    DateTime = $"{today:yyyy-MM-dd}T04:00:00Z",
+                    TimeZone = "UTC",
+                },
+            },
+        });
+        var oldDoneOverdueId = await repo.CreateTaskAsync("历史已完成逾期", dueDate: yesterday, addToMyDay: false, today: today);
+        await repo.ToggleTaskCompletedAsync(oldDoneOverdueId, today);
+        var oldDoneOverdueTask = (await repo.GetTaskAsync(oldDoneOverdueId))!;
+        await repo.UpdateTaskAsync(oldDoneOverdueTask with
+        {
+            Value = oldDoneOverdueTask.Value with
+            {
+                CompletedDateTime = new TodoDateTime
+                {
+                    DateTime = $"{yesterday:yyyy-MM-dd}T00:00:00.0000000",
+                    TimeZone = "UTC",
+                },
+            },
+        });
         var futureId = await repo.CreateTaskAsync("未来", dueDate: tomorrow, addToMyDay: false, today: today);
         await vm.ReloadSnapshotAsync();
 
         vm.SelectSmartFilter(TodoSmartFilter.MyDay);
         Assert.Equal(4, vm.MyDayCount);
         Assert.Equal(4, vm.ActiveTasks.Count);
+        Assert.Equal(new[] { doneOverdueId }, vm.CompletedTasks.Select(t => t.Id));
 
         vm.MyDayDisplayMode = MyDayDisplayMode.TodayOnly;
         Assert.Equal(2, vm.MyDayCount);
         Assert.Equal(new[] { manualId, dueTodayId }.OrderBy(x => x), vm.ActiveTasks.Select(t => t.Id).OrderBy(x => x));
+        Assert.Empty(vm.CompletedTasks);
 
         vm.MyDayDisplayMode = MyDayDisplayMode.ManualOnly;
         Assert.Equal(1, vm.MyDayCount);
         Assert.Equal(new[] { manualId }, vm.ActiveTasks.Select(t => t.Id));
+        Assert.Empty(vm.CompletedTasks);
         vm.MyDayDisplayMode = MyDayDisplayMode.IncludeOverdue;
 
         // Move task to listB and no-op when already in listB

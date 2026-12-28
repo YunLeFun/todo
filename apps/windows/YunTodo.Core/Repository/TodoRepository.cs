@@ -93,6 +93,7 @@ public sealed record TodoTaskItem(
     public bool IsCompleted => Value.IsCompleted;
     public bool IsImportant => Value.IsImportant;
     public DateOnly? DueDate => Value.DueDate;
+    public TodoDateTime? CompletedDateTime => Value.CompletedDateTime;
     public string? MyDayDate => Value.MyDayDate;
     public string? ListId => Value.ListId;
     public string NoteText => Value.Body?.Content ?? "";
@@ -107,6 +108,17 @@ public sealed record TodoTaskItem(
     public bool IsInMyDay(DateOnly today) => string.Equals(MyDayDate, TodoJson.FormatDateKey(today), StringComparison.Ordinal);
     public bool IsDueToday(DateOnly today) => DueDate.HasValue && DueDate.Value == today;
     public bool IsDueTodayOrOverdue(DateOnly today) => DueDate.HasValue && DueDate.Value <= today;
+    public bool IsCompletedToday(DateOnly today, TimeZoneInfo? localTimeZone = null)
+    {
+        if (!IsCompleted)
+            return false;
+        var completedAtUtc = CompletedCleanupTimestampHelper.ParseCompletedDateTime(CompletedDateTime);
+        if (completedAtUtc is null)
+            return false;
+        var tz = localTimeZone ?? TimeZoneInfo.Local;
+        var localDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(completedAtUtc.Value, tz).DateTime);
+        return localDate == today;
+    }
     public bool MatchesMyDayDisplayMode(DateOnly today, MyDayDisplayMode mode)
     {
         if (IsInMyDay(today))
@@ -115,7 +127,7 @@ public sealed record TodoTaskItem(
         {
             MyDayDisplayMode.TodayOnly => IsDueToday(today),
             MyDayDisplayMode.ManualOnly => false,
-            _ => IsDueTodayOrOverdue(today),
+            _ => IsDueToday(today) || (IsDueTodayOrOverdue(today) && (!IsCompleted || IsCompletedToday(today))),
         };
     }
     public bool IsOverdue(DateOnly today) => !IsCompleted && DueDate.HasValue && DueDate.Value < today;

@@ -226,9 +226,10 @@ nonisolated enum TodoDateUtils {
     }
 
     static func parseLocalDateTime(_ dt: TodoDateTime?, calendar: Calendar? = nil) -> Date? {
-        guard let raw = dt?.dateTime.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        guard let rawInput = dt?.dateTime.trimmingCharacters(in: .whitespacesAndNewlines), !rawInput.isEmpty else {
             return nil
         }
+        let raw = rawInput.replacingOccurrences(of: " ", with: "T")
         let tz = resolveTimeZone(dt?.timeZone)
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -239,17 +240,42 @@ nonisolated enum TodoDateUtils {
         if let parsed = iso.date(from: raw) {
             return parsed
         }
+        let normalizedRaw: String = {
+            guard let tIdx = raw.firstIndex(of: "T"),
+                  let dotIdx = raw[tIdx...].firstIndex(of: ".")
+            else {
+                return raw
+            }
+            let fracStart = raw.index(after: dotIdx)
+            let frac = raw[fracStart...]
+            guard !frac.isEmpty, frac.allSatisfy(\.isNumber) else {
+                return raw
+            }
+            return String(raw[..<dotIdx])
+        }()
         let formatter = DateFormatter()
         formatter.calendar = gregorianCalendar(timeZone: tz)
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = tz
-        for format in ["yyyy-MM-dd'T'HH:mm:ss.SSSSSSS", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm"] {
+        for format in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm"] {
             formatter.dateFormat = format
-            if let date = formatter.date(from: raw) {
+            if let date = formatter.date(from: normalizedRaw) {
                 return date
             }
         }
         return nil
+    }
+
+    static func parseCompletedDateTime(_ dt: TodoDateTime?) -> Date? {
+        guard let raw = dt?.dateTime.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let normalizedTz = dt?.timeZone?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = TodoDateTime(
+            dateTime: raw.replacingOccurrences(of: " ", with: "T"),
+            timeZone: (normalizedTz?.isEmpty == false) ? normalizedTz : "UTC"
+        )
+        return parseLocalDateTime(effective) ?? CompletedCleanupTimestampHelper.parseIsoTimestamp(raw)
     }
 
     static func encodeLocalReminderDateTime(
@@ -267,7 +293,11 @@ nonisolated enum TodoDateUtils {
         return TodoDateTime(dateTime: formatter.string(from: date), timeZone: tzLabel)
     }
 
-    static func formatReminderDisplay(_ dt: TodoDateTime?, now: Date = Date()) -> String? {
+    static func formatReminderDisplay(
+        _ dt: TodoDateTime?,
+        now: Date = Date(),
+        omitDateMatchingDueKey: String? = nil
+    ) -> String? {
         guard let date = parseLocalDateTime(dt) else { return nil }
         let cal = gregorianCalendar()
         let key = dateKey(from: date, calendar: cal)
@@ -278,6 +308,9 @@ nonisolated enum TodoDateUtils {
         timeFormatter.locale = Locale(identifier: "zh_CN")
         timeFormatter.dateFormat = "HH:mm"
         let timeStr = timeFormatter.string(from: date)
+        if let omitDateMatchingDueKey, !omitDateMatchingDueKey.isEmpty, key == omitDateMatchingDueKey {
+            return timeStr
+        }
         if key == todayKey { return "今天 \(timeStr)" }
         if key == tomorrowKey { return "明天 \(timeStr)" }
         let dayLabel = formatDueDisplay(key, today: now, calendar: cal)?.label ?? key

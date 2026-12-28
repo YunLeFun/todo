@@ -30,7 +30,7 @@ nonisolated struct TodoTaskDateLookup {
     }
 
     mutating func matchesMyDay(_ task: TodoTaskValue) -> Bool {
-        if task.myDayDate != nil { return task.matchesMyDayStrategy(strategy, today: today) }
+        if task.myDayDate != nil || task.isCompleted { return task.matchesMyDayStrategy(strategy, today: today) }
         guard strategy != .manualOnly, let key = task.dueDateKey else { return false }
         if let match = dueMatches[key] { return match }
         let match = task.matchesMyDayStrategy(strategy, today: today)

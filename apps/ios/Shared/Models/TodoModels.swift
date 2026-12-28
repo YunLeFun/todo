@@ -803,11 +803,21 @@ nonisolated struct TodoTaskValue: Equatable, Hashable, Sendable {
         return myDayDate == TodoDateUtils.todayKey(today: today)
     }
 
+    func isCompletedToday(today: Date = Date(), calendar: Calendar? = nil) -> Bool {
+        guard isCompleted, let completedAt = TodoDateUtils.parseCompletedDateTime(completedDateTime) else {
+            return false
+        }
+        let cal = calendar ?? TodoDateUtils.gregorianCalendar()
+        return TodoDateUtils.dateKey(from: completedAt, calendar: cal) == TodoDateUtils.todayKey(today: today, calendar: cal)
+    }
+
     func matchesMyDayStrategy(_ strategy: MyDayDisplayStrategy, today: Date = Date()) -> Bool {
         if isInMyDay(today: today) { return true }
         switch strategy {
         case .includeOverdue:
-            return TodoDateUtils.isDueTodayOrOverdue(dueDateKey, today: today)
+            if TodoDateUtils.isDueToday(dueDateKey, today: today) { return true }
+            guard TodoDateUtils.isDueTodayOrOverdue(dueDateKey, today: today) else { return false }
+            return !isCompleted || isCompletedToday(today: today)
         case .todayOnly:
             return TodoDateUtils.isDueToday(dueDateKey, today: today)
         case .manualOnly:

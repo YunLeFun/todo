@@ -166,7 +166,7 @@ object TodoDateUtils {
     }
 
     fun parseLocalDateTime(dt: TodoDateTime?): ZonedDateTime? {
-        val raw = dt?.dateTime?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val raw = dt?.dateTime?.trim()?.replace(' ', 'T')?.takeIf { it.isNotEmpty() } ?: return null
         val zone = resolveZoneId(dt.timeZone)
         runCatching { ZonedDateTime.parse(raw) }.getOrNull()?.let { return it }
         runCatching { Instant.parse(raw).atZone(zone) }.getOrNull()?.let { return it }
@@ -177,6 +177,12 @@ object TodoDateUtils {
             }
         }
         return runCatching { LocalDateTime.parse(raw).atZone(zone) }.getOrNull()
+    }
+
+    fun parseCompletedDateTime(dt: TodoDateTime?): ZonedDateTime? {
+        val raw = dt?.dateTime?.trim()?.replace(' ', 'T')?.takeIf { it.isNotEmpty() } ?: return null
+        val effectiveTz = dt.timeZone?.trim()?.takeIf { it.isNotEmpty() } ?: "UTC"
+        return parseLocalDateTime(TodoDateTime(dateTime = raw, timeZone = effectiveTz))
     }
 
     fun encodeLocalReminderDateTime(
@@ -196,6 +202,7 @@ object TodoDateUtils {
     fun formatReminderDisplay(
         dt: TodoDateTime?,
         now: ZonedDateTime = ZonedDateTime.now(),
+        omitDateMatchingDueKey: String? = null,
     ): String? {
         val parsed = parseLocalDateTime(dt) ?: return null
         val local = parsed.withZoneSameInstant(now.zone)
@@ -204,6 +211,7 @@ object TodoDateUtils {
         val todayStr = todayKey(today)
         val tomorrowStr = tomorrowKey(today)
         val timeStr = local.format(REMINDER_TIME_FORMAT)
+        if (!omitDateMatchingDueKey.isNullOrBlank() && dateKey == omitDateMatchingDueKey) return timeStr
         if (dateKey == todayStr) return "今天 $timeStr"
         if (dateKey == tomorrowStr) return "明天 $timeStr"
         val dayLabel = formatDueDisplay(dateKey, today)?.label ?: dateKey

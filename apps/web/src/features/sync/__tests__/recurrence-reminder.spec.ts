@@ -260,6 +260,16 @@ describe('recurrence & reminder parity with iOS', () => {
     const display = formatReminderDisplay(encoded!, '2026-12-05', new Date(2026, 11, 5, 10, 0, 0).getTime())
     expect(display).toEqual({ label: '今天 14:45', isPast: false })
 
+    const futureReminder = { dateTime: '2027-01-14T12:30:00', timeZone: 'Asia/Shanghai' }
+    const sameDueDisplay = formatReminderDisplay(futureReminder, '2026-12-28', new Date(2026, 11, 28, 10, 0, 0).getTime(), {
+      omitDateMatchingDueKey: '2027-01-14',
+    })
+    expect(sameDueDisplay).toEqual({ label: '12:30', isPast: false })
+    const diffDueDisplay = formatReminderDisplay(futureReminder, '2026-12-28', new Date(2026, 11, 28, 10, 0, 0).getTime(), {
+      omitDateMatchingDueKey: '2027-01-15',
+    })
+    expect(diffDueDisplay).toEqual({ label: '2027/1/14 12:30', isPast: false })
+
     expect(isReminderActive({ isReminderOn: true, reminderDateTime: encoded! })).toBe(true)
     expect(isReminderActive({ isReminderOn: false, reminderDateTime: encoded! })).toBe(false)
   })

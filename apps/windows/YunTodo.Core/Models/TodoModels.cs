@@ -1313,6 +1313,28 @@ public static class CompletedCleanupTimestampHelper
             : null;
     }
 
+    public static DateTimeOffset? ParseCompletedDateTime(TodoDateTime? completedDateTime)
+    {
+        if (completedDateTime is null || string.IsNullOrWhiteSpace(completedDateTime.DateTime))
+            return null;
+
+        var raw = completedDateTime.DateTime.Trim();
+        if (!IsoRegex.IsMatch(raw))
+            return null;
+
+        var normalized = new TodoDateTime
+        {
+            DateTime = raw.Replace(' ', 'T'),
+            TimeZone = string.IsNullOrWhiteSpace(completedDateTime.TimeZone)
+                ? "UTC"
+                : completedDateTime.TimeZone.Trim(),
+        };
+
+        return TodoReminderSelection.TryParseReminderUtc(normalized, out var utc)
+            ? utc
+            : null;
+    }
+
     public static DateTimeOffset? ResolveCompletedTimestampOrNull(TodoTaskValue value) =>
         ParseTimestamp(value.CompletedDateTime?.DateTime);
 

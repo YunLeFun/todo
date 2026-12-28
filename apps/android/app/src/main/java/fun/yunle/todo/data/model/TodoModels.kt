@@ -734,10 +734,27 @@ data class TodoTaskValue(
     fun isInMyDay(today: LocalDate = LocalDate.now()): Boolean =
         myDayDate == TodoDateUtils.todayKey(today)
 
+    fun isCompletedToday(
+        today: LocalDate = LocalDate.now(),
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): Boolean {
+        if (!isCompleted) return false
+        val completedAt = TodoDateUtils.parseCompletedDateTime(completedDateTime) ?: return false
+        return completedAt.withZoneSameInstant(zone).toLocalDate() == today
+    }
+
     fun matchesMyDayMode(mode: MyDayDisplayMode, today: LocalDate = LocalDate.now()): Boolean {
         if (isInMyDay(today)) return true
         return when (mode) {
-            MyDayDisplayMode.INCLUDE_OVERDUE -> TodoDateUtils.isDueTodayOrOverdue(dueDateKey, today)
+            MyDayDisplayMode.INCLUDE_OVERDUE -> {
+                if (TodoDateUtils.isDueToday(dueDateKey, today)) {
+                    true
+                } else if (TodoDateUtils.isDueTodayOrOverdue(dueDateKey, today)) {
+                    !isCompleted || isCompletedToday(today)
+                } else {
+                    false
+                }
+            }
             MyDayDisplayMode.TODAY_ONLY -> TodoDateUtils.isDueToday(dueDateKey, today)
             MyDayDisplayMode.MANUAL_ONLY -> false
         }

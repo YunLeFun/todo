@@ -3029,9 +3029,18 @@ internal fun TaskRowCard(
     val safeLinkCount = remember(task.id, task.version) { task.value.safeLinkedResources.size }
     val attachmentCount = task.value.attachments.size
     val taskTags = remember(task.id, task.version) { TodoTagHelper.readTaskTags(task.value.tags) }
-    val reminderLabel = remember(task.value.isReminderOn, task.value.reminderDateTime, today) {
+    val reminderLabel = remember(
+        task.value.isReminderOn,
+        task.value.reminderDateTime,
+        task.value.dueDateKey,
+        dueDisplay,
+        today,
+    ) {
         if (task.value.isReminderOn) {
-            TodoDateUtils.formatReminderDisplay(task.value.reminderDateTime)
+            TodoDateUtils.formatReminderDisplay(
+                task.value.reminderDateTime,
+                omitDateMatchingDueKey = if (dueDisplay != null) task.value.dueDateKey else null,
+            )
         } else {
             null
         }

@@ -52,7 +52,12 @@ struct TaskRowView: View {
         let isCompleted = task.value.isCompleted
         let isVisuallyCompleted = isCompleted || isLingeringCompleted
         let dueDisplay = TodoDateUtils.formatDueDisplay(task.value.dueDateKey)
-        let reminderDisplay = task.value.isReminderOn ? TodoDateUtils.formatReminderDisplay(task.value.reminderDateTime) : nil
+        let reminderDisplay = task.value.isReminderOn
+            ? TodoDateUtils.formatReminderDisplay(
+                task.value.reminderDateTime,
+                omitDateMatchingDueKey: dueDisplay != nil ? task.value.dueDateKey : nil
+            )
+            : nil
         let recurrenceLabel = task.value.recurrence?.displayLabel
         let inMyDay = showMyDayBadge && task.value.isInMyDay()
         let hasNote = task.value.hasNote

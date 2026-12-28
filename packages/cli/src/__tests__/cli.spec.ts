@@ -2270,8 +2270,29 @@ describe('ylf-todo CLI', () => {
     })).toBe(0)
     expect(JSON.parse(out.join('\n')).totalCount).toBe(0)
 
-    // h) --my-day --all includes completed overdue tasks
+    // h) --my-day --all excludes historically completed overdue tasks, includes ones completed today
     personalTasks[1].value!.status = 'completed'
+    personalTasks[1].value!.completedDateTime = { dateTime: '2026-01-02T00:00:00.0000000', timeZone: 'UTC' }
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'tasks',
+        '--personal',
+        '--my-day',
+        '--all',
+        '--compact',
+        '--json',
+      ],
+      cwd: unboundDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).tasks.map((t: { id: string }) => t.id)).not.toContain(overdueTaskId)
+
+    personalTasks[1].value!.completedDateTime = { dateTime: nowIso, timeZone: 'UTC' }
     out.length = 0
     expect(await runCli({
       argv: [

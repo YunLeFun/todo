@@ -5,7 +5,7 @@ import { nextTick } from 'vue'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient, deterministicLegacyAndroidMigrationId } from '@/features/sync'
 import { addDaysToKey } from '../date-utils'
 import { createLocalGroupStorage, createMemoryGroupStorage } from '../group-storage'
-import { useTodoStore } from '../store'
+import { GUEST_PARTITION, useTodoStore } from '../store'
 
 describe('useTodoStore', () => {
   beforeEach(() => {
@@ -1635,7 +1635,21 @@ describe('useTodoStore', () => {
   })
 
   it('supports My Day display strategies, moveTaskToList, and batch overdue update with undo', async () => {
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
     const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
     await store.switchPartition(null)
 
     const today = store.todayKey
@@ -1661,9 +1675,27 @@ describe('useTodoStore', () => {
     const doneTask = store.tasks.find(t => t.value.title === '已完成逾期')!
     await store.completeTask(doneTask.id)
 
+    await storage.putRecords(GUEST_PARTITION, [
+      {
+        id: '99999999-9999-4999-8999-999999999991',
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '历史已完成逾期',
+          status: 'completed',
+          dueDateTime: { dateTime: `${yesterday}T00:00:00.0000000`, timeZone: 'UTC' },
+          completedDateTime: { dateTime: `${yesterday}T00:00:00.0000000`, timeZone: 'UTC' },
+        },
+        updatedAt: `${yesterday}T00:00:00.000Z`,
+        deletedAt: null,
+      },
+    ])
+    await store.refreshFromStorage()
+
     store.activeNav = { type: 'smart', key: 'today' }
     store.setMyDayDisplayStrategy('includeOverdue')
     expect(store.activeTasks.map(t => t.value.title).sort()).toEqual(['今日到期', '手动任务', '逾期一天', '逾期两天'].sort())
+    expect(store.completedTasks.map(t => t.value.title)).toEqual(['已完成逾期'])
     expect(store.smartCounts.today).toBe(4)
 
     store.setMyDayDisplayStrategy('todayOnly')

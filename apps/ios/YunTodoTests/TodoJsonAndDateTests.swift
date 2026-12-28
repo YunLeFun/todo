@@ -426,6 +426,21 @@ nonisolated final class TodoJsonAndDateTests: XCTestCase {
         )
         XCTAssertEqual(customRecurrence.preset, .none)
         XCTAssertEqual(customRecurrence.displayLabel, "每 2 天")
+
+        let now = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 10, minute: 0)))
+        let futureReminder = TodoDateTime(dateTime: "2027-01-14T12:30:00", timeZone: cal.timeZone.identifier)
+        XCTAssertEqual(
+            TodoDateUtils.formatReminderDisplay(futureReminder, now: now, omitDateMatchingDueKey: "2027-01-14"),
+            "12:30"
+        )
+        XCTAssertEqual(
+            TodoDateUtils.formatReminderDisplay(futureReminder, now: now, omitDateMatchingDueKey: "2027-01-15"),
+            "2027/1/14 12:30"
+        )
+        XCTAssertEqual(
+            TodoDateUtils.formatReminderDisplay(futureReminder, now: now, omitDateMatchingDueKey: nil),
+            "2027/1/14 12:30"
+        )
     }
 
     func testTagsNormalizationJsonRoundTripSearchAndCustomRecurrenceBuilder() throws {

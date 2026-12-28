@@ -971,7 +971,13 @@ struct MacTodoTaskListView: View {
         let today = Date()
         let listTitle = showListChip ? task.value.listId.flatMap { listTitlesById[$0] } : nil
         let due = TodoDateUtils.formatDueDisplay(task.value.dueDateKey, today: today)
-        let reminder = task.value.isReminderOn ? TodoDateUtils.formatReminderDisplay(task.value.reminderDateTime, now: today) : nil
+        let reminder = task.value.isReminderOn
+            ? TodoDateUtils.formatReminderDisplay(
+                task.value.reminderDateTime,
+                now: today,
+                omitDateMatchingDueKey: due != nil ? task.value.dueDateKey : nil
+            )
+            : nil
 
         let isSelectedForBatch = selectedTaskIds.contains(task.id)
         HStack(spacing: 10) {

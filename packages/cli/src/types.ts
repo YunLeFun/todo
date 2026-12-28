@@ -488,6 +488,7 @@ export interface UnifiedTaskPresentation {
   dueDateTime?: string
   dueTimeZone?: string
   completedDateTime?: string
+  completedTimeZone?: string
   createdAt?: string | null
   updatedAt?: string
   isReminderOn?: boolean

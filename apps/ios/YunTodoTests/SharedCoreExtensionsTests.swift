@@ -554,4 +554,89 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
         MyDayDisplayStrategyPreferences.set(.manualOnly, defaults: defaults)
         XCTAssertEqual(MyDayDisplayStrategyPreferences.current(defaults: defaults), .manualOnly)
     }
+
+    func testMyDayExcludesHistoricallyCompletedOverdueTasksWithoutCachePollution() throws {
+        let cal = TodoDateUtils.gregorianCalendar()
+        let today = try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-12-28", calendar: cal))
+        let todayKey = "2026-12-28"
+        let overdueKey = "2026-12-20"
+
+        func makeTask(
+            id: String,
+            status: TodoStatus,
+            dueKey: String? = nil,
+            myDayDate: String? = nil,
+            completedDateTime: TodoDateTime? = nil
+        ) -> TodoTaskItem {
+            TodoTaskItem(
+                id: id,
+                version: 1,
+                value: TodoTaskValue(
+                    title: id,
+                    status: status,
+                    dueDateTime: dueKey.map { TodoDateTime(dateTime: "\($0)T00:00:00.0000000", timeZone: "UTC") },
+                    completedDateTime: completedDateTime,
+                    myDayDate: myDayDate,
+                    rawJson: "{}"
+                ),
+                updatedAt: "2026-12-28T01:00:00Z"
+            )
+        }
+
+        let openOverdue = makeTask(id: "open-overdue", status: .notStarted, dueKey: overdueKey)
+        let oldDoneOverdue = makeTask(
+            id: "old-done-overdue",
+            status: .completed,
+            dueKey: overdueKey,
+            completedDateTime: TodoDateTime(dateTime: "2026-12-21T00:00:00.0000000", timeZone: "UTC")
+        )
+        let oldDoneNoTs = makeTask(id: "old-done-no-ts", status: .completed, dueKey: overdueKey)
+        let doneTodayOverdue = makeTask(
+            id: "done-today-overdue",
+            status: .completed,
+            dueKey: overdueKey,
+            completedDateTime: TodoDateTime(dateTime: "2026-12-28T04:00:00Z", timeZone: "UTC")
+        )
+        let doneTodayDueToday = makeTask(
+            id: "done-today-due-today",
+            status: .completed,
+            dueKey: todayKey,
+            completedDateTime: TodoDateTime(dateTime: "2026-12-20T00:00:00Z", timeZone: "UTC")
+        )
+        let doneTodayMyDay = makeTask(
+            id: "done-today-myday",
+            status: .completed,
+            dueKey: overdueKey,
+            myDayDate: todayKey,
+            completedDateTime: TodoDateTime(dateTime: "2026-12-20T00:00:00Z", timeZone: "UTC")
+        )
+
+        let forward = [openOverdue, oldDoneOverdue, oldDoneNoTs, doneTodayOverdue, doneTodayDueToday, doneTodayMyDay]
+        let reversed = Array(forward.reversed())
+        let expectedIncludeOverdue = Set(["open-overdue", "done-today-overdue", "done-today-due-today", "done-today-myday"])
+        let expectedTodayOnly = Set(["done-today-due-today", "done-today-myday"])
+        let expectedManualOnly = Set(["done-today-myday"])
+
+        XCTAssertEqual(Set(TodoFilter.today.filterTasks(forward, today: today, myDayStrategy: .includeOverdue).map(\.id)), expectedIncludeOverdue)
+        XCTAssertEqual(Set(TodoFilter.today.filterTasks(reversed, today: today, myDayStrategy: .includeOverdue).map(\.id)), expectedIncludeOverdue)
+        XCTAssertEqual(Set(TodoFilter.today.filterTasks(forward, today: today, myDayStrategy: .todayOnly).map(\.id)), expectedTodayOnly)
+        XCTAssertEqual(Set(TodoFilter.today.filterTasks(forward, today: today, myDayStrategy: .manualOnly).map(\.id)), expectedManualOnly)
+
+        // Check cross-UTC-midnight local completion day conversion.
+        let localTz = TimeZone.current
+        let localCal = TodoDateUtils.gregorianCalendar(timeZone: localTz)
+        let localTodayStart = TodoDateUtils.startOfLocalDay(for: today, calendar: localCal)
+        let localTodayInstant = localTodayStart.addingTimeInterval(30 * 60)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        iso.timeZone = TimeZone(secondsFromGMT: 0)
+        let localTodayUtcTask = makeTask(
+            id: "local-midnight-done",
+            status: .completed,
+            dueKey: overdueKey,
+            completedDateTime: TodoDateTime(dateTime: iso.string(from: localTodayInstant), timeZone: "UTC")
+        )
+        XCTAssertTrue(localTodayUtcTask.value.isCompletedToday(today: today, calendar: localCal))
+        XCTAssertTrue(localTodayUtcTask.value.matchesMyDayStrategy(.includeOverdue, today: today))
+    }
 }
