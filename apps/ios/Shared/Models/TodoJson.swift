@@ -645,11 +645,12 @@ nonisolated enum TodoJson {
             if displayName.isEmpty { return nil }
             let id = (dict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             let isChecked = (dict["isChecked"] as? Bool) ?? ((dict["isChecked"] as? NSNumber)?.boolValue ?? false)
+            let hasExtraFields = dict.keys.contains { $0 != "id" && $0 != "displayName" && $0 != "isChecked" }
             return TodoChecklistItem(
                 id: id,
                 displayName: displayName,
                 isChecked: isChecked,
-                rawJson: jsonString(from: dict)
+                rawJson: hasExtraFields ? jsonString(from: dict) : nil
             )
         }
     }

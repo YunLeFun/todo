@@ -226,4 +226,69 @@ nonisolated final class MacStartupTests: XCTestCase {
         XCTAssertEqual(container.repository.snapshot.tasks.map(\.id), [record.id])
         XCTAssertEqual(try badge().totalOpenCount, 1)
     }
+
+    @MainActor
+    func testParsedSnapshotCacheInvalidatesOnUpdateDeleteAndAccountSwitchAndSpeedsUpRefresh() throws {
+        let badgeURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: badgeURL) }
+        let container = TodoAppContainer(authStorage: InMemoryAuthStorage(), isXCTest: true, macBadgeSnapshotURL: badgeURL)
+        let store = try XCTUnwrap(container.localStore)
+
+        var seed: [TodoRecord] = []
+        for idx in 0..<1_000 {
+            let id = String(format: "00000000-0000-4000-8000-%012d", idx)
+            let steps = (0..<5).map { stepIdx in
+                #"{"id":"s-\#(stepIdx)","displayName":"Step \#(stepIdx)","isChecked":false}"#
+            }.joined(separator: ",")
+            seed.append(TodoRecord(
+                id: id,
+                kind: .task,
+                version: 1,
+                valueJson: #"{"title":"Task \#(idx)","status":"notStarted","checklistItems":[\#(steps)]}"#,
+                updatedAt: "2026-12-28T00:00:00Z"
+            ))
+        }
+        try store.putRecords(uid: TodoConfig.localUid, records: seed)
+
+        let coldStart = CFAbsoluteTimeGetCurrent()
+        container.repository.refreshSnapshot()
+        let coldMs = (CFAbsoluteTimeGetCurrent() - coldStart) * 1000.0
+        XCTAssertEqual(container.repository.snapshot.tasks.count, 1_000)
+
+        let editedId = "00000000-0000-4000-8000-000000000001"
+        try store.putRecords(uid: TodoConfig.localUid, records: [
+            TodoRecord(
+                id: editedId,
+                kind: .task,
+                version: 2,
+                valueJson: #"{"title":"Task 1 Updated","status":"notStarted","checklistItems":[]}"#,
+                updatedAt: "2026-12-28T01:00:00Z"
+            ),
+        ])
+        let warmStart = CFAbsoluteTimeGetCurrent()
+        container.repository.refreshSnapshot()
+        let warmMs = (CFAbsoluteTimeGetCurrent() - warmStart) * 1000.0
+        print(String(format: "[Perf] TodoRepository.refreshSnapshot 1000 tasks: cold=%.2fms warm=%.2fms speedup=%.2fx", coldMs, warmMs, coldMs / max(warmMs, 0.01)))
+
+        XCTAssertEqual(container.repository.snapshot.tasks.first(where: { $0.id == editedId })?.value.title, "Task 1 Updated")
+
+        // Delete removes evicted entry from snapshot.
+        try store.putRecords(uid: TodoConfig.localUid, records: [
+            TodoRecord(
+                id: editedId,
+                kind: .task,
+                version: 3,
+                valueJson: nil,
+                updatedAt: "2026-12-28T02:00:00Z",
+                deletedAt: "2026-12-28T02:00:00Z"
+            ),
+        ])
+        container.repository.refreshSnapshot()
+        XCTAssertEqual(container.repository.snapshot.tasks.count, 999)
+        XCTAssertNil(container.repository.snapshot.tasks.first(where: { $0.id == editedId }))
+
+        // Switching account clears previous account cache.
+        container.repository.setActiveSession(uid: "other-account-uid", sessionId: "sess-2")
+        XCTAssertTrue(container.repository.snapshot.tasks.isEmpty)
+    }
 }

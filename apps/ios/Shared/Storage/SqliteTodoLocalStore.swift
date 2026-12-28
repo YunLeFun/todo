@@ -148,6 +148,29 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
         }
     }
 
+    func tryListActiveRecords(uid: String) throws -> [TodoRecord] {
+        try withLockedDatabase { _ in
+            let sql = "SELECT id, kind, version, value_json, created_at, updated_at, deleted_at FROM todo_records WHERE uid = ? AND deleted_at IS NULL AND value_json IS NOT NULL;"
+            let stmt = try prepare(sql)
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: uid)
+            var out: [TodoRecord] = []
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_ROW {
+                    if let rec = readRecordRow(stmt) {
+                        out.append(rec)
+                    }
+                } else if rc == SQLITE_DONE {
+                    break
+                } else {
+                    throw lastSqliteError()
+                }
+            }
+            return out
+        }
+    }
+
     func listRecords(uid: String) -> [TodoRecord] {
         (try? tryListRecords(uid: uid)) ?? []
     }

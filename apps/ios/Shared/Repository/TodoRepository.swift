@@ -86,8 +86,27 @@ final class TodoRepository {
     private(set) var activeSessionId: String?
     private(set) var lastActionError: String?
 
+    private struct CachedListEntry {
+        let version: Int
+        let createdAt: String?
+        let updatedAt: String
+        let valueJson: String
+        let item: TodoListItem
+    }
+
+    private struct CachedTaskEntry {
+        let version: Int
+        let createdAt: String?
+        let updatedAt: String
+        let valueJson: String
+        let item: TodoTaskItem
+    }
+
     @ObservationIgnored private var syncGeneration = 0
     @ObservationIgnored private var hasResolvedSession: Bool
+    @ObservationIgnored private var parsedCacheUid: String?
+    @ObservationIgnored private var parsedListCache: [String: CachedListEntry] = [:]
+    @ObservationIgnored private var parsedTaskCache: [String: CachedTaskEntry] = [:]
 
     private var isLocalOnly: Bool {
         activeUid == TodoConfig.localUid
@@ -122,6 +141,9 @@ final class TodoRepository {
 
     func setUnresolvedSession() {
         hasResolvedSession = false
+        parsedCacheUid = nil
+        parsedListCache.removeAll()
+        parsedTaskCache.removeAll()
         TodoConfig.writeSharedActiveUidUnresolved(defaults: activeUidDefaults)
         activeUid = TodoConfig.localUid
         activeSessionId = nil
@@ -2030,7 +2052,7 @@ final class TodoRepository {
     private func buildSnapshot(uid: String) -> TodoUiSnapshot {
         let records: [TodoRecord]
         do {
-            records = try localStore.tryListRecords(uid: uid)
+            records = try localStore.tryListActiveRecords(uid: uid)
         } catch {
             lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             let meta = localStore.getMeta(uid: uid)
@@ -2045,17 +2067,62 @@ final class TodoRepository {
             )
         }
 
+        if parsedCacheUid != uid {
+            parsedCacheUid = uid
+            parsedListCache.removeAll()
+            parsedTaskCache.removeAll()
+        }
+
         var lists: [TodoListItem] = []
         var tasks: [TodoTaskItem] = []
+        var nextListCache: [String: CachedListEntry] = [:]
+        var nextTaskCache: [String: CachedTaskEntry] = [:]
 
-        for record in records where record.deletedAt == nil && record.valueJson != nil {
+        for record in records where record.deletedAt == nil {
+            guard let rawJson = record.valueJson else { continue }
             switch record.kind {
             case .list:
-                if let item = toListItem(record) { lists.append(item) }
+                if let cached = parsedListCache[record.id],
+                   cached.version == record.version,
+                   cached.createdAt == record.createdAt,
+                   cached.updatedAt == record.updatedAt,
+                   cached.valueJson == rawJson
+                {
+                    lists.append(cached.item)
+                    nextListCache[record.id] = cached
+                } else if let item = toListItem(record) {
+                    lists.append(item)
+                    nextListCache[record.id] = CachedListEntry(
+                        version: record.version,
+                        createdAt: record.createdAt,
+                        updatedAt: record.updatedAt,
+                        valueJson: rawJson,
+                        item: item
+                    )
+                }
             case .task:
-                if let item = toTaskItem(record) { tasks.append(item) }
+                if let cached = parsedTaskCache[record.id],
+                   cached.version == record.version,
+                   cached.createdAt == record.createdAt,
+                   cached.updatedAt == record.updatedAt,
+                   cached.valueJson == rawJson
+                {
+                    tasks.append(cached.item)
+                    nextTaskCache[record.id] = cached
+                } else if let item = toTaskItem(record) {
+                    tasks.append(item)
+                    nextTaskCache[record.id] = CachedTaskEntry(
+                        version: record.version,
+                        createdAt: record.createdAt,
+                        updatedAt: record.updatedAt,
+                        valueJson: rawJson,
+                        item: item
+                    )
+                }
             }
         }
+        parsedListCache = nextListCache
+        parsedTaskCache = nextTaskCache
 
         lists.sort { $0.value.title.localizedCaseInsensitiveCompare($1.value.title) == .orderedAscending }
         tasks.sort { $0.updatedAt > $1.updatedAt }
