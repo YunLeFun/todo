@@ -7,11 +7,13 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   BindingStore,
   buildKeychainSetCommand,
+  buildProfileKey,
   FileCredentialStore,
   getKeychainLockDir,
   getRefreshLockPath,
   MacKeychainCredentialStore,
   normalizeGitRemoteUrl,
+  PersonalSyncCacheStore,
   resolveBinding,
   withFileLock,
   writeRepoBindingFile,
@@ -419,5 +421,50 @@ describe('storage', () => {
       expectedUid: 'u1',
       gitRemote: 'git@github.com:YunYouJun/demo.git',
     })).rejects.toMatchObject({ status: 409, code: 'ambiguous_git_remote_binding' })
+  })
+
+  it('isolates PersonalSyncCacheStore by profile/uid/origin, tolerates corrupt JSON, and supports merge/delete', async () => {
+    const dir = makeTempDir()
+    const filePath = join(dir, 'personal-sync-cache.json')
+    const store = new PersonalSyncCacheStore({ filePath })
+    const key = buildProfileKey('https://auth.yunle.fun', 'https://todo-api.yunle.fun', 'todo-cli')
+
+    writeFileSync(filePath, '{not-json', 'utf8')
+    expect(await store.get(key, 'u1', 'https://todo-api.yunle.fun')).toBeNull()
+
+    await store.set(key, {
+      uid: 'u1',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      cursor: '10',
+      records: {
+        't-1': {
+          id: 't-1',
+          kind: 'task',
+          version: 1,
+          value: { title: 'Initial', status: 'notStarted' },
+          updatedAt: '2026-12-28T00:00:00.000Z',
+          deletedAt: null,
+        },
+      },
+      updatedAt: '2026-12-28T00:00:00.000Z',
+    })
+
+    expect(await store.get(key, 'u2', 'https://todo-api.yunle.fun')).toBeNull()
+    expect(await store.get(key, 'u1', 'https://other.yunle.fun')).toBeNull()
+
+    await store.mergeRecord(key, 'u1', 'https://todo-api.yunle.fun', {
+      id: 't-2',
+      kind: 'task',
+      version: 1,
+      value: { title: 'Merged', status: 'notStarted' },
+      updatedAt: '2026-12-28T01:00:00.000Z',
+      deletedAt: null,
+    })
+    const loaded = await store.get(key, 'u1', 'https://todo-api.yunle.fun')
+    expect(loaded?.cursor).toBe('10')
+    expect(Object.keys(loaded?.records ?? {}).sort()).toEqual(['t-1', 't-2'])
+
+    await store.delete(key)
+    expect(await store.get(key, 'u1', 'https://todo-api.yunle.fun')).toBeNull()
   })
 })

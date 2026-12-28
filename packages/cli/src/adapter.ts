@@ -8,10 +8,12 @@ import type {
   SafeLinkInput,
   SafeTaskUpdateSpec,
   SharedListSnapshot,
+  SharedTaskDueDateTime,
   SharedTaskRecord,
   SharedTaskValue,
   TaskQueryFilter,
   TaskSortField,
+  TodoRecurrence,
   TodoStatus,
   UnifiedTaskPresentation,
 } from './types.js'
@@ -26,6 +28,10 @@ import {
   resolveStepId,
 } from './client.js'
 import { extractPlainTextNote } from './copy-projection.js'
+import {
+  formatRecurrenceLabel,
+  parseDueDateInput,
+} from './schedule.js'
 import { YunleTodoError } from './types.js'
 import {
   deterministicUuid,
@@ -63,6 +69,9 @@ export interface AddTaskCommandInput {
   tags?: string[]
   importance?: 'low' | 'normal' | 'high'
   due?: string
+  dueDateTime?: SharedTaskDueDateTime
+  reminderDateTime?: SharedTaskDueDateTime
+  recurrence?: TodoRecurrence
   myDayDate?: string
   assignMeUid?: string
   taskId?: string
@@ -73,6 +82,12 @@ export interface StepMutationRefs {
   check?: string[]
   uncheck?: string[]
   remove?: string[]
+}
+
+export interface UpdateTaskAdapterOptions {
+  stepRefs?: StepMutationRefs
+  buildRecurrence?: (existingDueDateTime?: string) => TodoRecurrence
+  moveTo?: string
 }
 
 export interface TaskAdapter {
@@ -97,10 +112,12 @@ export interface TaskAdapter {
   updateTask: (
     idOrPrefix: string,
     spec: SafeTaskUpdateSpec,
-    options?: { stepRefs?: StepMutationRefs },
+    options?: UpdateTaskAdapterOptions,
   ) => Promise<{
     json: Record<string, unknown>
     task: UnifiedTaskPresentation
+    nextOccurrence?: UnifiedTaskPresentation
+    nextOccurrenceCreated?: boolean
   }>
   stepTask: (idOrPrefix: string, action: 'add' | 'check' | 'uncheck' | 'remove', args: string | string[]) => Promise<{
     json: Record<string, unknown>
@@ -154,6 +171,10 @@ export function toPersonalPresentation(task: PersonalTaskRecord, listTitle?: str
     ? extractPlainTextNote(v.body)
     : undefined
   const attachments = parsePersonalTaskAttachments(v?.attachments)
+  const reminderActive = Boolean(v?.reminderDateTime?.dateTime && v.isReminderOn !== false)
+  const recurrenceLabel = v?.recurrence
+    ? formatRecurrenceLabel(v.recurrence)
+    : undefined
   return {
     scope: 'personal',
     id: task.id,
@@ -187,6 +208,23 @@ export function toPersonalPresentation(task: PersonalTaskRecord, listTitle?: str
       : {}),
     ...(task.updatedAt
       ? { updatedAt: task.updatedAt }
+      : {}),
+    ...(reminderActive && v?.reminderDateTime?.dateTime
+      ? {
+          isReminderOn: true,
+          reminderDateTime: v.reminderDateTime.dateTime,
+          ...(v.reminderDateTime.timeZone
+            ? { reminderTimeZone: v.reminderDateTime.timeZone }
+            : {}),
+        }
+      : {}),
+    ...(v?.recurrence
+      ? {
+          recurrence: v.recurrence,
+          ...(recurrenceLabel
+            ? { recurrenceLabel }
+            : {}),
+        }
       : {}),
     ...(bodyContent
       ? { bodyContent }
@@ -728,6 +766,14 @@ export function formatUnifiedTaskDetail(task: UnifiedTaskPresentation): string {
     lines.push(`我的一天: ${task.myDayDate}`)
   if (task.dueDateTime)
     lines.push(`截止: ${task.dueDateTime}`)
+  if (task.reminderDateTime) {
+    const tzSuffix = task.reminderTimeZone
+      ? ` (${task.reminderTimeZone})`
+      : ''
+    lines.push(`提醒: ${task.reminderDateTime}${tzSuffix}`)
+  }
+  if (task.recurrenceLabel)
+    lines.push(`重复: ${task.recurrenceLabel}`)
   if (task.completedDateTime)
     lines.push(`完成于: ${task.completedDateTime}`)
   if (task.updatedAt)
@@ -889,11 +935,22 @@ export function createPersonalTaskAdapter(
               body: { content: input.note, contentType: 'text' },
             }
           : {}),
-        ...(input.due
+        ...(input.dueDateTime
+          ? { dueDateTime: input.dueDateTime }
+          : input.due
+            ? {
+                dueDateTime: parseDueDateInput(input.due),
+              }
+            : {}),
+        ...(input.reminderDateTime
           ? {
-              dueDateTime: {
-                dateTime: input.due.trim(),
-              },
+              isReminderOn: true,
+              reminderDateTime: { ...input.reminderDateTime },
+            }
+          : {}),
+        ...(input.recurrence
+          ? {
+              recurrence: JSON.parse(JSON.stringify(input.recurrence)) as TodoRecurrence,
             }
           : {}),
         ...(input.myDayDate
@@ -927,25 +984,95 @@ export function createPersonalTaskAdapter(
     async updateTask(idOrPrefix, spec, options) {
       if (spec.assignUid !== undefined)
         throw new YunleTodoError(400, 'invalid_args', '个人待办不支持 --assign')
-      const { snapshot } = await client.getPersonalSnapshot()
+      const { snapshot, uid } = await client.getPersonalSnapshot()
+      const listTitleMap = new Map(snapshot.listSummaries.map(l => [l.id, l.title]))
       const scopedTasks = scopePersonalTasks(snapshot, target)
-      if (hasStepRefs(options?.stepRefs)) {
-        const task = findPersonalTaskByIdOrPrefix(scopedTasks, idOrPrefix)
-        const mergedSpec = mergePersonalStepRefsIntoSpec(task, spec, options!.stepRefs!)
-        const result = await client.updatePersonalTask(task.id, mergedSpec, {
-          scopedTasks: [task],
-        })
-        return {
-          json: { scope: 'personal', record: result.record },
-          task: toPersonalPresentation(result.record),
+      let effectiveSpec = spec
+      if (options?.moveTo !== undefined) {
+        const moveTarget = options.moveTo.trim()
+        if (!moveTarget)
+          throw new YunleTodoError(400, 'invalid_args', '--move-to 目标清单不能为空')
+        if (moveTarget.toLowerCase() === 'inbox') {
+          effectiveSpec = { ...effectiveSpec, targetListId: null }
+        }
+        else {
+          const matchedList = findPersonalListByIdOrPrefix(snapshot, moveTarget)
+          effectiveSpec = { ...effectiveSpec, targetListId: matchedList.id }
         }
       }
-      const result = await client.updatePersonalTask(idOrPrefix, spec, {
-        scopedTasks,
+      const existingTask = (options?.buildRecurrence || hasStepRefs(options?.stepRefs) || (effectiveSpec.recurrence && effectiveSpec.dueDateTime === undefined && effectiveSpec.recurrence.range?.startDate))
+        ? findPersonalTaskByIdOrPrefix(scopedTasks, idOrPrefix)
+        : undefined
+      if (hasStepRefs(options?.stepRefs) && existingTask) {
+        effectiveSpec = mergePersonalStepRefsIntoSpec(existingTask, effectiveSpec, options!.stepRefs!)
+      }
+      if (options?.buildRecurrence && existingTask) {
+        const existingDue = effectiveSpec.dueDateTime === null
+          ? undefined
+          : existingTask.value?.dueDateTime?.dateTime
+        const builtRecurrence = options.buildRecurrence(existingDue)
+        effectiveSpec = {
+          ...effectiveSpec,
+          recurrence: builtRecurrence,
+        }
+        if (
+          effectiveSpec.dueDateTime === undefined
+          && !existingDue
+          && builtRecurrence.range?.startDate
+        ) {
+          effectiveSpec = {
+            ...effectiveSpec,
+            dueDateTime: parseDueDateInput(builtRecurrence.range.startDate),
+          }
+        }
+      }
+      else if (
+        effectiveSpec.recurrence
+        && effectiveSpec.dueDateTime === undefined
+        && effectiveSpec.recurrence.range?.startDate
+        && existingTask
+        && !existingTask.value?.dueDateTime?.dateTime
+      ) {
+        effectiveSpec = {
+          ...effectiveSpec,
+          dueDateTime: parseDueDateInput(effectiveSpec.recurrence.range.startDate),
+        }
+      }
+      const targetTaskIdOrPrefix = existingTask
+        ? existingTask.id
+        : idOrPrefix
+      const targetScopedTasks = existingTask
+        ? [existingTask]
+        : scopedTasks
+      const result = await client.updatePersonalTask(targetTaskIdOrPrefix, effectiveSpec, {
+        scopedTasks: targetScopedTasks,
+        allTasks: snapshot.tasks,
+        uid,
       })
+      const resolveListTitle = (listId?: string) => listId
+        ? (listTitleMap.get(listId) ?? listId)
+        : '收件箱'
+      const nextOccurrence = result.nextOccurrence
+        ? toPersonalPresentation(result.nextOccurrence, resolveListTitle(result.nextOccurrence.value?.listId))
+        : undefined
       return {
-        json: { scope: 'personal', record: result.record },
-        task: toPersonalPresentation(result.record),
+        json: {
+          scope: 'personal',
+          record: result.record,
+          ...(result.nextOccurrence
+            ? {
+                nextOccurrence: result.nextOccurrence,
+                nextOccurrenceCreated: Boolean(result.nextOccurrenceCreated),
+              }
+            : {}),
+        },
+        task: toPersonalPresentation(result.record, resolveListTitle(result.record.value?.listId)),
+        ...(nextOccurrence
+          ? {
+              nextOccurrence,
+              nextOccurrenceCreated: Boolean(result.nextOccurrenceCreated),
+            }
+          : {}),
       }
     },
     async stepTask(idOrPrefix, action, args) {
@@ -1101,6 +1228,13 @@ export function createSharedTaskAdapter(
     async addTask(input) {
       if (input.myDayDate !== undefined)
         throw new YunleTodoError(400, 'invalid_args', '共享待办不支持「我的一天」字段')
+      if (input.reminderDateTime || input.recurrence) {
+        throw new YunleTodoError(
+          400,
+          'unsupported_shared_feature',
+          '共享清单待办不支持提醒或重复规则字段',
+        )
+      }
       const tagInputs = [
         ...(target.tag
           ? [target.tag]
@@ -1134,18 +1268,15 @@ export function createSharedTaskAdapter(
               body: { content: input.note, contentType: 'text' },
             }
           : {}),
-        ...(input.due
-          ? {
-              dueDateTime: {
-                dateTime: input.due.trim(),
-              },
-            }
-          : {}),
-        ...(input.myDayDate
-          ? {
-              myDayDate: validateDateKey(input.myDayDate, 'myDayDate'),
-            }
-          : {}),
+        ...(input.dueDateTime
+          ? { dueDateTime: input.dueDateTime }
+          : input.due
+            ? {
+                dueDateTime: {
+                  dateTime: input.due.trim(),
+                },
+              }
+            : {}),
         ...(steps?.length
           ? { checklistItems: steps }
           : {}),
@@ -1173,6 +1304,21 @@ export function createSharedTaskAdapter(
       }
     },
     async updateTask(idOrPrefix, spec, options) {
+      if (spec.targetListId !== undefined || options?.moveTo !== undefined)
+        throw new YunleTodoError(400, 'unsupported_for_shared', '共享待办暂不支持跨清单移动')
+      if (spec.myDayDate !== undefined)
+        throw new YunleTodoError(400, 'invalid_args', '共享待办不支持「我的一天」字段')
+      if (
+        spec.reminderDateTime !== undefined
+        || spec.recurrence !== undefined
+        || options?.buildRecurrence
+      ) {
+        throw new YunleTodoError(
+          400,
+          'unsupported_shared_feature',
+          '共享清单待办不支持提醒或重复规则字段',
+        )
+      }
       if (hasStepRefs(options?.stepRefs)) {
         const snapshot = await fetchSnapshot()
         const task = findTaskByIdOrPrefix(snapshot, idOrPrefix)

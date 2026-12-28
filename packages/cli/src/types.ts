@@ -51,6 +51,33 @@ export interface PersonalTaskAttachmentMeta {
   createdAt?: string
 }
 
+export type TodoRecurrencePreset = 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'yearly'
+
+export interface TodoRecurrencePattern {
+  type: string
+  interval?: number
+  daysOfWeek?: string[]
+  dayOfMonth?: number
+  month?: number
+  index?: string
+  firstDayOfWeek?: string
+  [key: string]: unknown
+}
+
+export interface TodoRecurrenceRange {
+  type: string
+  startDate?: string
+  endDate?: string
+  numberOfOccurrences?: number
+  [key: string]: unknown
+}
+
+export interface TodoRecurrence {
+  pattern: TodoRecurrencePattern
+  range?: TodoRecurrenceRange
+  [key: string]: unknown
+}
+
 export interface PersonalTaskValue {
   title: string
   status: TodoStatus
@@ -65,7 +92,7 @@ export interface PersonalTaskValue {
   isReminderOn?: boolean
   myDayDate?: string
   tags?: string[]
-  recurrence?: Record<string, unknown>
+  recurrence?: TodoRecurrence | Record<string, unknown>
   checklistItems?: PersonalTaskChecklistItem[]
   linkedResources?: PersonalTaskLinkedResource[]
   attachments?: unknown[]
@@ -354,6 +381,8 @@ export interface SafeTaskUpdateSpec {
   noteAppend?: string
   noteReplace?: string
   dueDateTime?: SharedTaskDueDateTime | null
+  reminderDateTime?: SharedTaskDueDateTime | null
+  recurrence?: TodoRecurrence | null
   addLinks?: SafeLinkInput[]
   addTags?: string[]
   removeTags?: string[]
@@ -461,6 +490,11 @@ export interface UnifiedTaskPresentation {
   completedDateTime?: string
   createdAt?: string | null
   updatedAt?: string
+  isReminderOn?: boolean
+  reminderDateTime?: string
+  reminderTimeZone?: string
+  recurrence?: TodoRecurrence | Record<string, unknown>
+  recurrenceLabel?: string
   bodyContent?: string
   plainBodyContent?: string
   checklistItems?: Array<{ id?: string, displayName: string, isChecked: boolean }>

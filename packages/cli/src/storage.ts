@@ -1,4 +1,11 @@
-import type { CredentialStore, LocalBinding, ResolvedBinding, StoredSession, TodoListScope } from './types.js'
+import type {
+  CredentialStore,
+  LocalBinding,
+  PersonalRecord,
+  ResolvedBinding,
+  StoredSession,
+  TodoListScope,
+} from './types.js'
 import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -629,6 +636,110 @@ export class BindingStore {
       delete all[canonicalDir]
       atomicWritePrivateFile(this.filePath, JSON.stringify(all, null, 2))
       return true
+    })
+  }
+}
+
+export interface PersonalSyncCacheEntry {
+  uid: string
+  apiOrigin: string
+  cursor: string
+  records: Record<string, PersonalRecord>
+  updatedAt: string
+}
+
+interface PersonalSyncCacheFile {
+  version: 1
+  profiles: Record<string, PersonalSyncCacheEntry>
+}
+
+export class PersonalSyncCacheStore {
+  readonly filePath: string
+  readonly lockPath: string
+
+  constructor(options: { filePath?: string, lockPath?: string, env?: NodeJS.ProcessEnv } = {}) {
+    const dir = getConfigDir(options.env)
+    this.filePath = options.filePath ?? join(dir, 'personal-sync-cache.json')
+    this.lockPath = options.lockPath ?? `${this.filePath}.lock`
+  }
+
+  private readFileUnsafe(): PersonalSyncCacheFile {
+    if (!existsSync(this.filePath))
+      return { version: 1, profiles: {} }
+    try {
+      const raw = readFileSync(this.filePath, 'utf8').trim()
+      if (!raw)
+        return { version: 1, profiles: {} }
+      const parsed = JSON.parse(raw) as unknown
+      if (
+        !parsed
+        || typeof parsed !== 'object'
+        || Array.isArray(parsed)
+        || (parsed as Record<string, unknown>).version !== 1
+        || typeof (parsed as Record<string, unknown>).profiles !== 'object'
+        || (parsed as Record<string, unknown>).profiles === null
+        || Array.isArray((parsed as Record<string, unknown>).profiles)
+      ) {
+        return { version: 1, profiles: {} }
+      }
+      return parsed as PersonalSyncCacheFile
+    }
+    catch {
+      // Corrupt cache must never break CLI operations; fall back to full rebuild.
+      return { version: 1, profiles: {} }
+    }
+  }
+
+  private isValidEntry(entry: unknown, uid: string, apiOrigin: string): entry is PersonalSyncCacheEntry {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+      return false
+    const e = entry as Record<string, unknown>
+    return e.uid === uid
+      && e.apiOrigin === apiOrigin
+      && typeof e.cursor === 'string'
+      && /^\d{1,19}$/.test(e.cursor)
+      && typeof e.records === 'object'
+      && e.records !== null
+      && !Array.isArray(e.records)
+  }
+
+  async get(profileKey: string, uid: string, apiOrigin: string): Promise<PersonalSyncCacheEntry | null> {
+    return withFileLock(this.lockPath, () => {
+      const file = this.readFileUnsafe()
+      const entry = file.profiles[profileKey]
+      return this.isValidEntry(entry, uid, apiOrigin)
+        ? entry
+        : null
+    })
+  }
+
+  async set(profileKey: string, entry: PersonalSyncCacheEntry): Promise<void> {
+    await withFileLock(this.lockPath, () => {
+      const file = this.readFileUnsafe()
+      file.profiles[profileKey] = entry
+      atomicWritePrivateFile(this.filePath, JSON.stringify(file))
+    })
+  }
+
+  async mergeRecord(profileKey: string, uid: string, apiOrigin: string, record: PersonalRecord): Promise<void> {
+    await withFileLock(this.lockPath, () => {
+      const file = this.readFileUnsafe()
+      const existing = file.profiles[profileKey]
+      if (!this.isValidEntry(existing, uid, apiOrigin))
+        return
+      existing.records[record.id.toLowerCase()] = record
+      existing.updatedAt = new Date().toISOString()
+      atomicWritePrivateFile(this.filePath, JSON.stringify(file))
+    })
+  }
+
+  async delete(profileKey: string): Promise<void> {
+    await withFileLock(this.lockPath, () => {
+      const file = this.readFileUnsafe()
+      if (!(profileKey in file.profiles))
+        return
+      delete file.profiles[profileKey]
+      atomicWritePrivateFile(this.filePath, JSON.stringify(file))
     })
   }
 }

@@ -49,11 +49,20 @@ import {
   resolveAuthConfig,
 } from './oauth.js'
 import {
+  buildCliRecurrence,
+  extractDateKey,
+  hasAnyRecurrenceModifier,
+  parseCliRecurrenceOptions,
+  parseDueDateInput,
+  parseReminderInput,
+} from './schedule.js'
+import {
   BindingStore,
   buildProfileKey,
   createDefaultCredentialStore,
   detectGitRemote,
   ensurePrivateTempDir,
+  PersonalSyncCacheStore,
   readRepoBindingSuggestion,
   resolveBinding,
   writeRepoBindingFile,
@@ -131,7 +140,10 @@ const HELP_TEXT = `ylf-todo — 云待办 CLI（@yunlefun/todo）
                                          查看或下载个人待办附件（仅只读）
   add <title> [--note <text> | --note-file <path|->] [--step <text>...]
               [--link <url>...] [--link-title <t>...] [--tag <t>...] [--important]
-              [--due <iso>] [--my-day | --my-day-date <YYYY-MM-DD>]
+              [--due <date|iso>] [--remind <datetime> [--tz <iana>]]
+              [--repeat <rule> [--repeat-interval <n>] [--repeat-day <1-31>] [--repeat-days <csv>]
+               [--repeat-start <date>] [--repeat-end <date> | --repeat-count <n>]]
+              [--my-day | --my-day-date <YYYY-MM-DD>]
               [--assign-me] [--task-id <uuid>] [--mutation-id <uuid>]
   start <id> [--no-assign]               标记进行中 (inProgress) 并默认指派给自己（仅共享）
   wait <id> [--note-append <text> | --note-append-file <path|->]
@@ -143,9 +155,13 @@ const HELP_TEXT = `ylf-todo — 云待办 CLI（@yunlefun/todo）
   update <id> [--title ...] [--status ...]
               [--note-append <text> | --note-append-file <path|-> | --note-replace <text> | --note-replace-file <path|->]
               [--link ...] [--link-title ...] [--tag-add ...] [--tag-remove ...]
-              [--assign <uid|me|none>] [--important|--normal|--low] [--due <iso|none>]
+              [--assign <uid|me|none>] [--important|--normal|--low] [--due <date|iso|none>]
+              [--remind <datetime|none> [--tz <iana>]]
+              [--repeat <rule|none> [--repeat-interval <n>] [--repeat-day <1-31>] [--repeat-days <csv>]
+               [--repeat-start <date>] [--repeat-end <date> | --repeat-count <n>]]
               [--my-day | --no-my-day | --my-day-date <YYYY-MM-DD|none>]
-              [--step-add <text>...] [--step-check <step|all>...]
+              [--move-to <listId|prefix|inbox>]
+              [--step <text>... | --step-add <text>...] [--step-check <step|all>...]
               [--step-uncheck <step|all>...] [--step-remove <step>...]
   move <id> (--to <personalListIdOrPrefix> | --to-inbox)
                                          将个人待办移动到指定个人清单或收件箱
@@ -338,11 +354,15 @@ function createClientForAuth(
   env: NodeJS.ProcessEnv,
   fetchImpl?: typeof fetch,
   expectedUid?: string,
+  personalSyncCache?: PersonalSyncCacheStore,
 ) {
+  const profileKey = buildProfileKey(config.authOrigin, config.apiOrigin, config.clientId)
   return new YunleTodoClient({
     apiOrigin: config.apiOrigin,
     fetchImpl,
     expectedUid,
+    personalSyncCache,
+    profileKey,
     getSession: opts => ensureValidSession({
       config,
       store,
@@ -842,6 +862,16 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         'normal': { type: 'boolean', default: false },
         'low': { type: 'boolean', default: false },
         'due': { type: 'string' },
+        'remind': { type: 'string' },
+        'tz': { type: 'string' },
+        'repeat': { type: 'string' },
+        'repeat-interval': { type: 'string' },
+        'repeat-day': { type: 'string' },
+        'repeat-days': { type: 'string' },
+        'repeat-start': { type: 'string' },
+        'repeat-end': { type: 'string' },
+        'repeat-count': { type: 'string' },
+        'move-to': { type: 'string' },
         'title': { type: 'string' },
         'assign': { type: 'string' },
         'assign-me': { type: 'boolean', default: false },
@@ -874,6 +904,43 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
     if (values.help || !command || command === 'help') {
       stdout(HELP_TEXT.trimEnd())
       return 0
+    }
+    const hasScheduleFlags = values.remind !== undefined
+      || values.tz !== undefined
+      || values.repeat !== undefined
+      || values['repeat-interval'] !== undefined
+      || values['repeat-day'] !== undefined
+      || values['repeat-days'] !== undefined
+      || values['repeat-start'] !== undefined
+      || values['repeat-end'] !== undefined
+      || values['repeat-count'] !== undefined
+    if (hasScheduleFlags && command !== 'add' && command !== 'update') {
+      throw new YunleTodoError(
+        400,
+        'invalid_args',
+        `命令 ${command} 不支持提醒或重复规则参数（仅 add / update 支持）`,
+      )
+    }
+    if (values['move-to'] !== undefined && command !== 'update') {
+      throw new YunleTodoError(
+        400,
+        'invalid_args',
+        `命令 ${command} 不支持 --move-to 参数（仅 update 支持）`,
+      )
+    }
+    if (values.due !== undefined && command !== 'add' && command !== 'update') {
+      throw new YunleTodoError(
+        400,
+        'invalid_args',
+        `命令 ${command} 不支持 --due 参数（仅 add / update 支持）`,
+      )
+    }
+    if (values.step?.length && command !== 'add' && command !== 'update') {
+      throw new YunleTodoError(
+        400,
+        'invalid_args',
+        `命令 ${command} 不支持 --step 参数（仅 add / update 支持）`,
+      )
     }
     if (command === 'skill') {
       const skillPath = getBundledSkillPath()
@@ -913,6 +980,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
     }, env)
     const store = options.store ?? createDefaultCredentialStore(env)
     const bindingStore = options.bindingStore ?? new BindingStore({ env })
+    const personalSyncCache = new PersonalSyncCacheStore({ env })
 
     if (command === 'login') {
       const session = await loginWithPkce({
@@ -941,7 +1009,9 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
     }
 
     if (command === 'logout') {
+      const profileKey = buildProfileKey(authConfig.authOrigin, authConfig.apiOrigin, authConfig.clientId)
       await clearSession({ config: authConfig, store, env })
+      await personalSyncCache.delete(profileKey)
       emit({ loggedOut: true, apiOrigin: authConfig.apiOrigin, clientId: authConfig.clientId }, '已退出当前环境登录态。')
       return 0
     }
@@ -1038,7 +1108,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
     }
 
     if (command === 'lists') {
-      const client = createClientForAuth(authConfig, store, env, options.fetchImpl)
+      const client = createClientForAuth(authConfig, store, env, options.fetchImpl, undefined, personalSyncCache)
       if (values.shared) {
         const { lists, uid } = await client.listSharedLists()
         const text = lists.length === 0
@@ -1089,7 +1159,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
 
     if (command === 'list') {
       const subCommand = positionals[1]
-      const client = createClientForAuth(authConfig, store, env, options.fetchImpl)
+      const client = createClientForAuth(authConfig, store, env, options.fetchImpl, undefined, personalSyncCache)
 
       if (subCommand === 'create' || subCommand === 'add' || subCommand === 'new') {
         const title = positionals.slice(2).join(' ').trim()
@@ -1462,7 +1532,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       if (!rawListId)
         throw new YunleTodoError(400, 'invalid_id', '请指定要绑定的清单 ID：ylf-todo bind <listId> [--tag <tag>] [--shared | --personal] 或 ylf-todo bind --inbox')
 
-      const client = createClientForAuth(authConfig, store, env, options.fetchImpl)
+      const client = createClientForAuth(authConfig, store, env, options.fetchImpl, undefined, personalSyncCache)
 
       if (values.personal) {
         if (values.repo)
@@ -1752,7 +1822,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       env,
       fetchImpl: options.fetchImpl,
     })
-    const client = createClientForAuth(authConfig, store, env, options.fetchImpl, session.uid)
+    const client = createClientForAuth(authConfig, store, env, options.fetchImpl, session.uid, personalSyncCache)
     const flagTag = values.tag?.[0]
 
     const hasExplicitScopeFlag = Boolean(values.personal || values.shared || values.inbox || values.list)
@@ -2404,6 +2474,67 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           ? 'low'
           : undefined
       const links = buildLinks(values.link, values['link-title'], explicitMutationId)
+      const repeatModifiers = {
+        repeatInterval: values['repeat-interval'],
+        repeatDay: values['repeat-day'],
+        repeatDays: values['repeat-days'],
+        repeatStart: values['repeat-start'],
+        repeatEnd: values['repeat-end'],
+        repeatCount: values['repeat-count'],
+      }
+      if (values.due !== undefined && values.due.trim().toLowerCase() === 'none')
+        throw new YunleTodoError(400, 'invalid_due', '创建待办时 --due 不能为 none')
+      if (values.remind !== undefined && values.remind.trim().toLowerCase() === 'none')
+        throw new YunleTodoError(400, 'invalid_reminder', '创建待办时 --remind 不能为 none')
+      if (values.tz !== undefined && values.remind === undefined)
+        throw new YunleTodoError(400, 'invalid_args', '--tz 需要配合 --remind 使用')
+      if (values.repeat === undefined && hasAnyRecurrenceModifier(repeatModifiers))
+        throw new YunleTodoError(400, 'invalid_args', '--repeat-* 参数需要配合 --repeat 使用')
+      if (values.repeat !== undefined && values.repeat.trim().toLowerCase() === 'none')
+        throw new YunleTodoError(400, 'invalid_recurrence', '创建待办时 --repeat 不能为 none')
+      if (explicitMutationId) {
+        if (values['my-day'])
+          throw new YunleTodoError(400, 'invalid_args', '使用 --mutation-id 幂等创建时请显式传入 --my-day-date YYYY-MM-DD，避免跨午夜重试改变载荷')
+        if (values.repeat !== undefined && values.due === undefined && values['repeat-start'] === undefined) {
+          throw new YunleTodoError(
+            400,
+            'invalid_args',
+            '使用 --mutation-id 幂等创建重复待办时，请显式传入 --due <YYYY-MM-DD> 或 --repeat-start <YYYY-MM-DD>',
+          )
+        }
+        if (
+          values.remind !== undefined
+          && values.tz === undefined
+          && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(values.remind.trim())
+        ) {
+          throw new YunleTodoError(
+            400,
+            'invalid_args',
+            '使用 --mutation-id 幂等创建带提醒的待办时，请显式传入 --tz <IANA> 或在 --remind 中包含时区偏移（如 Z / +08:00）',
+          )
+        }
+      }
+
+      const explicitDueDateTime = values.due !== undefined
+        ? parseDueDateInput(values.due)
+        : undefined
+      const reminderDateTime = values.remind !== undefined
+        ? parseReminderInput(values.remind, values.tz)
+        : undefined
+      const recurrence = values.repeat !== undefined
+        ? buildCliRecurrence(
+            parseCliRecurrenceOptions({
+              repeat: values.repeat,
+              ...repeatModifiers,
+            }),
+            {
+              anchorDateKey: extractDateKey(explicitDueDateTime?.dateTime),
+            },
+          )
+        : undefined
+      const dueDateTime = explicitDueDateTime ?? (recurrence?.range?.startDate
+        ? parseDueDateInput(recurrence.range.startDate)
+        : undefined)
       const myDayDate = values['my-day']
         ? formatLocalDateKey()
         : values['my-day-date'] !== undefined
@@ -2426,8 +2557,14 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         ...(importance
           ? { importance }
           : {}),
-        ...(values.due
-          ? { due: values.due }
+        ...(dueDateTime
+          ? { dueDateTime }
+          : {}),
+        ...(reminderDateTime
+          ? { reminderDateTime }
+          : {}),
+        ...(recurrence
+          ? { recurrence }
           : {}),
         ...(myDayDate
           ? { myDayDate }
@@ -2499,7 +2636,14 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           ? { stepRefs }
           : undefined,
       )
-      emit(result.json, `${actionLabel}: ${formatUnifiedTaskSummary(result.task)}`)
+      const nextLine = command === 'done' && result.nextOccurrence
+        ? `\n${result.nextOccurrenceCreated
+          ? '已生成下一期重复待办'
+          : '已关联下一期重复待办'}: ${formatUnifiedTaskSummary(result.nextOccurrence)}${result.nextOccurrence.dueDateTime
+          ? ` (截止 ${extractDateKey(result.nextOccurrence.dueDateTime) ?? result.nextOccurrence.dueDateTime})`
+          : ''}`
+        : ''
+      emit(result.json, `${actionLabel}: ${formatUnifiedTaskSummary(result.task)}${nextLine}`)
       return 0
     }
 
@@ -2543,11 +2687,9 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
               : values.assign.trim())
         : undefined
       const dueDateTime = values.due !== undefined
-        ? (values.due === 'none'
+        ? (values.due.trim().toLowerCase() === 'none'
             ? null
-            : {
-                dateTime: values.due.trim(),
-              })
+            : parseDueDateInput(values.due))
         : undefined
       const myDayDate = values['my-day']
         ? formatLocalDateKey()
@@ -2558,6 +2700,57 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
                 ? null
                 : validateDateKey(values['my-day-date'], '--my-day-date'))
             : undefined
+      const isClearingReminder = values.remind !== undefined && values.remind.trim().toLowerCase() === 'none'
+      if (values.tz !== undefined && (values.remind === undefined || isClearingReminder))
+        throw new YunleTodoError(400, 'invalid_args', '--tz 需要配合有效的 --remind 时间使用')
+      const reminderDateTime = values.remind !== undefined
+        ? (isClearingReminder
+            ? null
+            : parseReminderInput(values.remind, values.tz))
+        : undefined
+
+      const repeatModifiers = {
+        repeatInterval: values['repeat-interval'],
+        repeatDay: values['repeat-day'],
+        repeatDays: values['repeat-days'],
+        repeatStart: values['repeat-start'],
+        repeatEnd: values['repeat-end'],
+        repeatCount: values['repeat-count'],
+      }
+      const isClearingRepeat = values.repeat !== undefined && values.repeat.trim().toLowerCase() === 'none'
+      if (values.repeat === undefined && hasAnyRecurrenceModifier(repeatModifiers))
+        throw new YunleTodoError(400, 'invalid_args', '--repeat-* 参数需要配合 --repeat 使用')
+      if (isClearingRepeat && hasAnyRecurrenceModifier(repeatModifiers))
+        throw new YunleTodoError(400, 'invalid_args', '--repeat none 不能与 --repeat-* 参数同时使用')
+
+      let recurrenceSpec: ReturnType<typeof parseCliRecurrenceOptions> | undefined
+      if (values.repeat !== undefined && !isClearingRepeat) {
+        recurrenceSpec = parseCliRecurrenceOptions({
+          repeat: values.repeat,
+          ...repeatModifiers,
+        })
+      }
+      const explicitDueKey = dueDateTime
+        ? extractDateKey(dueDateTime.dateTime)
+        : undefined
+      if (recurrenceSpec && dueDateTime === null) {
+        throw new YunleTodoError(
+          400,
+          'invalid_args',
+          '设置重复规则时不能同时清除截止日期 (--due none)；如需移除重复请传入 --repeat none',
+        )
+      }
+      const recurrence = isClearingRepeat
+        ? null
+        : (recurrenceSpec && explicitDueKey
+            ? buildCliRecurrence(recurrenceSpec, { anchorDateKey: explicitDueKey })
+            : undefined)
+      const buildRecurrence = recurrenceSpec && recurrence === undefined
+        ? (existingDueDateTime?: string) => buildCliRecurrence(recurrenceSpec, {
+            anchorDateKey: extractDateKey(existingDueDateTime),
+          })
+        : undefined
+
       const stepRefs: StepMutationRefs | undefined = (
         values['step-check']?.length
         || values['step-uncheck']?.length
@@ -2575,6 +2768,16 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
               : {}),
           }
         : undefined
+      const combinedAddSteps: string[] = [
+        ...(values['step-add'] ?? []),
+        ...(values.step ?? []),
+      ].map((step) => {
+        const trimmed = step.trim()
+        if (!trimmed)
+          throw new YunleTodoError(400, 'invalid_step', '子步骤名称不能为空')
+        return trimmed
+      })
+
       const result = await adapter.updateTask(
         idOrPrefix,
         {
@@ -2601,6 +2804,12 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           ...(dueDateTime !== undefined
             ? { dueDateTime }
             : {}),
+          ...(reminderDateTime !== undefined
+            ? { reminderDateTime }
+            : {}),
+          ...(recurrence !== undefined
+            ? { recurrence }
+            : {}),
           ...(assignUid !== undefined
             ? { assignUid }
             : {}),
@@ -2613,15 +2822,32 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           ...(values['tag-remove']?.length
             ? { removeTags: values['tag-remove'] }
             : {}),
-          ...(values['step-add']?.length
-            ? { addSteps: values['step-add'] }
+          ...(combinedAddSteps.length
+            ? { addSteps: combinedAddSteps }
             : {}),
         },
-        stepRefs
-          ? { stepRefs }
+        (stepRefs || buildRecurrence || values['move-to'] !== undefined)
+          ? {
+              ...(stepRefs
+                ? { stepRefs }
+                : {}),
+              ...(buildRecurrence
+                ? { buildRecurrence }
+                : {}),
+              ...(values['move-to'] !== undefined
+                ? { moveTo: values['move-to'] }
+                : {}),
+            }
           : undefined,
       )
-      emit(result.json, `已更新: ${formatUnifiedTaskSummary(result.task)}`)
+      const nextLine = result.nextOccurrence
+        ? `\n${result.nextOccurrenceCreated
+          ? '已生成下一期重复待办'
+          : '已关联下一期重复待办'}: ${formatUnifiedTaskSummary(result.nextOccurrence)}${result.nextOccurrence.dueDateTime
+          ? ` (截止 ${extractDateKey(result.nextOccurrence.dueDateTime) ?? result.nextOccurrence.dueDateTime})`
+          : ''}`
+        : ''
+      emit(result.json, `已更新: ${formatUnifiedTaskSummary(result.task)}${nextLine}`)
       return 0
     }
 

@@ -463,7 +463,7 @@ describe('ylf-todo CLI', () => {
           },
         }), { status: 201 })
       }
-      if (u.endsWith('/v1/todos/export')) {
+      if (u.endsWith('/v1/todos/export') || u.includes('/v1/todos/sync')) {
         return new Response(JSON.stringify({
           format: 'yunlefun/todo-backup',
           version: 1,
@@ -802,7 +802,7 @@ describe('ylf-todo CLI', () => {
       }
       if (u.endsWith(`/v1/shared-lists/${LIST_ID}/invites/${sharedInviteId}`) && init?.method === 'DELETE')
         return new Response(JSON.stringify({ ok: true }), { status: 200 })
-      if (u.endsWith('/v1/todos/export')) {
+      if (u.endsWith('/v1/todos/export') || u.includes('/v1/todos/sync')) {
         return new Response(JSON.stringify({
           format: 'yunlefun/todo-backup',
           version: 1,
@@ -1095,7 +1095,7 @@ describe('ylf-todo CLI', () => {
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = new URL(String(input))
-      if (url.pathname === '/v1/todos/export') {
+      if (url.pathname === '/v1/todos/export' || url.pathname === '/v1/todos/sync') {
         return new Response(JSON.stringify({
           records: [
             {
@@ -1116,6 +1116,8 @@ describe('ylf-todo CLI', () => {
             },
             ...personalTasks,
           ],
+          cursor: '1',
+          hasMore: false,
         }), {
           status: 200,
           headers: { 'Yunle-Todo-Subject': 'u1' },
@@ -1653,9 +1655,11 @@ describe('ylf-todo CLI', () => {
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = new URL(String(input))
-      if (url.pathname === '/v1/todos/export') {
+      if (url.pathname === '/v1/todos/export' || url.pathname === '/v1/todos/sync') {
         return new Response(JSON.stringify({
           records: personalTasks,
+          cursor: '1',
+          hasMore: false,
         }), {
           status: 200,
           headers: { 'Yunle-Todo-Subject': 'u1' },
@@ -2286,5 +2290,832 @@ describe('ylf-todo CLI', () => {
       stdout: s => out.push(s),
     })).toBe(0)
     expect(JSON.parse(out.join('\n')).tasks.map((t: { id: string }) => t.id)).toContain(overdueTaskId)
+  })
+
+  it('supports reminder, recurrence, my-day, and batch steps on personal tasks and rejects them on shared tasks', async () => {
+    const dir = makeTempDir()
+    const env = { ...process.env, YLF_TODO_CONFIG_DIR: dir }
+    const store = new FileCredentialStore({
+      filePath: join(dir, 'creds.json'),
+      lockPath: join(dir, 'creds.lock'),
+    })
+    const bindingStore = new BindingStore({
+      filePath: join(dir, 'bindings.json'),
+      lockPath: join(dir, 'bindings.lock'),
+    })
+    const key = buildProfileKey('https://auth.yunle.fun', 'https://todo-api.yunle.fun', 'todo-cli')
+    await store.set(key, {
+      sessionId: 'sess-1',
+      uid: 'u1',
+      accessToken: 'valid-at',
+      refreshToken: 'valid-rt',
+      expiresAt: Date.now() + 300_000,
+      scope: 'openid offline_access todos:read todos:write',
+      issuer: 'https://auth.yunle.fun/api/auth',
+      authOrigin: 'https://auth.yunle.fun',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      clientId: 'todo-cli',
+    })
+
+    const personalTaskId = '05b386c5-b213-8236-ad31-2e4812238c1a'
+    const personalListId = 'a0e8fbd2-8525-8092-a471-ec12cbf64a2f'
+    const sharedTaskId = 'bbbbbbbb-0000-4000-8000-000000000010'
+    let personalVersion = 1
+    let personalValue: Record<string, unknown> = {
+      title: '吃药',
+      status: 'notStarted',
+      importance: 'high',
+      listId: personalListId,
+      myDayDate: '2026-12-28',
+      isReminderOn: false,
+      checklistItems: [],
+      linkedResources: [],
+      tags: [],
+      body: { content: '', contentType: 'text' },
+    }
+    const createdValues: Array<Record<string, unknown>> = []
+
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/v1/todos/export') || u.includes('/v1/todos/sync')) {
+        return new Response(JSON.stringify({
+          cursor: '1',
+          hasMore: false,
+          records: [
+            {
+              id: personalListId,
+              kind: 'list',
+              version: 1,
+              value: { title: '任务' },
+              updatedAt: '2026-12-28T07:00:00.000Z',
+              deletedAt: null,
+            },
+            {
+              id: personalTaskId,
+              kind: 'task',
+              version: personalVersion,
+              value: personalValue,
+              updatedAt: '2026-12-28T07:00:00.000Z',
+              deletedAt: null,
+            },
+          ],
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (u.endsWith('/v1/todos/mutations')) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        createdValues.push(body.value as Record<string, unknown>)
+        if (body.id === personalTaskId) {
+          personalVersion = Number(body.version) + 1
+          personalValue = body.value as Record<string, unknown>
+        }
+        return new Response(JSON.stringify({
+          record: {
+            id: body.id,
+            kind: body.kind,
+            version: Number(body.version) + 1,
+            value: body.value,
+            updatedAt: '2026-12-28T07:05:00.000Z',
+            deletedAt: null,
+          },
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (u.includes('/snapshot')) {
+        return new Response(JSON.stringify({
+          list: {
+            id: LIST_ID,
+            title: '共享清单',
+            ownerUid: 'u1',
+            role: 'owner',
+            membershipInstanceId: MEMBER_ID,
+            listRevision: '1',
+            allowCollaboratorDelete: false,
+            groupTags: [],
+            updatedAt: '2026-12-28T07:00:00.000Z',
+          },
+          members: [],
+          tasks: [
+            {
+              id: sharedTaskId,
+              version: 1,
+              value: { title: '共享任务', status: 'notStarted' },
+              createdByUid: 'u1',
+              updatedByUid: 'u1',
+              completedByUid: null,
+              completedAt: null,
+              createdAt: '2026-12-28T07:00:00.000Z',
+              updatedAt: '2026-12-28T07:00:00.000Z',
+              deletedAt: null,
+            },
+          ],
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    const out: string[] = []
+    const err: string[] = []
+
+    // Update personal task with title, note, due, remind, repeat monthly:14, and batch steps
+    expect(await runCli({
+      argv: [
+        'update',
+        '05b386c5',
+        '--personal',
+        '--title',
+        '吃伊曲康唑胶囊',
+        '--note-append',
+        '每月 14 号起连吃 7 天',
+        '--due',
+        '2027-01-14',
+        '--remind',
+        '2027-01-14T09:00',
+        '--tz',
+        'Asia/Shanghai',
+        '--repeat',
+        'monthly:14',
+        '--step',
+        '第 1 天',
+        '--step',
+        '第 2 天',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+      stderr: s => err.push(s),
+    })).toBe(0)
+    expect(personalValue).toMatchObject({
+      title: '吃伊曲康唑胶囊',
+      body: { content: '每月 14 号起连吃 7 天', contentType: 'text' },
+      dueDateTime: { dateTime: '2027-01-14T00:00:00.0000000', timeZone: 'UTC' },
+      isReminderOn: true,
+      reminderDateTime: { dateTime: '2027-01-14T09:00:00+08:00', timeZone: 'Asia/Shanghai' },
+      recurrence: {
+        pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+        range: { type: 'noEnd', startDate: '2027-01-14' },
+      },
+      myDayDate: '2026-12-28',
+    })
+    expect((personalValue.checklistItems as Array<{ displayName: string }>).map(s => s.displayName)).toEqual([
+      '第 1 天',
+      '第 2 天',
+    ])
+
+    // Show displays reminder, recurrence label, and my-day
+    out.length = 0
+    expect(await runCli({
+      argv: ['show', '05b386c5', '--personal'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+      stderr: s => err.push(s),
+    })).toBe(0)
+    const detail = out.join('\n')
+    expect(detail).toContain('提醒: 2027-01-14T09:00:00+08:00 (Asia/Shanghai)')
+    expect(detail).toContain('重复: 每月 14 日')
+    expect(detail).toContain('我的一天: 2026-12-28')
+
+    // Update --repeat without --due reuses existing dueDateTime as anchor
+    expect(await runCli({
+      argv: [
+        'update',
+        '05b386c5',
+        '--personal',
+        '--repeat',
+        'monthly',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(0)
+    expect(personalValue.recurrence).toEqual({
+      pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+      range: { type: 'noEnd', startDate: '2027-01-14' },
+    })
+
+    // Clear reminder, recurrence, and my-day
+    expect(await runCli({
+      argv: [
+        'update',
+        '05b386c5',
+        '--personal',
+        '--remind',
+        'none',
+        '--repeat',
+        'none',
+        '--no-my-day',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(0)
+    expect(personalValue.isReminderOn).toBeUndefined()
+    expect(personalValue.reminderDateTime).toBeUndefined()
+    expect(personalValue.recurrence).toBeUndefined()
+    expect(personalValue.myDayDate).toBeUndefined()
+
+    // Add personal task with reminder, recurrence, and my-day
+    expect(await runCli({
+      argv: [
+        'add',
+        '复查',
+        '--inbox',
+        '--due',
+        '2027-02-14',
+        '--remind',
+        '2027-02-14T10:30',
+        '--tz',
+        'Asia/Shanghai',
+        '--repeat',
+        'monthly:14',
+        '--my-day-date',
+        '2027-02-14',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(0)
+    const addedVal = createdValues[createdValues.length - 1]
+    expect(addedVal).toMatchObject({
+      title: '复查',
+      dueDateTime: { dateTime: '2027-02-14T00:00:00.0000000', timeZone: 'UTC' },
+      isReminderOn: true,
+      reminderDateTime: { dateTime: '2027-02-14T10:30:00+08:00', timeZone: 'Asia/Shanghai' },
+      recurrence: {
+        pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+        range: { type: 'noEnd', startDate: '2027-02-14' },
+      },
+      myDayDate: '2027-02-14',
+    })
+
+    // Reject personal-only options on shared list
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'update',
+        sharedTaskId,
+        '--list',
+        LIST_ID,
+        '--remind',
+        '2027-01-14T09:00',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('unsupported_shared_feature')
+
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'add',
+        '共享测试',
+        '--list',
+        LIST_ID,
+        '--repeat',
+        'daily',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('unsupported_shared_feature')
+  })
+
+  it('spawns next occurrence on personal done and supports --move-to while rejecting it on shared lists', async () => {
+    const dir = makeTempDir()
+    const env = { ...process.env, YLF_TODO_CONFIG_DIR: dir }
+    const store = new FileCredentialStore({
+      filePath: join(dir, 'creds.json'),
+      lockPath: join(dir, 'creds.lock'),
+    })
+    const bindingStore = new BindingStore({
+      filePath: join(dir, 'bindings.json'),
+      lockPath: join(dir, 'bindings.lock'),
+    })
+    const key = buildProfileKey('https://auth.yunle.fun', 'https://todo-api.yunle.fun', 'todo-cli')
+    await store.set(key, {
+      sessionId: 'sess-1',
+      uid: 'u1',
+      accessToken: 'valid-at',
+      refreshToken: 'valid-rt',
+      expiresAt: Date.now() + 300_000,
+      scope: 'openid offline_access todos:read todos:write',
+      issuer: 'https://auth.yunle.fun/api/auth',
+      authOrigin: 'https://auth.yunle.fun',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      clientId: 'todo-cli',
+    })
+
+    const listA = 'a0e8fbd2-8525-8092-a471-ec12cbf64a2f'
+    const listB = 'b0e8fbd2-8525-8092-a471-ec12cbf64a2f'
+    const taskId = '05b386c5-b213-8236-ad31-2e4812238c1a'
+    const sharedTaskId = 'bbbbbbbb-0000-4000-8000-000000000010'
+    let records: Array<Record<string, unknown>> = [
+      {
+        id: listA,
+        kind: 'list',
+        version: 1,
+        value: { title: '任务' },
+        updatedAt: '2026-12-28T07:00:00.000Z',
+        deletedAt: null,
+      },
+      {
+        id: listB,
+        kind: 'list',
+        version: 1,
+        value: { title: '健康管理' },
+        updatedAt: '2026-12-28T07:00:00.000Z',
+        deletedAt: null,
+      },
+      {
+        id: taskId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '吃伊曲康唑胶囊（中午 12:30）',
+          status: 'notStarted',
+          importance: 'high',
+          listId: listA,
+          dueDateTime: { dateTime: '2027-01-14T00:00:00.0000000', timeZone: 'UTC' },
+          isReminderOn: true,
+          reminderDateTime: { dateTime: '2027-01-14T12:30:00', timeZone: 'Asia/Shanghai' },
+          recurrence: {
+            pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+            range: { type: 'noEnd', startDate: '2027-01-14' },
+          },
+          checklistItems: [
+            { id: 's1', displayName: '第 1 天', isChecked: true },
+          ],
+        },
+        updatedAt: '2026-12-28T07:00:00.000Z',
+        deletedAt: null,
+      },
+    ]
+
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/v1/todos/export') || u.includes('/v1/todos/sync')) {
+        return new Response(JSON.stringify({
+          records: records.filter(r => r.deletedAt === null),
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (u.includes('/v1/todos/sync')) {
+        return new Response(JSON.stringify({
+          records,
+          cursor: '1',
+          hasMore: false,
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (u.endsWith('/v1/todos/mutations')) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        const saved = {
+          id: body.id,
+          kind: body.kind,
+          version: Number(body.version) + 1,
+          value: body.value,
+          updatedAt: '2026-12-28T07:10:00.000Z',
+          deletedAt: null,
+        }
+        records = records.filter(r => r.id !== saved.id).concat(saved)
+        return new Response(JSON.stringify({ record: saved }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (u.includes('/snapshot')) {
+        return new Response(JSON.stringify({
+          list: {
+            id: LIST_ID,
+            title: '共享清单',
+            ownerUid: 'u1',
+            role: 'owner',
+            membershipInstanceId: MEMBER_ID,
+            listRevision: '1',
+            allowCollaboratorDelete: false,
+            groupTags: [],
+            updatedAt: '2026-12-28T07:00:00.000Z',
+          },
+          members: [],
+          tasks: [
+            {
+              id: sharedTaskId,
+              version: 1,
+              value: { title: '共享任务', status: 'notStarted' },
+              createdByUid: 'u1',
+              updatedByUid: 'u1',
+              completedByUid: null,
+              completedAt: null,
+              createdAt: '2026-12-28T07:00:00.000Z',
+              updatedAt: '2026-12-28T07:00:00.000Z',
+              deletedAt: null,
+            },
+          ],
+        }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    const out: string[] = []
+    const err: string[] = []
+
+    // Complete recurring personal task via `done`
+    expect(await runCli({
+      argv: ['done', '05b386c5', '--personal'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+      stderr: s => err.push(s),
+    })).toBe(0)
+    const doneOutput = out.join('\n')
+    expect(doneOutput).toContain('已完成:')
+    expect(doneOutput).toContain('已生成下一期重复待办:')
+    expect(doneOutput).toContain('2027-02-14')
+
+    const nextTask = records.find(r => r.kind === 'task' && r.id !== taskId) as { id: string, value: Record<string, unknown> }
+    expect(nextTask).toBeTruthy()
+    expect(nextTask.value.reminderDateTime).toEqual({
+      dateTime: '2027-02-14T12:30:00+08:00',
+      timeZone: 'Asia/Shanghai',
+    })
+
+    // Move nextTask to listB by prefix, then to inbox
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'update',
+        nextTask.id.slice(0, 8),
+        '--personal',
+        '--move-to',
+        'b0e8fbd2',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+      stderr: s => err.push(s),
+    })).toBe(0)
+    expect((records.find(r => r.id === nextTask.id)?.value as Record<string, unknown>).listId).toBe(listB)
+
+    expect(await runCli({
+      argv: [
+        'update',
+        nextTask.id.slice(0, 8),
+        '--personal',
+        '--move-to',
+        'inbox',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(0)
+    expect((records.find(r => r.id === nextTask.id)?.value as Record<string, unknown>).listId).toBeUndefined()
+
+    // Reject --move-to on shared list
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'update',
+        sharedTaskId,
+        '--list',
+        LIST_ID,
+        '--move-to',
+        'inbox',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('unsupported_for_shared')
+  })
+
+  it('persists initial due date for recurrence, guards mutation-id drift, and rejects unsupported command flags', async () => {
+    const dir = makeTempDir()
+    const env = { ...process.env, YLF_TODO_CONFIG_DIR: dir }
+    const store = new FileCredentialStore({
+      filePath: join(dir, 'creds.json'),
+      lockPath: join(dir, 'creds.lock'),
+    })
+    const bindingStore = new BindingStore({
+      filePath: join(dir, 'bindings.json'),
+      lockPath: join(dir, 'bindings.lock'),
+    })
+    const key = buildProfileKey('https://auth.yunle.fun', 'https://todo-api.yunle.fun', 'todo-cli')
+    await store.set(key, {
+      sessionId: 'sess-1',
+      uid: 'u1',
+      accessToken: 'valid-at',
+      refreshToken: 'valid-rt',
+      expiresAt: Date.now() + 300_000,
+      scope: 'openid offline_access todos:read todos:write',
+      issuer: 'https://auth.yunle.fun/api/auth',
+      authOrigin: 'https://auth.yunle.fun',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      clientId: 'todo-cli',
+    })
+
+    const undatedId = '05b386c5-b213-8236-ad31-2e4812238c99'
+    let records: Array<Record<string, unknown>> = [
+      {
+        id: undatedId,
+        kind: 'task',
+        version: 1,
+        value: { title: '无截止日期任务', status: 'notStarted' },
+        updatedAt: '2026-12-28T07:00:00.000Z',
+        deletedAt: null,
+      },
+    ]
+
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/v1/todos/export') || u.includes('/v1/todos/sync')) {
+        return new Response(JSON.stringify({ records, cursor: '1', hasMore: false }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      if (u.endsWith('/v1/todos/mutations')) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        const saved = {
+          id: body.id,
+          kind: body.kind,
+          version: Number(body.version) + 1,
+          value: body.value,
+          updatedAt: '2026-12-28T07:10:00.000Z',
+          deletedAt: null,
+        }
+        records = records.filter(r => r.id !== saved.id).concat(saved)
+        return new Response(JSON.stringify({ record: saved }), {
+          status: 200,
+          headers: { 'Yunle-Todo-Subject': 'u1' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    const err: string[] = []
+
+    // Unsupported flags on done / add must fail with invalid_args
+    expect(await runCli({
+      argv: [
+        'done',
+        undatedId,
+        '--personal',
+        '--repeat',
+        'none',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_args')
+
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'add',
+        '测试',
+        '--personal',
+        '--move-to',
+        'inbox',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_args')
+
+    // Explicit --mutation-id rejects clock-dependent --my-day and unanchored --repeat
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'add',
+        '幂等今日',
+        '--inbox',
+        '--mutation-id',
+        '33333333-3333-4333-8333-333333333333',
+        '--my-day',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_args')
+
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'add',
+        '幂等重复',
+        '--inbox',
+        '--mutation-id',
+        '33333333-3333-4333-8333-333333333333',
+        '--repeat',
+        'daily',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_args')
+
+    // add --repeat daily --repeat-count 2 without --due persists dueDateTime = startDate
+    expect(await runCli({
+      argv: [
+        'add',
+        '两次打卡',
+        '--inbox',
+        '--repeat',
+        'daily',
+        '--repeat-count',
+        '2',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(0)
+    const created = records.find(r => r.id !== undatedId) as { value: Record<string, unknown> }
+    const createdRec = created.value.recurrence as { range: { startDate: string } }
+    expect(created.value.dueDateTime).toEqual({
+      dateTime: `${createdRec.range.startDate}T00:00:00.0000000`,
+      timeZone: 'UTC',
+    })
+
+    // update undated task with --repeat daily persists dueDateTime = startDate
+    expect(await runCli({
+      argv: [
+        'update',
+        undatedId,
+        '--personal',
+        '--repeat',
+        'daily',
+        '--repeat-start',
+        '2027-01-14',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(0)
+    const updatedUndated = records.find(r => r.id === undatedId) as { value: Record<string, unknown> }
+    expect(updatedUndated.value.dueDateTime).toEqual({
+      dateTime: '2027-01-14T00:00:00.0000000',
+      timeZone: 'UTC',
+    })
+
+    // update --repeat daily --due none must be rejected
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'update',
+        undatedId,
+        '--personal',
+        '--repeat',
+        'daily',
+        '--due',
+        'none',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_args')
+
+    // Explicit --mutation-id rejects host-timezone local --remind without --tz
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'add',
+        '幂等提醒',
+        '--inbox',
+        '--mutation-id',
+        '33333333-3333-4333-8333-333333333333',
+        '--remind',
+        '2027-01-14T09:00',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_args')
+
+    // update --repeat-start without --due validates against existing due date
+    err.length = 0
+    expect(await runCli({
+      argv: [
+        'update',
+        undatedId,
+        '--personal',
+        '--repeat',
+        'daily',
+        '--repeat-start',
+        '2027-02-01',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_recurrence')
   })
 })

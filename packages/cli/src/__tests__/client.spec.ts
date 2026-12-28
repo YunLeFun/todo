@@ -6,6 +6,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { findTaskByIdOrPrefix, resolveStepId, YunleTodoClient } from '../client.js'
+import {
+  deterministicChecklistStepId,
+  deterministicNextTaskId,
+} from '../schedule.js'
+import { buildProfileKey, PersonalSyncCacheStore } from '../storage.js'
 
 const LIST_ID = '11111111-1111-4111-8111-111111111111'
 const MEMBER_INSTANCE = '22222222-2222-4222-8222-222222222222'
@@ -955,5 +960,955 @@ describe('YunleTodoClient', () => {
       ],
     })).rejects.toMatchObject({ code: 'version_conflict' })
     expect(attempts).toBe(1)
+  })
+
+  it('updates and clears personal reminder/recurrence/myDay without auto-retrying 409 conflicts and rejects them on shared tasks', async () => {
+    const personalTaskId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const mutations: Array<Record<string, unknown>> = []
+    let version = 1
+    let conflictOnNext = false
+    let serverValue: Record<string, unknown> = {
+      title: '吃药',
+      status: 'notStarted',
+      importance: 'high',
+      myDayDate: '2026-12-28',
+      isReminderOn: false,
+    }
+
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession(),
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        if (u.endsWith('/v1/todos/export')) {
+          return new Response(JSON.stringify({
+            records: [
+              {
+                id: personalTaskId,
+                kind: 'task',
+                version,
+                value: serverValue,
+                updatedAt: '2026-12-28T07:00:00.000Z',
+                deletedAt: null,
+              },
+            ],
+          }), { status: 200 })
+        }
+        if (u.endsWith('/v1/todos/mutations')) {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          mutations.push(body)
+          if (conflictOnNext) {
+            conflictOnNext = false
+            return new Response(JSON.stringify({
+              error: 'version_conflict',
+              record: {
+                id: personalTaskId,
+                kind: 'task',
+                version: version + 1,
+                value: {
+                  ...serverValue,
+                  isReminderOn: true,
+                  reminderDateTime: { dateTime: '2027-01-14T12:00:00', timeZone: 'Asia/Shanghai' },
+                },
+                updatedAt: '2026-12-28T07:01:00.000Z',
+                deletedAt: null,
+              },
+            }), { status: 409 })
+          }
+          version = Number(body.version) + 1
+          serverValue = body.value as Record<string, unknown>
+          return new Response(JSON.stringify({
+            record: {
+              id: personalTaskId,
+              kind: 'task',
+              version,
+              value: serverValue,
+              updatedAt: '2026-12-28T07:02:00.000Z',
+              deletedAt: null,
+            },
+          }), { status: 200 })
+        }
+        if (u.includes('/snapshot')) {
+          return new Response(JSON.stringify({
+            list: {
+              id: LIST_ID,
+              title: '共享清单',
+              ownerUid: 'u1',
+              role: 'owner',
+              membershipInstanceId: MEMBER_INSTANCE,
+              listRevision: '1',
+              allowCollaboratorDelete: false,
+              groupTags: [],
+              updatedAt: '2026-12-28T07:00:00.000Z',
+            },
+            members: [],
+            tasks: [
+              {
+                id: TASK_ID,
+                version: 1,
+                value: { title: '共享任务', status: 'notStarted' },
+                createdByUid: 'u1',
+                updatedByUid: 'u1',
+                completedByUid: null,
+                completedAt: null,
+                createdAt: '2026-12-28T07:00:00.000Z',
+                updatedAt: '2026-12-28T07:00:00.000Z',
+                deletedAt: null,
+              },
+            ],
+          }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      },
+    })
+
+    // Set reminder, recurrence, and myDayDate
+    await client.updatePersonalTask(personalTaskId, {
+      reminderDateTime: { dateTime: '2027-01-14T09:00:00', timeZone: 'Asia/Shanghai' },
+      recurrence: {
+        pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+        range: { type: 'noEnd', startDate: '2027-01-14' },
+      },
+      myDayDate: '2027-01-14',
+    })
+    expect(mutations[0].value).toMatchObject({
+      isReminderOn: true,
+      reminderDateTime: { dateTime: '2027-01-14T09:00:00', timeZone: 'Asia/Shanghai' },
+      recurrence: {
+        pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+        range: { type: 'noEnd', startDate: '2027-01-14' },
+      },
+      myDayDate: '2027-01-14',
+    })
+
+    // 409 conflict on reminder/recurrence/myDay must NOT auto-overwrite
+    conflictOnNext = true
+    await expect(client.updatePersonalTask(personalTaskId, {
+      reminderDateTime: { dateTime: '2027-01-14T08:00:00', timeZone: 'Asia/Shanghai' },
+    })).rejects.toMatchObject({ status: 409, code: 'version_conflict' })
+    expect(mutations).toHaveLength(2)
+
+    // Clear reminder, recurrence, and myDayDate
+    await client.updatePersonalTask(personalTaskId, {
+      reminderDateTime: null,
+      recurrence: null,
+      myDayDate: null,
+    })
+    const cleared = mutations[2].value as Record<string, unknown>
+    expect(cleared.isReminderOn).toBeUndefined()
+    expect(cleared.reminderDateTime).toBeUndefined()
+    expect(cleared.recurrence).toBeUndefined()
+    expect(cleared.myDayDate).toBeUndefined()
+
+    // Shared task must reject personal-only fields
+    await expect(client.updateSharedTask(LIST_ID, TASK_ID, {
+      reminderDateTime: { dateTime: '2027-01-14T09:00:00', timeZone: 'Asia/Shanghai' },
+    })).rejects.toMatchObject({ status: 400, code: 'unsupported_shared_feature' })
+    await expect(client.updateSharedTask(LIST_ID, TASK_ID, {
+      recurrence: {
+        pattern: { type: 'daily', interval: 1 },
+      },
+    })).rejects.toMatchObject({ status: 400, code: 'unsupported_shared_feature' })
+    await expect(client.updateSharedTask(LIST_ID, TASK_ID, {
+      myDayDate: '2027-01-14',
+    })).rejects.toMatchObject({ status: 400, code: 'invalid_args' })
+  })
+
+  it('spawns next recurring personal task on completion, handles 409 idempotency/deleted slots, respects end limits, and moves lists', async () => {
+    const parentId = '05b386c5-b213-8236-ad31-2e4812238c1a'
+    const listA = 'a0e8fbd2-8525-8092-a471-ec12cbf64a2f'
+    const listB = 'b0e8fbd2-8525-8092-a471-ec12cbf64a2f'
+    const childId0 = deterministicNextTaskId(parentId, '2027-02-14', 0)
+    const childId1 = deterministicNextTaskId(parentId, '2027-02-14', 1)
+
+    const mutations: Array<Record<string, unknown>> = []
+    let records: Array<Record<string, unknown>> = [
+      {
+        id: parentId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '吃伊曲康唑胶囊（中午 12:30）',
+          status: 'notStarted',
+          importance: 'high',
+          listId: listA,
+          myDayDate: '2027-01-14',
+          dueDateTime: { dateTime: '2027-01-14T00:00:00.0000000', timeZone: 'UTC' },
+          isReminderOn: true,
+          reminderDateTime: { dateTime: '2027-01-14T12:30:00', timeZone: 'Asia/Shanghai' },
+          recurrence: {
+            pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+            range: { type: 'noEnd', startDate: '2027-01-14' },
+          },
+          checklistItems: [
+            { id: 'step-1', displayName: '第 1 天', isChecked: true },
+            { id: 'step-2', displayName: '   ', isChecked: false },
+          ],
+        },
+        updatedAt: '2027-01-14T04:00:00.000Z',
+        deletedAt: null,
+      },
+    ]
+
+    let childConflictMode: 'none' | 'deleted_slot' | 'active_existing' = 'deleted_slot'
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession(),
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        if (u.endsWith('/v1/todos/export')) {
+          return new Response(JSON.stringify({
+            records: records.filter(r => r.deletedAt === null),
+          }), { status: 200 })
+        }
+        if (u.includes('/v1/todos/sync')) {
+          return new Response(JSON.stringify({
+            records,
+            cursor: '1',
+            hasMore: false,
+          }), { status: 200 })
+        }
+        if (u.endsWith('/v1/todos/mutations')) {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          mutations.push(body)
+          if (body.id === childId0 && childConflictMode === 'deleted_slot') {
+            return new Response(JSON.stringify({
+              error: 'version_conflict',
+              record: {
+                id: childId0,
+                kind: 'task',
+                version: 2,
+                value: null,
+                updatedAt: '2027-01-14T05:00:00.000Z',
+                deletedAt: '2027-01-14T05:00:00.000Z',
+              },
+            }), { status: 409 })
+          }
+          if (body.id === childId0 && childConflictMode === 'active_existing') {
+            return new Response(JSON.stringify({
+              error: 'version_conflict',
+              record: {
+                id: childId0,
+                kind: 'task',
+                version: 1,
+                value: body.value,
+                updatedAt: '2027-01-14T05:00:00.000Z',
+                deletedAt: null,
+              },
+            }), { status: 409 })
+          }
+          const saved = {
+            id: body.id,
+            kind: body.kind,
+            version: Number(body.version) + 1,
+            value: body.value,
+            updatedAt: (body.value as { completedDateTime?: { dateTime?: string } } | null)?.completedDateTime?.dateTime
+              ?? '2027-01-14T05:05:00.000Z',
+            deletedAt: null,
+          }
+          records = records.filter(r => r.id !== saved.id).concat(saved)
+          return new Response(JSON.stringify({ record: saved }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      },
+    })
+
+    // First slot is deleted on server -> skips to attempt 1 (childId1)
+    const completed = await client.updatePersonalTask(parentId, { status: 'completed' }, {
+      uid: 'user-1',
+      todayKey: '2027-01-14',
+    })
+    expect(completed.record.value?.status).toBe('completed')
+    expect(completed.nextOccurrence?.id).toBe(childId1)
+    expect(completed.nextOccurrence?.value).toMatchObject({
+      title: '吃伊曲康唑胶囊（中午 12:30）',
+      status: 'notStarted',
+      listId: listA,
+      dueDateTime: { dateTime: '2027-02-14T00:00:00.0000000', timeZone: 'UTC' },
+      isReminderOn: true,
+      reminderDateTime: { dateTime: '2027-02-14T12:30:00+08:00', timeZone: 'Asia/Shanghai' },
+    })
+    expect(completed.nextOccurrence?.value?.myDayDate).toBeUndefined()
+    expect(completed.nextOccurrence?.value?.completedDateTime).toBeUndefined()
+    expect(completed.nextOccurrence?.value?.checklistItems).toEqual([
+      {
+        id: deterministicChecklistStepId(parentId, '2027-02-14', 0),
+        displayName: '第 1 天',
+        isChecked: false,
+      },
+    ])
+
+    // Cross-list move and move to inbox
+    const moved = await client.updatePersonalTask(childId1, { targetListId: listB })
+    expect(moved.record.value?.listId).toBe(listB)
+    const inboxed = await client.updatePersonalTask(childId1, { targetListId: null })
+    expect(inboxed.record.value?.listId).toBeUndefined()
+
+    // Concurrent 409 returning active existing record reuses it idempotently
+    childConflictMode = 'active_existing'
+    records = [
+      {
+        id: parentId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '并发测试',
+          status: 'notStarted',
+          dueDateTime: { dateTime: '2027-01-14T00:00:00.0000000', timeZone: 'UTC' },
+          recurrence: {
+            pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+            range: { type: 'noEnd', startDate: '2027-01-14' },
+          },
+        },
+        updatedAt: '2027-01-14T04:00:00.000Z',
+        deletedAt: null,
+      },
+    ]
+    const reused = await client.updatePersonalTask(parentId, { status: 'completed' }, {
+      uid: 'user-1',
+      todayKey: '2027-01-14',
+    })
+    expect(reused.nextOccurrence?.id).toBe(childId0)
+
+    // Ended recurrence does not spawn a child
+    childConflictMode = 'none'
+    records = [
+      {
+        id: parentId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '最后一次',
+          status: 'notStarted',
+          dueDateTime: { dateTime: '2027-01-14T00:00:00.0000000', timeZone: 'UTC' },
+          recurrence: {
+            pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+            range: { type: 'endDate', startDate: '2027-01-14', endDate: '2027-01-20' },
+          },
+        },
+        updatedAt: '2027-01-14T04:00:00.000Z',
+        deletedAt: null,
+      },
+    ]
+    const finished = await client.updatePersonalTask(parentId, { status: 'completed' }, {
+      uid: 'user-1',
+      todayKey: '2027-01-14',
+    })
+    expect(finished.nextOccurrence).toBeUndefined()
+
+    // Shared task rejects targetListId move
+    await expect(client.updateSharedTask(LIST_ID, TASK_ID, {
+      targetListId: listB,
+    })).rejects.toMatchObject({ status: 400, code: 'unsupported_for_shared' })
+  })
+
+  it('recovers missing recurring successor without rewriting parent, skips tombstones from /sync, and pins parent UID', async () => {
+    const parentId = '05b386c5-b213-8236-ad31-2e4812238c1a'
+    const childId0 = deterministicNextTaskId(parentId, '2027-02-14', 0)
+    const childId1 = deterministicNextTaskId(parentId, '2027-02-14', 1)
+
+    let currentSessionUid = 'user-1'
+    let failChildQuotaOnce = true
+    const mutatedIds: string[] = []
+    let allRecords: Array<Record<string, unknown>> = [
+      {
+        id: parentId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '吃药',
+          status: 'notStarted',
+          dueDateTime: { dateTime: '2027-01-14T00:00:00.0000000', timeZone: 'UTC' },
+          recurrence: {
+            pattern: { type: 'absoluteMonthly', interval: 1, dayOfMonth: 14 },
+            range: { type: 'noEnd', startDate: '2027-01-14' },
+          },
+        },
+        updatedAt: '2027-01-14T04:00:00.000Z',
+        deletedAt: null,
+      },
+    ]
+
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession('at-1', currentSessionUid),
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        if (u.endsWith('/v1/todos/export')) {
+          return new Response(JSON.stringify({
+            records: allRecords.filter(r => r.deletedAt === null),
+          }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': currentSessionUid },
+          })
+        }
+        if (u.includes('/v1/todos/sync')) {
+          return new Response(JSON.stringify({
+            records: allRecords,
+            cursor: '1',
+            hasMore: false,
+          }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': currentSessionUid },
+          })
+        }
+        if (u.endsWith('/v1/todos/mutations')) {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          mutatedIds.push(String(body.id))
+          if (body.id === childId0 && failChildQuotaOnce) {
+            failChildQuotaOnce = false
+            return new Response(JSON.stringify({
+              error: 'task_limit_exceeded',
+              message: '已达到任务上限',
+            }), {
+              status: 403,
+              headers: { 'Yunle-Todo-Subject': currentSessionUid },
+            })
+          }
+          const saved = {
+            id: body.id,
+            kind: body.kind,
+            version: Number(body.version) + 1,
+            value: body.value,
+            updatedAt: (body.value as { completedDateTime?: { dateTime?: string } } | null)?.completedDateTime?.dateTime
+              ?? '2027-01-14T05:05:00.000Z',
+            deletedAt: null,
+          }
+          allRecords = allRecords.filter(r => r.id !== saved.id).concat(saved)
+          return new Response(JSON.stringify({ record: saved }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': currentSessionUid },
+          })
+        }
+        return new Response('{}', { status: 404 })
+      },
+    })
+
+    // 1) Parent commits, child fails with quota error -> error notes parentUpdated
+    await expect(client.updatePersonalTask(parentId, { status: 'completed' }, {
+      todayKey: '2027-01-14',
+    })).rejects.toMatchObject({
+      status: 403,
+      code: 'task_limit_exceeded',
+      details: { parentUpdated: true, parentId, parentVersion: 2 },
+    })
+
+    // 2) Switching account before retrying recovery must reject with subject_mismatch (pinned UID)
+    const parentNowCompleted = allRecords.find(r => r.id === parentId)!
+    mutatedIds.length = 0
+    currentSessionUid = 'user-2'
+    await expect(client.updatePersonalTask(parentId, { status: 'completed' }, {
+      uid: 'user-1',
+      scopedTasks: [parentNowCompleted as never],
+      todayKey: '2027-01-14',
+    })).rejects.toMatchObject({ status: 409, code: 'subject_mismatch' })
+    expect(mutatedIds).toEqual([])
+
+    // 3) Switching back to original account and retrying done skips parent mutation and creates childId0
+    currentSessionUid = 'user-1'
+    const recovered = await client.updatePersonalTask(parentId, { status: 'completed' }, {
+      todayKey: '2027-01-14',
+    })
+    expect(mutatedIds).toEqual([childId0])
+    expect(recovered.nextOccurrence?.id).toBe(childId0)
+
+    // 4) Delete childId0 (tombstone visible only in /sync), reopen parent, re-complete -> advances to childId1
+    allRecords = allRecords.map(r => r.id === childId0
+      ? { ...r, value: null, deletedAt: '2027-01-14T06:00:00.000Z' }
+      : r.id === parentId
+        ? {
+            ...r,
+            version: 3,
+            value: { ...(r.value as Record<string, unknown>), status: 'notStarted' },
+          }
+        : r)
+    mutatedIds.length = 0
+    const respawned = await client.updatePersonalTask(parentId, { status: 'completed' }, {
+      todayKey: '2027-01-14',
+    })
+    expect(mutatedIds).toEqual([parentId, childId1])
+    expect(respawned.nextOccurrence?.id).toBe(childId1)
+  })
+
+  it('anchors undated recovery to completedDateTime, resumes past older tombstones, avoids spawning on completed edit, and wraps network errors', async () => {
+    const parentId = '05b386c5-b213-8236-ad31-2e4812238c1b'
+    const childJan2 = deterministicNextTaskId(parentId, '2027-01-02', 0)
+    const childJan2Attempt1 = deterministicNextTaskId(parentId, '2027-01-02', 1)
+
+    let failSyncWithNetwork = false
+    let records: Array<Record<string, unknown>> = [
+      {
+        id: parentId,
+        kind: 'task',
+        version: 3,
+        value: {
+          title: '无截止每日',
+          status: 'completed',
+          completedDateTime: { dateTime: '2027-01-01T10:00:00.000Z', timeZone: 'UTC' },
+          recurrence: {
+            pattern: { type: 'daily', interval: 1 },
+            range: { type: 'noEnd', startDate: '2027-01-01' },
+          },
+        },
+        updatedAt: '2027-01-01T10:00:00.000Z',
+        deletedAt: null,
+      },
+      // Older tombstone created BEFORE the current completion (2027-01-01T10:00Z)
+      {
+        id: childJan2,
+        kind: 'task',
+        version: 2,
+        value: null,
+        updatedAt: '2027-01-01T09:00:00.000Z',
+        deletedAt: '2027-01-01T09:00:00.000Z',
+      },
+    ]
+
+    const mutatedIds: string[] = []
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession('at-1', 'user-1'),
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        if (u.endsWith('/v1/todos/export')) {
+          return new Response(JSON.stringify({
+            records: records.filter(r => r.deletedAt === null),
+          }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        }
+        if (u.includes('/v1/todos/sync')) {
+          if (failSyncWithNetwork) {
+            failSyncWithNetwork = false
+            throw new Error('network reset')
+          }
+          return new Response(JSON.stringify({
+            records,
+            cursor: '1',
+            hasMore: false,
+          }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        }
+        if (u.endsWith('/v1/todos/mutations')) {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          mutatedIds.push(String(body.id))
+          const saved = {
+            id: body.id,
+            kind: body.kind,
+            version: Number(body.version) + 1,
+            value: body.value,
+            updatedAt: '2027-01-02T01:00:00.000Z',
+            deletedAt: null,
+          }
+          records = records.filter(r => r.id !== saved.id).concat(saved)
+          return new Response(JSON.stringify({ record: saved }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        }
+        return new Response('{}', { status: 404 })
+      },
+    })
+
+    // Retrying recovery on Jan 2 still anchors to completedDateTime (Jan 1 -> Jan 2) and resumes attempt 1 past older tombstone
+    const recovered = await client.updatePersonalTask(parentId, { status: 'completed' }, {
+      todayKey: '2027-01-02',
+    })
+    expect(mutatedIds).toEqual([childJan2Attempt1])
+    expect(recovered.nextOccurrence?.id).toBe(childJan2Attempt1)
+
+    // Editing an already-completed parent with --status completed --due ... must NOT spawn another series
+    mutatedIds.length = 0
+    const edited = await client.updatePersonalTask(parentId, {
+      status: 'completed',
+      dueDateTime: { dateTime: '2027-01-07T00:00:00.0000000', timeZone: 'UTC' },
+    }, { todayKey: '2027-01-02' })
+    expect(mutatedIds).toEqual([parentId])
+    expect(edited.nextOccurrence).toBeUndefined()
+
+    // Non-YunleTodoError network failure during successor sync wraps with parentUpdated metadata
+    records = [
+      {
+        id: parentId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '断网测试',
+          status: 'notStarted',
+          dueDateTime: { dateTime: '2027-01-01T00:00:00.0000000', timeZone: 'UTC' },
+          recurrence: {
+            pattern: { type: 'daily', interval: 1 },
+            range: { type: 'noEnd', startDate: '2027-01-01' },
+          },
+        },
+        updatedAt: '2027-01-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+    ]
+    failSyncWithNetwork = true
+    await expect(client.updatePersonalTask(parentId, { status: 'completed' }, {
+      todayKey: '2027-01-01',
+    })).rejects.toMatchObject({
+      status: 502,
+      code: 'successor_creation_failed',
+      details: { parentUpdated: true, parentId, parentVersion: 2 },
+    })
+  })
+
+  it('aborts successor creation with parent_changed when parent is missing or reopened in /sync, and reuses preloaded /sync map on recovery', async () => {
+    const parentId = '05b386c5-b213-8236-ad31-2e4812238c1c'
+    const childId = deterministicNextTaskId(parentId, '2027-01-02', 0)
+    let syncCalls = 0
+    const mutatedIds: string[] = []
+    let syncRecords: Array<Record<string, unknown>> = []
+    const exportRecords: Array<Record<string, unknown>> = [
+      {
+        id: parentId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '父任务',
+          status: 'notStarted',
+          dueDateTime: { dateTime: '2027-01-01T00:00:00.0000000', timeZone: 'UTC' },
+          recurrence: {
+            pattern: { type: 'daily', interval: 1 },
+            range: { type: 'noEnd', startDate: '2027-01-01' },
+          },
+        },
+        updatedAt: '2027-01-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+    ]
+
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession('at-1', 'user-1'),
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        if (u.endsWith('/v1/todos/export')) {
+          return new Response(JSON.stringify({ records: exportRecords }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        }
+        if (u.includes('/v1/todos/sync')) {
+          syncCalls += 1
+          return new Response(JSON.stringify({
+            records: syncRecords,
+            cursor: '1',
+            hasMore: false,
+          }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        }
+        if (u.endsWith('/v1/todos/mutations')) {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          mutatedIds.push(String(body.id))
+          const saved = {
+            id: body.id,
+            kind: body.kind,
+            version: Number(body.version) + 1,
+            value: body.value,
+            updatedAt: '2027-01-01T01:00:00.000Z',
+            deletedAt: null,
+          }
+          if (body.id === childId)
+            syncRecords = syncRecords.concat(saved)
+          return new Response(JSON.stringify({ record: saved }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        }
+        return new Response('{}', { status: 404 })
+      },
+    })
+
+    // Parent missing in /sync must abort with 409 parent_changed without creating child
+    await expect(client.updatePersonalTask(parentId, { status: 'completed' }, {
+      todayKey: '2027-01-01',
+    })).rejects.toMatchObject({
+      status: 409,
+      code: 'parent_changed',
+      details: { parentUpdated: true, parentId, parentVersion: 2 },
+    })
+    expect(mutatedIds).toEqual([parentId])
+
+    // Cached completed snapshot without uid verifies via /sync ONCE and reuses the map to spawn child
+    const completedParent = {
+      id: parentId,
+      kind: 'task' as const,
+      version: 2,
+      value: {
+        title: '父任务',
+        status: 'completed' as const,
+        dueDateTime: { dateTime: '2027-01-01T00:00:00.0000000', timeZone: 'UTC' },
+        completedDateTime: { dateTime: '2027-01-01T01:00:00.000Z', timeZone: 'UTC' },
+        recurrence: {
+          pattern: { type: 'daily', interval: 1 },
+          range: { type: 'noEnd', startDate: '2027-01-01' },
+        },
+      },
+      updatedAt: '2027-01-01T01:00:00.000Z',
+      deletedAt: null,
+    }
+    syncRecords = [completedParent]
+    syncCalls = 0
+    mutatedIds.length = 0
+    const recovered = await client.updatePersonalTask(parentId, { status: 'completed' }, {
+      scopedTasks: [completedParent],
+      todayKey: '2027-01-02',
+    })
+    expect(syncCalls).toBe(1)
+    expect(mutatedIds).toEqual([childId])
+    expect(recovered.nextOccurrence?.id).toBe(childId)
+  })
+
+  it('handles concurrent done 409 without rewriting parent, reconciles mutation_reused, and blocks edited-after-completion recovery', async () => {
+    const parentId = '05b386c5-b213-8236-ad31-2e4812238c1d'
+    const childId = deterministicNextTaskId(parentId, '2027-01-02', 0)
+    const mutatedIds: string[] = []
+    let mode: 'concurrent_409' | 'mutation_reused' | 'edited_after_completion' = 'concurrent_409'
+    let syncRecords: Array<Record<string, unknown>> = []
+
+    const incompleteParent = {
+      id: parentId,
+      kind: 'task' as const,
+      version: 1,
+      value: {
+        title: '并发完成测试',
+        status: 'notStarted' as const,
+        dueDateTime: { dateTime: '2027-01-01T00:00:00.0000000', timeZone: 'UTC' },
+        recurrence: {
+          pattern: { type: 'daily', interval: 1 },
+          range: { type: 'noEnd', startDate: '2027-01-01' },
+        },
+      },
+      updatedAt: '2027-01-01T00:00:00.000Z',
+      deletedAt: null,
+    }
+    const completedParent = {
+      ...incompleteParent,
+      version: 2,
+      value: {
+        ...incompleteParent.value,
+        status: 'completed' as const,
+        completedDateTime: { dateTime: '2027-01-01T01:00:00.000Z', timeZone: 'UTC' },
+      },
+      updatedAt: '2027-01-01T01:00:00.000Z',
+    }
+
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession('at-1', 'user-1'),
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        if (u.endsWith('/v1/todos/export')) {
+          return new Response(JSON.stringify({
+            records: mode === 'edited_after_completion'
+              ? syncRecords
+              : [incompleteParent],
+          }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        }
+        if (u.includes('/v1/todos/sync')) {
+          return new Response(JSON.stringify({
+            records: syncRecords,
+            cursor: '1',
+            hasMore: false,
+          }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        }
+        if (u.endsWith('/v1/todos/mutations')) {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          mutatedIds.push(String(body.id))
+          if (body.id === parentId && mode === 'concurrent_409') {
+            syncRecords = [completedParent]
+            return new Response(JSON.stringify({
+              error: 'version_conflict',
+              record: completedParent,
+            }), {
+              status: 409,
+              headers: { 'Yunle-Todo-Subject': 'user-1' },
+            })
+          }
+          if (body.id === childId && mode === 'mutation_reused') {
+            const otherClientChild = {
+              id: childId,
+              kind: 'task',
+              version: 1,
+              value: {
+                ...(body.value as Record<string, unknown>),
+                checklistItems: [
+                  { id: 'ios-rand', displayName: 's', isChecked: false },
+                ],
+              },
+              updatedAt: '2027-01-01T01:00:02.000Z',
+              deletedAt: null,
+            }
+            syncRecords = [completedParent, otherClientChild]
+            return new Response(JSON.stringify({
+              error: 'mutation_reused',
+              message: 'mutation reused',
+            }), {
+              status: 409,
+              headers: { 'Yunle-Todo-Subject': 'user-1' },
+            })
+          }
+          const saved = {
+            id: body.id,
+            kind: body.kind,
+            version: Number(body.version) + 1,
+            value: body.value,
+            updatedAt: '2027-01-01T01:00:01.000Z',
+            deletedAt: null,
+          }
+          syncRecords = syncRecords.filter(r => r.id !== saved.id).concat(saved)
+          return new Response(JSON.stringify({ record: saved }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        }
+        return new Response('{}', { status: 404 })
+      },
+    })
+
+    // 1) Concurrent done hitting 409 already-completed parent recovers successor without bumping parent version
+    const concurrent = await client.updatePersonalTask(parentId, { status: 'completed' }, {
+      todayKey: '2027-01-01',
+    })
+    expect(concurrent.record.version).toBe(2)
+    expect(concurrent.nextOccurrence?.id).toBe(childId)
+    expect(concurrent.nextOccurrenceCreated).toBe(true)
+    expect(mutatedIds).toEqual([parentId, childId])
+
+    // 2) mutation_reused on child POST reconciles via /sync and returns the other client's active child with created=false
+    mode = 'mutation_reused'
+    syncRecords = [completedParent]
+    mutatedIds.length = 0
+    const reconciled = await client.updatePersonalTask(parentId, { status: 'completed' }, {
+      todayKey: '2027-01-01',
+    })
+    expect(reconciled.nextOccurrence?.id).toBe(childId)
+    expect(reconciled.nextOccurrenceCreated).toBe(false)
+
+    // 3) Additive edit (done --note-append) on already-completed parent must NOT spawn another recurring series
+    mode = 'edited_after_completion'
+    syncRecords = [
+      {
+        ...completedParent,
+        version: 3,
+        value: {
+          ...completedParent.value,
+          dueDateTime: { dateTime: '2027-01-07T00:00:00.0000000', timeZone: 'UTC' },
+        },
+        updatedAt: '2027-01-01T02:00:00.000Z',
+      },
+    ]
+    mutatedIds.length = 0
+    const noDup = await client.updatePersonalTask(parentId, {
+      status: 'completed',
+      noteAppend: '补写总结',
+    }, {
+      todayKey: '2027-01-01',
+    })
+    expect(noDup.nextOccurrence).toBeUndefined()
+    expect(mutatedIds).toEqual([parentId])
+  })
+
+  it('uses PersonalSyncCacheStore for incremental /sync snapshots and avoids /export downloads', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ylf-todo-cache-'))
+    try {
+      const cache = new PersonalSyncCacheStore({
+        filePath: join(dir, 'cache.json'),
+      })
+      const profileKey = buildProfileKey('https://auth.yunle.fun', 'https://todo-api.yunle.fun', 'todo-cli')
+      const requestedUrls: string[] = []
+      const task1Id = '11111111-1111-4111-8111-000000000001'
+      const task2Id = '11111111-1111-4111-8111-000000000002'
+
+      const client = new YunleTodoClient({
+        apiOrigin: 'https://todo-api.yunle.fun',
+        getSession: async () => makeSession('at-1', 'user-1'),
+        personalSyncCache: cache,
+        profileKey,
+        fetchImpl: async (url) => {
+          const u = String(url)
+          requestedUrls.push(u)
+          if (u.includes('cursor=0')) {
+            return new Response(JSON.stringify({
+              records: [
+                {
+                  id: task1Id,
+                  kind: 'task',
+                  version: 1,
+                  value: { title: '任务一', status: 'notStarted' },
+                  updatedAt: '2026-12-28T00:00:00.000Z',
+                  deletedAt: null,
+                },
+              ],
+              cursor: '5',
+              hasMore: false,
+            }), {
+              status: 200,
+              headers: { 'Yunle-Todo-Subject': 'user-1' },
+            })
+          }
+          if (u.includes('cursor=5')) {
+            return new Response(JSON.stringify({
+              records: [
+                {
+                  id: task2Id,
+                  kind: 'task',
+                  version: 1,
+                  value: { title: '新增任务二', status: 'notStarted' },
+                  updatedAt: '2026-12-28T01:00:00.000Z',
+                  deletedAt: null,
+                },
+              ],
+              cursor: '6',
+              hasMore: false,
+            }), {
+              status: 200,
+              headers: { 'Yunle-Todo-Subject': 'user-1' },
+            })
+          }
+          return new Response(JSON.stringify({
+            records: [],
+            cursor: '6',
+            hasMore: false,
+          }), {
+            status: 200,
+            headers: { 'Yunle-Todo-Subject': 'user-1' },
+          })
+        },
+      })
+
+      // Cold snapshot pulls cursor=0 -> stores cursor=5
+      const snap1 = await client.getPersonalSnapshot()
+      expect(snap1.snapshot.tasks.map(t => t.id)).toEqual([task1Id])
+      expect(requestedUrls[0]).toContain('/v1/todos/sync?cursor=0')
+
+      // Warm snapshot pulls cursor=5 -> merges task2 and advances cursor=6
+      const snap2 = await client.getPersonalSnapshot()
+      expect(snap2.snapshot.tasks.map(t => t.id).sort()).toEqual([task1Id, task2Id])
+      expect(requestedUrls[1]).toContain('/v1/todos/sync?cursor=5')
+
+      // Steady-state snapshot pulls cursor=6 -> 0 records returned
+      const snap3 = await client.getPersonalSnapshot()
+      expect(snap3.snapshot.tasks.length).toBe(2)
+      expect(requestedUrls[2]).toContain('/v1/todos/sync?cursor=6')
+      expect(requestedUrls.some(u => u.includes('/v1/todos/export'))).toBe(false)
+    }
+    finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

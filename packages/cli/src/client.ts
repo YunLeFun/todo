@@ -1,3 +1,4 @@
+import type { PersonalSyncCacheStore } from './storage.js'
 import type {
   CreatedSharedInvite,
   PersonalListGroupRef,
@@ -28,6 +29,18 @@ import type {
   TodoStreamEvent,
 } from './types.js'
 import { createHash, randomUUID } from 'node:crypto'
+import {
+  computeNextOccurrence,
+  deterministicChecklistStepId,
+  deterministicChildMutationId,
+  deterministicNextTaskId,
+  extractDateKey,
+  formatLocalTimestampWithOffset,
+  isReminderActive,
+  parseDueDateInput,
+  parseReminderDate,
+  shiftReminderDateTime,
+} from './schedule.js'
 import { atomicWriteBinaryFile } from './storage.js'
 import { YunleTodoError } from './types.js'
 import {
@@ -38,6 +51,7 @@ import {
   assertSharedTaskPayloadLimit,
   assertUuid,
   deterministicUuid,
+  formatLocalDateKey,
   isValidUuid,
   MAX_ATTACHMENT_DOWNLOAD_BYTES,
   mergeLinkedResources,
@@ -57,6 +71,8 @@ export interface YunleTodoClientOptions {
   getSession: (opts?: { forceRefresh?: boolean, staleAccessToken?: string }) => Promise<StoredSession>
   fetchImpl?: typeof fetch
   expectedUid?: string
+  personalSyncCache?: PersonalSyncCacheStore
+  profileKey?: string
 }
 
 interface ResolvedTaskUpdate {
@@ -85,6 +101,10 @@ function isAdditiveOnlySpec(spec: SafeTaskUpdateSpec): boolean {
     return false
   if (spec.dueDateTime !== undefined)
     return false
+  if (spec.reminderDateTime !== undefined)
+    return false
+  if (spec.recurrence !== undefined)
+    return false
   if (spec.importance !== undefined)
     return false
   if (spec.assignUid !== undefined)
@@ -96,14 +116,24 @@ function isAdditiveOnlySpec(spec: SafeTaskUpdateSpec): boolean {
   return true
 }
 
-function applyUpdateSpec(base: SharedTaskValue, spec: SafeTaskUpdateSpec): ResolvedTaskUpdate {
+function assertSharedTaskUpdateSpecSupported(spec: SafeTaskUpdateSpec): void {
   if (spec.targetListId !== undefined)
     throw new YunleTodoError(400, 'unsupported_for_shared', '共享待办暂不支持跨清单移动')
   if (spec.myDayDate !== undefined)
     throw new YunleTodoError(400, 'invalid_args', '共享待办不支持「我的一天」字段')
+  if (spec.reminderDateTime !== undefined || spec.recurrence !== undefined) {
+    throw new YunleTodoError(
+      400,
+      'unsupported_shared_feature',
+      '共享清单待办不支持提醒或重复规则字段',
+    )
+  }
+}
+
+function applyUpdateSpec(base: SharedTaskValue, spec: SafeTaskUpdateSpec): ResolvedTaskUpdate {
+  assertSharedTaskUpdateSpecSupported(spec)
   if (spec.noteAppend !== undefined && spec.noteReplace !== undefined)
     throw new YunleTodoError(400, 'invalid_args', 'noteAppend 与 noteReplace 不能同时指定')
-
   const next: SharedTaskValue = {
     ...base,
     ...(base.body
@@ -421,6 +451,7 @@ function applyPersonalUpdateSpec(
   base: PersonalTaskValue,
   spec: SafeTaskUpdateSpec,
   nowIso = new Date().toISOString(),
+  nowDate = new Date(),
 ): { resolved: ResolvedPersonalTaskUpdate, changedFields: number } {
   if (spec.assignUid !== undefined)
     throw new YunleTodoError(400, 'invalid_args', '个人待办不支持负责人字段')
@@ -437,8 +468,15 @@ function applyPersonalUpdateSpec(
   if (spec.status !== undefined) {
     next.status = spec.status
     if (spec.status === 'completed') {
-      if (!next.completedDateTime?.dateTime)
-        next.completedDateTime = { dateTime: nowIso, timeZone: 'UTC' }
+      if (!next.completedDateTime?.dateTime) {
+        const hasRecurrence = Boolean(spec.recurrence ?? next.recurrence)
+        const hasDueDate = Boolean(spec.dueDateTime !== undefined
+          ? spec.dueDateTime
+          : next.dueDateTime?.dateTime)
+        next.completedDateTime = (hasRecurrence && !hasDueDate)
+          ? formatLocalTimestampWithOffset(nowDate)
+          : { dateTime: nowIso, timeZone: 'UTC' }
+      }
     }
     else {
       delete next.completedDateTime
@@ -476,6 +514,24 @@ function applyPersonalUpdateSpec(
       delete next.dueDateTime
     else
       next.dueDateTime = { ...spec.dueDateTime }
+    changedFields += 1
+  }
+  if (spec.reminderDateTime !== undefined) {
+    if (spec.reminderDateTime === null) {
+      delete next.isReminderOn
+      delete next.reminderDateTime
+    }
+    else {
+      next.isReminderOn = true
+      next.reminderDateTime = { ...spec.reminderDateTime }
+    }
+    changedFields += 1
+  }
+  if (spec.recurrence !== undefined) {
+    if (spec.recurrence === null)
+      delete next.recurrence
+    else
+      next.recurrence = JSON.parse(JSON.stringify(spec.recurrence)) as typeof next.recurrence
     changedFields += 1
   }
 
@@ -590,6 +646,7 @@ function reapplyPersonalSafeAdditiveOnLatest(
   latest: PersonalTaskValue,
   resolved: ResolvedPersonalTaskUpdate,
   nowIso = new Date().toISOString(),
+  nowDate = new Date(),
 ): PersonalTaskValue {
   const merged = clonePersonalTaskValue(latest)
 
@@ -603,8 +660,11 @@ function reapplyPersonalSafeAdditiveOnLatest(
     }
     merged.status = resolved.statusTarget
     if (resolved.statusTarget === 'completed') {
-      if (!merged.completedDateTime?.dateTime)
-        merged.completedDateTime = { dateTime: nowIso, timeZone: 'UTC' }
+      if (!merged.completedDateTime?.dateTime) {
+        merged.completedDateTime = (Boolean(merged.recurrence) && !merged.dueDateTime?.dateTime)
+          ? formatLocalTimestampWithOffset(nowDate)
+          : { dateTime: nowIso, timeZone: 'UTC' }
+      }
     }
     else {
       delete merged.completedDateTime
@@ -822,12 +882,16 @@ export class YunleTodoClient {
   private readonly getSession: YunleTodoClientOptions['getSession']
   private readonly fetchImpl: typeof fetch
   private readonly expectedUid?: string
+  private readonly personalSyncCache?: PersonalSyncCacheStore
+  private readonly profileKey?: string
 
   constructor(options: YunleTodoClientOptions) {
     this.apiOrigin = normalizeOrigin(options.apiOrigin, 'apiOrigin')
     this.getSession = options.getSession
     this.fetchImpl = options.fetchImpl ?? fetch
     this.expectedUid = options.expectedUid
+    this.personalSyncCache = options.personalSyncCache
+    this.profileKey = options.profileKey
   }
 
   private assertSessionMatchesBoundary(session: StoredSession, context: string): void {
@@ -841,9 +905,15 @@ export class YunleTodoClient {
   private async request(
     path: string,
     init: { method: string, body?: string, headers?: Record<string, string> },
+    options: { pinnedUid?: string } = {},
   ): Promise<{ response: Response, session: StoredSession }> {
+    const assertPinned = (uid: string, stage: string) => {
+      if (options.pinnedUid && uid !== options.pinnedUid)
+        throw new YunleTodoError(409, 'subject_mismatch', `${stage}账号 (${uid}) 与原任务所属账号 (${options.pinnedUid}) 不一致`)
+    }
     let session = await this.getSession()
     this.assertSessionMatchesBoundary(session, '当前登录')
+    assertPinned(session.uid, '当前登录')
 
     const send = async (accessToken: string) => {
       return this.fetchImpl(`${this.apiOrigin}${path}`, {
@@ -864,12 +934,15 @@ export class YunleTodoClient {
       const stale = session.accessToken
       session = await this.getSession({ forceRefresh: true, staleAccessToken: stale })
       this.assertSessionMatchesBoundary(session, '刷新后')
+      assertPinned(session.uid, '刷新后')
       response = await send(session.accessToken)
     }
 
     const headerUid = response.headers.get('Yunle-Todo-Subject')?.trim()
     if (headerUid && headerUid !== session.uid)
       throw new YunleTodoError(409, 'subject_mismatch', `服务端返回主体 (${headerUid}) 与当前会话 (${session.uid}) 不一致`)
+    if (headerUid)
+      assertPinned(headerUid, '服务端返回')
 
     return { response, session }
   }
@@ -966,6 +1039,7 @@ export class YunleTodoClient {
     spec: SafeTaskUpdateSpec,
     options: { baseSnapshot?: SharedListSnapshot } = {},
   ): Promise<SharedTaskMutationResult> {
+    assertSharedTaskUpdateSpecSupported(spec)
     let snapshot = options.baseSnapshot
     if (!snapshot) {
       const snapResult = await this.getSharedListSnapshot(listId)
@@ -1159,7 +1233,78 @@ export class YunleTodoClient {
     return { ...result, deletedTask: target }
   }
 
+  private async syncPersonalRecordMapIncremental(
+    pinnedUid?: string,
+  ): Promise<{ recordMap: Map<string, PersonalRecord>, uid: string }> {
+    const cache = this.personalSyncCache
+    const profileKey = this.profileKey
+    const session = await this.getSession()
+    this.assertSessionMatchesBoundary(session, '当前登录')
+    if (pinnedUid && session.uid !== pinnedUid)
+      throw new YunleTodoError(409, 'subject_mismatch', `当前登录账号 (${session.uid}) 与原任务所属账号 (${pinnedUid}) 不一致`)
+
+    const cached = (cache && profileKey)
+      ? await cache.get(profileKey, session.uid, this.apiOrigin)
+      : null
+    const recordMap = new Map<string, PersonalRecord>()
+    if (cached) {
+      for (const [key, rec] of Object.entries(cached.records))
+        recordMap.set(key.toLowerCase(), rec)
+    }
+
+    let cursor = cached?.cursor ?? '0'
+    let uid = session.uid
+    let deltaCount = 0
+    while (true) {
+      const syncResp = await this.request(
+        `/v1/todos/sync?cursor=${encodeURIComponent(cursor)}&limit=100`,
+        { method: 'GET' },
+        { pinnedUid: pinnedUid ?? session.uid },
+      )
+      if (!syncResp.response.ok)
+        throw await this.parseError(syncResp.response)
+      uid = syncResp.session.uid
+      const page = await syncResp.response.json() as SyncPageResponse
+      for (const rec of page.records) {
+        recordMap.set(rec.id.toLowerCase(), rec)
+        deltaCount += 1
+      }
+      if (!page.hasMore) {
+        cursor = page.cursor
+        break
+      }
+      if (page.cursor === cursor)
+        break
+      cursor = page.cursor
+    }
+
+    if (cache && profileKey && (!cached || deltaCount > 0 || cursor !== cached.cursor)) {
+      const recordsObj: Record<string, PersonalRecord> = {}
+      for (const [key, rec] of recordMap)
+        recordsObj[key] = rec
+      await cache.set(profileKey, {
+        uid,
+        apiOrigin: this.apiOrigin,
+        cursor,
+        records: recordsObj,
+        updatedAt: new Date().toISOString(),
+      })
+    }
+
+    return { recordMap, uid }
+  }
+
   async getPersonalSnapshot(): Promise<{ snapshot: PersonalSnapshot, uid: string }> {
+    if (this.personalSyncCache && this.profileKey) {
+      const { recordMap, uid } = await this.syncPersonalRecordMapIncremental()
+      return {
+        snapshot: buildPersonalSnapshotFromRecords([
+          ...recordMap.values(),
+        ]),
+        uid,
+      }
+    }
+
     const { response, session } = await this.request('/v1/todos/export', { method: 'GET' })
     if (response.ok) {
       const data = await response.json() as { records: PersonalRecord[] }
@@ -1198,7 +1343,45 @@ export class YunleTodoClient {
     }
   }
 
-  async mutatePersonalRecord(input: PersonalMutationInput): Promise<PersonalMutationResult> {
+  private async getPersonalRecordMapIncludingDeleted(
+    pinnedUid: string,
+  ): Promise<Map<string, PersonalTaskRecord>> {
+    if (this.personalSyncCache && this.profileKey) {
+      const { recordMap } = await this.syncPersonalRecordMapIncremental(pinnedUid)
+      const taskMap = new Map<string, PersonalTaskRecord>()
+      for (const [key, rec] of recordMap) {
+        if (rec.kind === 'task')
+          taskMap.set(key, rec)
+      }
+      return taskMap
+    }
+
+    const recordMap = new Map<string, PersonalTaskRecord>()
+    let cursor = '0'
+    while (true) {
+      const syncResp = await this.request(
+        `/v1/todos/sync?cursor=${encodeURIComponent(cursor)}&limit=100`,
+        { method: 'GET' },
+        { pinnedUid },
+      )
+      if (!syncResp.response.ok)
+        throw await this.parseError(syncResp.response)
+      const page = await syncResp.response.json() as SyncPageResponse
+      for (const rec of page.records) {
+        if (rec.kind === 'task')
+          recordMap.set(rec.id.toLowerCase(), rec)
+      }
+      if (!page.hasMore)
+        break
+      cursor = page.cursor
+    }
+    return recordMap
+  }
+
+  private async mutatePersonalRecordWithSession(
+    input: PersonalMutationInput,
+    options: { pinnedUid?: string } = {},
+  ): Promise<{ result: PersonalMutationResult, uid: string }> {
     if (input.value !== null) {
       if (input.kind === 'list')
         assertPersonalListPayloadLimit(input.value as PersonalListValue)
@@ -1214,11 +1397,15 @@ export class YunleTodoClient {
     }
     if (input.removeGroup)
       payload.removeGroup = true
-    const { response } = await this.request('/v1/todos/mutations', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
+    const { response, session } = await this.request(
+      '/v1/todos/mutations',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      { pinnedUid: options.pinnedUid },
+    )
     if (!response.ok) {
       const err = await this.parseError(response)
       if (err.status === 409 && err.code === 'list_not_empty' && !err.details?.message) {
@@ -1231,7 +1418,24 @@ export class YunleTodoClient {
       }
       throw err
     }
-    return await response.json() as PersonalMutationResult
+    const parsed = await response.json() as PersonalMutationResult
+    if (this.personalSyncCache && this.profileKey && parsed.record) {
+      await this.personalSyncCache.mergeRecord(
+        this.profileKey,
+        session.uid,
+        this.apiOrigin,
+        parsed.record,
+      )
+    }
+    return {
+      result: parsed,
+      uid: session.uid,
+    }
+  }
+
+  async mutatePersonalRecord(input: PersonalMutationInput): Promise<PersonalMutationResult> {
+    const { result } = await this.mutatePersonalRecordWithSession(input)
+    return result
   }
 
   async createPersonalList(
@@ -1340,50 +1544,354 @@ export class YunleTodoClient {
     return { record: result.record as PersonalTaskRecord }
   }
 
+  private async spawnNextRecurringPersonalTask(input: {
+    parentId: string
+    parentVersion: number
+    completedValue: PersonalTaskValue
+    pinnedUid: string
+    todayKey: string
+    isRecovery: boolean
+    preloadedRecordMap?: Map<string, PersonalTaskRecord>
+  }): Promise<{ record: PersonalTaskRecord, created: boolean } | undefined> {
+    if (!input.completedValue.recurrence)
+      return undefined
+
+    const currentDueKey = extractDateKey(input.completedValue.dueDateTime?.dateTime) ?? null
+    // Read the embedded local completion date prefix directly (offset-qualified on CLI completions)
+    // so undated recurrence anchors match local day while remaining invariant across retry host timezones.
+    const fallbackTodayKey = currentDueKey
+      ?? extractDateKey(input.completedValue.completedDateTime?.dateTime)
+      ?? input.todayKey
+    const nextOcc = computeNextOccurrence(currentDueKey, input.completedValue.recurrence, fallbackTodayKey)
+    if (!nextOcc)
+      return undefined
+
+    const childValue = clonePersonalTaskValue(input.completedValue)
+    if ('categories' in childValue) {
+      if (childValue.tags === undefined && Array.isArray((childValue as Record<string, unknown>).categories)) {
+        const legacyTags = normalizePersonalTags(
+          ((childValue as Record<string, unknown>).categories as unknown[])
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0),
+        )
+        if (legacyTags.length > 0)
+          childValue.tags = legacyTags
+      }
+      delete (childValue as Record<string, unknown>).categories
+    }
+    childValue.status = 'notStarted'
+    delete childValue.completedDateTime
+    delete childValue.myDayDate
+    childValue.dueDateTime = parseDueDateInput(nextOcc.dueDateKey)
+    childValue.recurrence = nextOcc.nextRecurrence
+
+    if (isReminderActive(input.completedValue)) {
+      const shiftedReminder = shiftReminderDateTime(
+        input.completedValue.reminderDateTime,
+        currentDueKey,
+        nextOcc.dueDateKey,
+      )
+      if (shiftedReminder) {
+        childValue.reminderDateTime = shiftedReminder
+        childValue.isReminderOn = true
+      }
+      else {
+        delete childValue.reminderDateTime
+        delete childValue.isReminderOn
+      }
+    }
+    else {
+      delete childValue.reminderDateTime
+      delete childValue.isReminderOn
+    }
+
+    if (Array.isArray(input.completedValue.checklistItems) && input.completedValue.checklistItems.length > 0) {
+      const validSteps = input.completedValue.checklistItems.filter(
+        item => typeof item?.displayName === 'string' && item.displayName.trim().length > 0,
+      )
+      if (validSteps.length > 0) {
+        childValue.checklistItems = validSteps.map((item, idx) => ({
+          id: deterministicChecklistStepId(input.parentId, nextOcc.dueDateKey, idx),
+          displayName: item.displayName.trim(),
+          isChecked: false,
+        }))
+      }
+      else {
+        delete childValue.checklistItems
+      }
+    }
+
+    assertPersonalTaskPayloadLimit(childValue)
+
+    const recordMap = input.preloadedRecordMap
+      ?? await this.getPersonalRecordMapIncludingDeleted(input.pinnedUid)
+    const latestParent = recordMap.get(input.parentId.toLowerCase())
+    if (
+      !latestParent
+      || latestParent.deletedAt !== null
+      || !latestParent.value
+      || latestParent.value.status !== 'completed'
+      || !latestParent.value.recurrence
+      || latestParent.version !== input.parentVersion
+    ) {
+      throw new YunleTodoError(
+        409,
+        'parent_changed',
+        '父待办已在其他端变更或删除，已中止生成下一期重复待办',
+      )
+    }
+
+    const completedAtMs = parseReminderDate(input.completedValue.completedDateTime)?.getTime() ?? Number.NaN
+    let sawDeletedAfterCompletion = false
+
+    for (let attempt = 0; attempt < 64; attempt += 1) {
+      const candidateId = deterministicNextTaskId(input.parentId, nextOcc.dueDateKey, attempt)
+      const existing = recordMap.get(candidateId.toLowerCase())
+      if (existing) {
+        if (existing.deletedAt === null && existing.value !== null)
+          return { record: existing, created: false }
+        const deletedAtMs = existing.deletedAt
+          ? Date.parse(existing.deletedAt)
+          : Number.NaN
+        // Ignore tombstones that predate the current completion so retry can resume the newer attempt.
+        const predatesCompletion = Number.isFinite(completedAtMs)
+          && Number.isFinite(deletedAtMs)
+          && deletedAtMs < completedAtMs
+        if (!predatesCompletion)
+          sawDeletedAfterCompletion = true
+        continue
+      }
+
+      if (input.isRecovery && sawDeletedAfterCompletion)
+        return undefined
+
+      const mutationId = deterministicChildMutationId(input.pinnedUid, input.parentId, nextOcc.dueDateKey, attempt)
+      try {
+        const { result: created } = await this.mutatePersonalRecordWithSession(
+          {
+            mutationId,
+            id: candidateId,
+            kind: 'task',
+            version: 0,
+            value: childValue,
+          },
+          { pinnedUid: input.pinnedUid },
+        )
+        const createdTask = created.record as PersonalTaskRecord
+        if (createdTask.deletedAt === null && createdTask.value !== null)
+          return { record: createdTask, created: true }
+        sawDeletedAfterCompletion = true
+        continue
+      }
+      catch (error) {
+        if (error instanceof YunleTodoError && error.status === 409 && error.code === 'version_conflict') {
+          const serverRecord = (error.details?.record ?? null) as PersonalTaskRecord | null
+          if (serverRecord && serverRecord.deletedAt === null && serverRecord.value !== null)
+            return { record: serverRecord, created: false }
+          if (serverRecord) {
+            sawDeletedAfterCompletion = true
+            continue
+          }
+        }
+        if (error instanceof YunleTodoError && error.status === 409 && error.code === 'mutation_reused') {
+          // Reconcile concurrent child creation with different checklist IDs before failing.
+          const reconciledMap = await this.getPersonalRecordMapIncludingDeleted(input.pinnedUid)
+          const reconciled = reconciledMap.get(candidateId.toLowerCase())
+          if (reconciled) {
+            if (reconciled.deletedAt === null && reconciled.value !== null)
+              return { record: reconciled, created: false }
+            const deletedAtMs = reconciled.deletedAt
+              ? Date.parse(reconciled.deletedAt)
+              : Number.NaN
+            const predatesCompletion = Number.isFinite(completedAtMs)
+              && Number.isFinite(deletedAtMs)
+              && deletedAtMs < completedAtMs
+            if (!predatesCompletion)
+              sawDeletedAfterCompletion = true
+            continue
+          }
+        }
+        throw error
+      }
+    }
+
+    return undefined
+  }
+
   async updatePersonalTask(
     idOrPrefix: string,
     spec: SafeTaskUpdateSpec,
-    options: { baseSnapshot?: PersonalSnapshot, scopedTasks?: PersonalTaskRecord[] } = {},
-  ): Promise<{ record: PersonalTaskRecord }> {
-    const tasks = options.scopedTasks ?? (options.baseSnapshot ?? (await this.getPersonalSnapshot()).snapshot).tasks
+    options: {
+      baseSnapshot?: PersonalSnapshot
+      scopedTasks?: PersonalTaskRecord[]
+      allTasks?: PersonalTaskRecord[]
+      uid?: string
+      todayKey?: string
+    } = {},
+  ): Promise<{ record: PersonalTaskRecord, nextOccurrence?: PersonalTaskRecord, nextOccurrenceCreated?: boolean }> {
+    const fetchedSnapshot = (!options.scopedTasks && !options.baseSnapshot)
+      ? await this.getPersonalSnapshot()
+      : undefined
+    const tasks = options.scopedTasks ?? (options.baseSnapshot ?? fetchedSnapshot!.snapshot).tasks
     const target = findPersonalTaskByIdOrPrefix(tasks, idOrPrefix)
     if (!target.value || target.deletedAt !== null)
       throw new YunleTodoError(409, 'task_deleted', '目标待办已被删除')
 
-    const nowIso = new Date().toISOString()
-    const { resolved, changedFields } = applyPersonalUpdateSpec(target.value, spec, nowIso)
+    const now = new Date()
+    const nowIso = now.toISOString()
+    const todayKey = options.todayKey ?? formatLocalDateKey(now)
+    const initialPinnedUid = options.uid ?? fetchedSnapshot?.uid
+    const { resolved, changedFields } = applyPersonalUpdateSpec(target.value, spec, nowIso, now)
     if (changedFields === 0)
       throw new YunleTodoError(400, 'no_changes', '未指定任何可更新的字段')
 
-    try {
-      const result = await this.mutatePersonalRecord({
-        mutationId: randomUUID(),
-        id: target.id,
-        kind: 'task',
-        version: target.version,
-        value: resolved.value,
-      })
-      return { record: result.record as PersonalTaskRecord }
+    let updatedRecord: PersonalTaskRecord
+    let parentUid: string
+    let preloadedRecordMap: Map<string, PersonalTaskRecord> | undefined
+    const previousStatus = target.value.status
+    let resolvedPreviousStatus = previousStatus
+    let sawConcurrentCompleted = false
+    const isUnchangedCompletedRecovery = previousStatus === 'completed'
+      && spec.status === 'completed'
+      && Boolean(target.value.recurrence)
+      && JSON.stringify(resolved.value) === JSON.stringify(clonePersonalTaskValue(target.value))
+
+    if (isUnchangedCompletedRecovery) {
+      updatedRecord = target
+      const session = await this.getSession()
+      this.assertSessionMatchesBoundary(session, '当前登录')
+      if (initialPinnedUid) {
+        if (session.uid !== initialPinnedUid)
+          throw new YunleTodoError(409, 'subject_mismatch', `当前登录账号 (${session.uid}) 与原任务所属账号 (${initialPinnedUid}) 不一致`)
+        parentUid = initialPinnedUid
+      }
+      else {
+        const verifiedMap = await this.getPersonalRecordMapIncludingDeleted(session.uid)
+        const verifiedParent = verifiedMap.get(target.id.toLowerCase())
+        if (!verifiedParent || verifiedParent.deletedAt !== null || !verifiedParent.value)
+          throw new YunleTodoError(409, 'subject_mismatch', '无法在当前账号下确认该已完成的父待办，已中止恢复')
+        if (verifiedParent.version !== target.version || verifiedParent.value.status !== 'completed')
+          throw new YunleTodoError(409, 'version_conflict', '父待办状态已变更，请刷新后重试')
+        updatedRecord = verifiedParent
+        parentUid = session.uid
+        preloadedRecordMap = verifiedMap
+      }
     }
-    catch (error) {
-      if (!(error instanceof YunleTodoError) || error.status !== 409)
-        throw error
-      if (error.code !== 'version_conflict' || !resolved.isSafeAdditive)
-        throw error
+    else {
+      try {
+        const { result, uid } = await this.mutatePersonalRecordWithSession(
+          {
+            mutationId: randomUUID(),
+            id: target.id,
+            kind: 'task',
+            version: target.version,
+            value: resolved.value,
+          },
+          { pinnedUid: initialPinnedUid },
+        )
+        updatedRecord = result.record as PersonalTaskRecord
+        parentUid = uid
+      }
+      catch (error) {
+        if (!(error instanceof YunleTodoError) || error.status !== 409)
+          throw error
+        if (error.code !== 'version_conflict' || !resolved.isSafeAdditive)
+          throw error
 
-      const serverRecord = (error.details?.record ?? null) as PersonalTaskRecord | null
-      if (!serverRecord || !serverRecord.value || serverRecord.deletedAt !== null)
-        throw new YunleTodoError(409, 'task_deleted', '目标待办已被删除，已中止重试')
+        const serverRecord = (error.details?.record ?? null) as PersonalTaskRecord | null
+        if (!serverRecord || !serverRecord.value || serverRecord.deletedAt !== null)
+          throw new YunleTodoError(409, 'task_deleted', '目标待办已被删除，已中止重试')
 
-      const merged = reapplyPersonalSafeAdditiveOnLatest(serverRecord.value, resolved, nowIso)
-      const result = await this.mutatePersonalRecord({
-        mutationId: randomUUID(),
-        id: target.id,
-        kind: 'task',
-        version: serverRecord.version,
-        value: merged,
-      })
-      return { record: result.record as PersonalTaskRecord }
+        resolvedPreviousStatus = serverRecord.value.status
+        if (previousStatus !== 'completed' && resolvedPreviousStatus === 'completed' && spec.status === 'completed')
+          sawConcurrentCompleted = true
+        const isConcurrentCompletedNoop = resolvedPreviousStatus === 'completed'
+          && spec.status === 'completed'
+          && resolved.noteAppendText === undefined
+          && !(resolved.addedLinks && resolved.addedLinks.length > 0)
+          && !(resolved.addedTags && resolved.addedTags.length > 0)
+          && !(resolved.toggledSteps && resolved.toggledSteps.size > 0)
+          && !(resolved.addedSteps && resolved.addedSteps.length > 0)
+        if (isConcurrentCompletedNoop) {
+          // Concurrent done already completed the parent; recover successor without bumping parent version.
+          updatedRecord = serverRecord
+          if (initialPinnedUid) {
+            parentUid = initialPinnedUid
+          }
+          else {
+            const session = await this.getSession()
+            this.assertSessionMatchesBoundary(session, '当前登录')
+            parentUid = session.uid
+          }
+        }
+        else {
+          const merged = reapplyPersonalSafeAdditiveOnLatest(serverRecord.value, resolved, nowIso, now)
+          const { result, uid } = await this.mutatePersonalRecordWithSession(
+            {
+              mutationId: randomUUID(),
+              id: target.id,
+              kind: 'task',
+              version: serverRecord.version,
+              value: merged,
+            },
+            { pinnedUid: initialPinnedUid },
+          )
+          updatedRecord = result.record as PersonalTaskRecord
+          parentUid = uid
+        }
+      }
+    }
+
+    let spawned: { record: PersonalTaskRecord, created: boolean } | undefined
+    const shouldEnsureSuccessor = updatedRecord.value?.status === 'completed'
+      && Boolean(updatedRecord.value.recurrence)
+      && (resolvedPreviousStatus !== 'completed' || isUnchangedCompletedRecovery || sawConcurrentCompleted)
+    if (shouldEnsureSuccessor && updatedRecord.value) {
+      try {
+        spawned = await this.spawnNextRecurringPersonalTask({
+          parentId: updatedRecord.id,
+          parentVersion: updatedRecord.version,
+          completedValue: updatedRecord.value,
+          pinnedUid: parentUid,
+          todayKey,
+          isRecovery: resolvedPreviousStatus === 'completed',
+          preloadedRecordMap,
+        })
+      }
+      catch (error) {
+        if (error instanceof YunleTodoError) {
+          throw new YunleTodoError(
+            error.status,
+            error.code,
+            `父待办已标记完成 (v${updatedRecord.version})，但生成下一期重复待办失败：${error.message}。修复后可再次执行 ylf-todo done 恢复。`,
+            {
+              ...error.details,
+              parentUpdated: true,
+              parentId: updatedRecord.id,
+              parentVersion: updatedRecord.version,
+            },
+          )
+        }
+        const message = error instanceof Error
+          ? error.message
+          : String(error)
+        throw new YunleTodoError(
+          502,
+          'successor_creation_failed',
+          `父待办已标记完成 (v${updatedRecord.version})，但生成下一期重复待办失败：${message}。修复后可再次执行 ylf-todo done 恢复。`,
+          {
+            parentUpdated: true,
+            parentId: updatedRecord.id,
+            parentVersion: updatedRecord.version,
+          },
+        )
+      }
+    }
+
+    return {
+      record: updatedRecord,
+      ...(spawned
+        ? { nextOccurrence: spawned.record, nextOccurrenceCreated: spawned.created }
+        : {}),
     }
   }
 
