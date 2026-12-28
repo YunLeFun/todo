@@ -39,3 +39,14 @@ if (providers.gradleProperty("useLocalYlfUpdater").orNull == "true") {
         }
     }
 }
+
+if (providers.gradleProperty("useLocalYlfSupport").orNull == "true") {
+    val localSupport = file("../../../ylf/packages/android-support")
+    if (localSupport.isDirectory) {
+        includeBuild(localSupport) {
+            dependencySubstitution {
+                substitute(module("fun.yunle:support-ui")).using(project(":support-ui"))
+            }
+        }
+    }
+}
