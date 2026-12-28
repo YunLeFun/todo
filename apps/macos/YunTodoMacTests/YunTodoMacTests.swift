@@ -669,4 +669,82 @@ nonisolated final class YunTodoMacTests: XCTestCase {
         XCTAssertEqual(resolved, matching)
         XCTAssertFalse(presenter.hasActiveAttempt)
     }
+
+    func testMacRowHighlightOpacityHierarchy() {
+        for isDark in [false, true] {
+            let idle = MacRowHighlightStyle.fillOpacity(
+                selected: false,
+                focused: false,
+                hovered: false,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: false
+            )
+            let hovered = MacRowHighlightStyle.fillOpacity(
+                selected: false,
+                focused: false,
+                hovered: true,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: false
+            )
+            let selectedInactive = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: false,
+                hovered: false,
+                isWindowActive: false,
+                isDark: isDark,
+                isHighContrast: false
+            )
+            let selectedUnfocused = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: false,
+                hovered: false,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: false
+            )
+            let selectedFocused = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: true,
+                hovered: false,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: false
+            )
+            let hcInactive = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: false,
+                hovered: false,
+                isWindowActive: false,
+                isDark: isDark,
+                isHighContrast: true
+            )
+            let hcUnfocused = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: false,
+                hovered: false,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: true
+            )
+            let hcFocused = MacRowHighlightStyle.fillOpacity(
+                selected: true,
+                focused: true,
+                hovered: false,
+                isWindowActive: true,
+                isDark: isDark,
+                isHighContrast: true
+            )
+
+            XCTAssertEqual(idle, 0)
+            XCTAssertGreaterThan(hovered, 0)
+            XCTAssertLessThan(hovered, selectedInactive)
+            XCTAssertLessThan(selectedInactive, selectedUnfocused)
+            XCTAssertLessThan(selectedUnfocused, selectedFocused)
+            XCTAssertLessThan(selectedFocused, hcFocused)
+            XCTAssertLessThan(hcInactive, hcUnfocused)
+            XCTAssertLessThan(hcUnfocused, hcFocused)
+        }
+    }
 }

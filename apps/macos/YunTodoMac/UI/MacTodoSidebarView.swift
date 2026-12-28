@@ -20,8 +20,10 @@ struct MacTodoSidebarView: View {
 
     @Environment(\.openSettings) private var openSettings
     @Environment(MacSettingsNavigation.self) private var settingsNavigation: MacSettingsNavigation?
+    @FocusState private var isSidebarFocused: Bool
     @State private var navigationWidth: CGFloat?
     @State private var dropTargetedTaskKey: String? = nil
+    @State private var dropTargetedGroupId: String? = nil
     @State private var copiedLoginLink = false
     @State private var copiedLoginLinkResetTask: Task<Void, Never>?
     @AppStorage("yunle.todo.macos.sharedSectionCollapsed")
@@ -81,15 +83,8 @@ struct MacTodoSidebarView: View {
                 sidebarPersonalRow(
                     filter: .inbox,
                     count: counts.inbox,
-                    badgeTone: .secondary
-                )
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(dropTargetedTaskKey == "inbox" ? TodoColors.accent.opacity(0.16) : .clear)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(dropTargetedTaskKey == "inbox" ? TodoColors.accent.opacity(0.6) : .clear, lineWidth: 1)
+                    badgeTone: .secondary,
+                    isDropTargeted: dropTargetedTaskKey == "inbox"
                 )
                 .dropDestination(for: String.self) { items, _ in
                     handleTaskOrListDrop(items: items, ontoListId: nil, groupOfList: nil)
@@ -150,7 +145,7 @@ struct MacTodoSidebarView: View {
                     .buttonStyle(.borderless)
                     .help("新建清单 (⇧⌘N)")
                 }
-                .padding(.trailing, 8)
+                .padding(.trailing, 14)
             }
 
             if !hasSharedLists {
@@ -158,6 +153,7 @@ struct MacTodoSidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .focused($isSidebarFocused)
         // A non-overlay scrollbar reduces the space available to sidebar rows.
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.containerSize.width
@@ -165,18 +161,20 @@ struct MacTodoSidebarView: View {
             navigationWidth = width > 0 ? width : nil
         }
 
-        VStack(spacing: 0) {
-            VStack(spacing: 12) {
-                accountHeader(authSnapshot: authSnapshot, snapshot: snapshot, guestPendingCount: guestPendingCount)
-                searchField
+        navigation
+            .macTopSafeAreaBar(spacing: 0) {
+                VStack(spacing: 10) {
+                    accountHeader(authSnapshot: authSnapshot, snapshot: snapshot, guestPendingCount: guestPendingCount)
+                        .padding(.leading, 2)
+                        .padding(.trailing, 6)
+                    searchField
+                }
+                .padding(.horizontal, 10)
+                .frame(maxWidth: navigationWidth)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 2)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: navigationWidth)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 6)
-            .padding(.bottom, 8)
-            navigation
-        }
     }
 
     private var searchField: some View {
@@ -204,8 +202,8 @@ struct MacTodoSidebarView: View {
                 .accessibilityLabel("清除搜索")
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 32)
+        .padding(.horizontal, 9)
+        .frame(height: 30)
         .macInputSurface(isFocused: isSearchFocused.wrappedValue)
         .help("在当前视图中搜索待办 (⌘F)")
     }
@@ -217,21 +215,24 @@ struct MacTodoSidebarView: View {
                 if hasSharedLists {
                     if !isSharedSectionCollapsed {
                         ForEach(container.sharedListsStore.lists) { shared in
+                            let isSelected = activeRoute == .shared(shared.id)
                             Label {
                                 HStack {
                                     Text(shared.title)
+                                        .fontWeight(isSelected ? .medium : .regular)
                                         .lineLimit(1)
                                     Spacer()
                                     if shared.activeTaskCount > 0 {
                                         Text("\(shared.activeTaskCount)")
                                             .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(MacRowTint(color: .secondary))
                                     }
                                 }
                             } icon: {
                                 Image(systemName: "person.2.fill")
                                     .foregroundStyle(MacRowTint(color: TodoColors.inboxTeal))
                             }
+                            .modifier(MacSidebarRowHighlight(selected: isSelected, focused: isSidebarFocused))
                             .tag(WorkspaceRoute.shared(shared.id))
                         }
                     }
@@ -297,7 +298,7 @@ struct MacTodoSidebarView: View {
                     .help("新建共享清单")
                 }
             }
-            .padding(.trailing, 8)
+            .padding(.trailing, 14)
         }
     }
 
@@ -343,9 +344,20 @@ struct MacTodoSidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .modifier(MacSidebarRowHighlight(
+            selected: false,
+            focused: false,
+            isDropTargeted: dropTargetedGroupId == bucket.group.id
+        ))
         .draggable("group:\(bucket.group.id)")
         .dropDestination(for: String.self) { items, _ in
             handleDrop(items: items, ontoGroup: bucket, allBuckets: allBuckets)
+        } isTargeted: { targeted in
+            if targeted {
+                dropTargetedGroupId = bucket.group.id
+            } else if dropTargetedGroupId == bucket.group.id {
+                dropTargetedGroupId = nil
+            }
         }
         .contextMenu {
             Button("在此分组新建清单") {
@@ -397,16 +409,9 @@ struct MacTodoSidebarView: View {
             filter: .customList(list.id),
             titleOverride: list.value.title,
             count: count,
-            badgeTone: .secondary
-        )
-        .padding(.leading, indented ? 10 : 0)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(dropTargetedTaskKey == list.id ? TodoColors.accent.opacity(0.16) : .clear)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(dropTargetedTaskKey == list.id ? TodoColors.accent.opacity(0.6) : .clear, lineWidth: 1)
+            badgeTone: .secondary,
+            indented: indented,
+            isDropTargeted: dropTargetedTaskKey == list.id
         )
         .draggable("list:\(list.id)")
         .dropDestination(for: String.self) { items, _ in
@@ -521,11 +526,15 @@ struct MacTodoSidebarView: View {
         filter: TodoFilter,
         titleOverride: String? = nil,
         count: Int,
-        badgeTone: Color
+        badgeTone: Color,
+        indented: Bool = false,
+        isDropTargeted: Bool = false
     ) -> some View {
+        let isSelected = activeRoute == .personal(filter)
         Label {
             HStack {
                 Text(titleOverride ?? filter.displayTitle(lists: container.repository.snapshot.lists))
+                    .fontWeight(isSelected ? .medium : .regular)
                     .lineLimit(1)
                 Spacer()
                 if count > 0 {
@@ -538,6 +547,12 @@ struct MacTodoSidebarView: View {
             Image(systemName: filter.symbolName)
                 .foregroundStyle(MacRowTint(color: MacTodoFilterHelper.tint(for: filter)))
         }
+        .padding(.leading, indented ? 12 : 0)
+        .modifier(MacSidebarRowHighlight(
+            selected: isSelected,
+            focused: isSidebarFocused,
+            isDropTargeted: isDropTargeted
+        ))
         .tag(WorkspaceRoute.personal(filter))
     }
 
@@ -554,7 +569,7 @@ struct MacTodoSidebarView: View {
                         displayName: authSnapshot.displayName,
                         uid: uid,
                         avatarUrl: authSnapshot.avatarUrl,
-                        size: 36
+                        size: 34
                     )
                     .id(uid)
                     .accessibilityHidden(true)

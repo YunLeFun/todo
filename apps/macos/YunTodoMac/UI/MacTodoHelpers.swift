@@ -16,11 +16,15 @@ struct MacRowTint: ShapeStyle {
 }
 
 // Keep native list selection, keyboard navigation and accessibility. Only replace
-// the table's emphasized fill so task metadata can retain its semantic colors.
-private struct MacTaskTableStyle: NSViewRepresentable {
+// the table's emphasized fill so task and sidebar metadata retain semantic colors.
+private struct MacPlainTableSelectionStyle: NSViewRepresentable {
     final class Marker: NSView {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            apply()
+        }
+
+        func apply() {
             guard window != nil else { return }
             var ancestor = superview
             while let view = ancestor {
@@ -36,7 +40,35 @@ private struct MacTaskTableStyle: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> Marker { Marker() }
-    func updateNSView(_ nsView: Marker, context: Context) {}
+    func updateNSView(_ nsView: Marker, context: Context) {
+        nsView.apply()
+    }
+}
+
+nonisolated enum MacRowHighlightStyle {
+    static func fillOpacity(
+        selected: Bool,
+        focused: Bool,
+        hovered: Bool,
+        isWindowActive: Bool = true,
+        isDark: Bool,
+        isHighContrast: Bool
+    ) -> Double {
+        guard selected else {
+            return hovered ? (isDark ? 0.06 : 0.035) : 0
+        }
+        if isHighContrast {
+            if !isWindowActive { return 0.14 }
+            return focused ? 0.24 : 0.18
+        }
+        if !isWindowActive {
+            return isDark ? 0.085 : 0.05
+        }
+        if focused {
+            return isDark ? 0.15 : 0.095
+        }
+        return isDark ? 0.115 : 0.07
+    }
 }
 
 extension View {
@@ -53,23 +85,95 @@ struct MacTaskRowHighlight: ViewModifier {
     @State private var hovered = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.controlActiveState) private var controlActiveState
 
     private var opacity: Double {
-        let dark = scheme == .dark
-        guard selected else { return hovered ? (dark ? 0.06 : 0.035) : 0 }
-        if contrast == .increased { return focused ? 0.24 : 0.18 }
-        if focused { return dark ? 0.16 : 0.10 }
-        return dark ? 0.12 : 0.07
+        MacRowHighlightStyle.fillOpacity(
+            selected: selected,
+            focused: focused,
+            hovered: hovered,
+            isWindowActive: controlActiveState != .inactive,
+            isDark: scheme == .dark,
+            isHighContrast: contrast == .increased
+        )
     }
 
     func body(content: Content) -> some View {
         content
-            .background(MacTaskTableStyle().allowsHitTesting(false))
+            .background(MacPlainTableSelectionStyle().allowsHitTesting(false))
             .onHover { hovered = $0 }
             .listRowSeparator(.hidden)
             .listRowBackground(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.primary.opacity(opacity))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 1.5)
+            )
+    }
+}
+
+struct MacSidebarRowHighlight: ViewModifier {
+    let selected: Bool
+    let focused: Bool
+    var isDropTargeted: Bool = false
+    @State private var hovered = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.controlActiveState) private var controlActiveState
+
+    private var cornerRadius: CGFloat {
+        if #available(macOS 26, *) {
+            return 10
+        }
+        return 8
+    }
+
+    private var opacity: Double {
+        MacRowHighlightStyle.fillOpacity(
+            selected: selected,
+            focused: focused,
+            hovered: hovered,
+            isWindowActive: controlActiveState != .inactive,
+            isDark: scheme == .dark,
+            isHighContrast: contrast == .increased
+        )
+    }
+
+    private var fillColor: Color {
+        if isDropTargeted {
+            return TodoColors.accent.opacity(scheme == .dark ? 0.22 : 0.14)
+        }
+        return Color.primary.opacity(opacity)
+    }
+
+    private var borderColor: Color {
+        if isDropTargeted {
+            return TodoColors.accent.opacity(0.6)
+        }
+        if selected && contrast == .increased {
+            return Color.primary.opacity(0.24)
+        }
+        return .clear
+    }
+
+    private var borderWidth: CGFloat {
+        if isDropTargeted { return 1 }
+        if selected && contrast == .increased { return 0.5 }
+        return 0
+    }
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(MacPlainTableSelectionStyle().allowsHitTesting(false))
+            .onHover { hovered = $0 }
+            .listRowSeparator(.hidden)
+            .listRowBackground(
+                shape
+                    .fill(fillColor)
+                    .overlay {
+                        shape.strokeBorder(borderColor, lineWidth: borderWidth)
+                    }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 1.5)
             )
@@ -125,6 +229,26 @@ struct MacGlassSurfaceModifier: ViewModifier {
     }
 }
 
+struct MacTopSafeAreaBarModifier<BarContent: View>: ViewModifier {
+    let spacing: CGFloat
+    @ViewBuilder let barContent: () -> BarContent
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            content
+                .scrollEdgeEffectStyle(.soft, for: .top)
+                .safeAreaBar(edge: .top, spacing: spacing) {
+                    barContent()
+                }
+        } else {
+            VStack(spacing: spacing) {
+                barContent()
+                content
+            }
+        }
+    }
+}
+
 struct MacBottomSafeAreaBarModifier<BarContent: View>: ViewModifier {
     @ViewBuilder let barContent: () -> BarContent
 
@@ -144,9 +268,115 @@ struct MacBottomSafeAreaBarModifier<BarContent: View>: ViewModifier {
     }
 }
 
+struct MacGlassButtonGroup<Content: View>: View {
+    let spacing: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    init(spacing: CGFloat = 10, @ViewBuilder content: @escaping () -> Content) {
+        self.spacing = spacing
+        self.content = content
+    }
+
+    var body: some View {
+        if #available(macOS 26, *) {
+            GlassEffectContainer(spacing: spacing) {
+                HStack(spacing: spacing) {
+                    content()
+                }
+            }
+        } else {
+            HStack(spacing: spacing) {
+                content()
+            }
+        }
+    }
+}
+
+struct MacSheetCardSurfaceModifier: ViewModifier {
+    let minimumCornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            let shape = ConcentricRectangle(
+                corners: .concentric(minimum: .fixed(minimumCornerRadius)),
+                isUniform: true
+            )
+            content
+                .background(Color.primary.opacity(0.045), in: shape)
+                .overlay {
+                    shape
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+        } else {
+            let shape = RoundedRectangle(cornerRadius: minimumCornerRadius, style: .continuous)
+            content
+                .background(Color.primary.opacity(0.045), in: shape)
+                .overlay {
+                    shape
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+        }
+    }
+}
+
+struct MacSheetInputSurfaceModifier: ViewModifier {
+    let isFocused: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    private var fillColor: Color {
+        Color(nsColor: .textBackgroundColor).opacity(scheme == .dark ? 0.38 : 0.72)
+    }
+
+    private var borderColor: Color {
+        isFocused
+            ? Color.accentColor.opacity(0.75)
+            : Color.primary.opacity(scheme == .dark ? 0.16 : 0.10)
+    }
+
+    private var borderWidth: CGFloat {
+        isFocused ? 2 : 1
+    }
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            let shape = Capsule(style: .continuous)
+            content
+                .background(fillColor, in: shape)
+                .overlay {
+                    shape
+                        .strokeBorder(borderColor, lineWidth: borderWidth)
+                        .allowsHitTesting(false)
+                }
+        } else {
+            let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+            content
+                .background(fillColor, in: shape)
+                .overlay {
+                    shape
+                        .strokeBorder(borderColor, lineWidth: borderWidth)
+                        .allowsHitTesting(false)
+                }
+        }
+    }
+}
+
 extension View {
     func macGlassSurface(cornerRadius: CGFloat = 12) -> some View {
         modifier(MacGlassSurfaceModifier(cornerRadius: cornerRadius))
+    }
+
+    func macSheetCardSurface(minimumCornerRadius: CGFloat = 12) -> some View {
+        modifier(MacSheetCardSurfaceModifier(minimumCornerRadius: minimumCornerRadius))
+    }
+
+    func macSheetInputSurface(isFocused: Bool) -> some View {
+        modifier(MacSheetInputSurfaceModifier(isFocused: isFocused))
+    }
+
+    func macTopSafeAreaBar<BarContent: View>(spacing: CGFloat = 0, @ViewBuilder content: @escaping () -> BarContent) -> some View {
+        modifier(MacTopSafeAreaBarModifier(spacing: spacing, barContent: content))
     }
 
     func macBottomSafeAreaBar<BarContent: View>(@ViewBuilder content: @escaping () -> BarContent) -> some View {

@@ -159,16 +159,23 @@ struct MacCreateSharedListSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
-                    .disabled(isSubmitting)
-                Button(submitButtonTitle) {
-                    Task { await submit(tasks: projection.included) }
+                MacGlassButtonGroup(spacing: 10) {
+                    Button("取消") { dismiss() }
+                        .macGlassButtonStyle()
+                        .controlSize(.large)
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(isSubmitting)
+                    Button(submitButtonTitle) {
+                        Task { await submit(tasks: projection.included) }
+                    }
+                    .macGlassProminentButtonStyle()
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(
+                        isSubmitting
+                            || (title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && retryPlan?.listCreated != true)
+                    )
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(
-                    isSubmitting
-                        || (title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && retryPlan?.listCreated != true)
-                )
             }
         }
         .padding(20)
@@ -299,9 +306,16 @@ struct MacJoinSharedListSheet: View {
 
     @State private var rawInput: String
     @State private var preview: SharedInvitePreview?
+    @State private var previewForToken: String?
+    @State private var previewForUid: String?
+    @State private var previewForSessionId: String?
+    @State private var previewRequestSeq: Int = 0
+    @State private var skipNextDebounce: Bool = false
+    @State private var preservedErrorInput: String?
     @State private var isLoadingPreview: Bool = false
     @State private var isJoining: Bool = false
     @State private var errorMessage: String?
+    @FocusState private var isInputFocused: Bool
 
     init(
         store: SharedListsStore,
@@ -315,111 +329,283 @@ struct MacJoinSharedListSheet: View {
     }
 
     var body: some View {
-        let token = SharedInviteTokenParser.extractToken(from: rawInput)
+        let extractedToken = SharedInviteTokenParser.extractToken(from: rawInput)
+        let previewMatchesCurrent = preview != nil
+            && extractedToken != nil
+            && previewForToken == extractedToken
+            && previewForUid == store.activeUid
+            && previewForSessionId == store.activeSessionId
 
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(TodoColors.accent.opacity(0.14))
-                        .frame(width: 40, height: 40)
-                    Image(systemName: "link.badge.plus")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(TodoColors.accent)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("通过链接加入共享清单")
-                        .font(.title3.weight(.semibold))
-                    Text("粘贴伙伴发来的邀请链接或口令，核验后即可协作")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("加入共享清单")
+                    .font(.title3.weight(.semibold))
+                Text("粘贴邀请链接或口令，将自动核验清单详情。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
 
-            Form {
-                TextField("粘贴邀请链接（https://.../join#token=...）或口令", text: $rawInput, axis: .vertical)
-                    .onChange(of: rawInput) { _, _ in
-                        preview = nil
+            HStack(spacing: 8) {
+                Image(systemName: "link")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+
+                TextField("", text: $rawInput, prompt: Text("https://.../join#token=... 或口令"))
+                    .textFieldStyle(.plain)
+                    .focused($isInputFocused)
+                    .disabled(isJoining)
+                    .accessibilityLabel("邀请链接或口令")
+                    .accessibilityIdentifier("mac_join_shared_input")
+                    .onSubmit {
+                        handleSubmit(token: extractedToken, previewMatchesCurrent: previewMatchesCurrent)
+                    }
+
+                if isLoadingPreview {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("正在核验邀请详情")
+                } else if !rawInput.isEmpty {
+                    Button {
+                        rawInput = ""
+                        preservedErrorInput = nil
+                        invalidatePreview()
                         errorMessage = nil
+                        isInputFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
                     }
-
-                HStack {
-                    Button(isLoadingPreview ? "核验中…" : "核验邀请详情") {
-                        Task { await loadPreview(token: token) }
+                    .buttonStyle(.plain)
+                    .disabled(isJoining)
+                    .accessibilityLabel("清除输入")
+                } else {
+                    Button("粘贴") {
+                        pasteFromClipboard()
                     }
-                    .disabled(token == nil || isLoadingPreview || isJoining)
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(TodoColors.accent)
+                    .disabled(isJoining)
+                    .accessibilityIdentifier("mac_join_shared_paste_button")
                 }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .macSheetInputSurface(isFocused: isInputFocused)
 
-                if let preview {
-                    HStack(spacing: 12) {
-                        MacSharedMemberAvatar(
-                            displayName: preview.ownerDisplayName ?? "协作者",
-                            uid: preview.listId,
-                            avatarUrl: preview.ownerAvatarUrl,
-                            size: 38
-                        )
-                        VStack(alignment: .leading, spacing: 3) {
-                            if let owner = preview.ownerDisplayName, !owner.isEmpty {
-                                Text("\(owner) 邀请你加入")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text(preview.listTitle)
-                                .font(.headline.weight(.semibold))
-                            Text("成员 \(preview.memberCount)/\(preview.maxMembers) · \(SharedPresentationFormatter.formatExpiryDetail(preview.expiresAt))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+            if previewMatchesCurrent, let preview {
+                let ownerPrefix: String = {
+                    if let owner = preview.ownerDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !owner.isEmpty
+                    {
+                        return "\(owner) 邀请 · "
                     }
-                    .padding(.vertical, 4)
-                }
+                    return ""
+                }()
 
-                if let errorMessage {
+                HStack(spacing: 10) {
+                    MacSharedMemberAvatar(
+                        displayName: preview.ownerDisplayName ?? "协作者",
+                        uid: preview.listId,
+                        avatarUrl: preview.ownerAvatarUrl,
+                        size: 34
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(preview.listTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Text("\(ownerPrefix)成员 \(preview.memberCount)/\(preview.maxMembers) · \(SharedPresentationFormatter.formatExpiryDetail(preview.expiresAt))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(10)
+                .macSheetCardSurface(minimumCornerRadius: 14)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            if let errorMessage {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(TodoColors.overdueRed)
+                        .accessibilityHidden(true)
                     Text(errorMessage)
                         .font(.caption)
                         .foregroundStyle(TodoColors.overdueRed)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if let token = extractedToken, !isLoadingPreview {
+                        Button("重试") {
+                            Task { await loadPreview(token: token) }
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(TodoColors.accent)
+                    }
                 }
+                .transition(.opacity)
             }
-            .formStyle(.grouped)
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
-                Button(preview?.alreadyMember == true ? "进入清单" : "确认加入") {
-                    Task { await join(token: token) }
+                MacGlassButtonGroup(spacing: 10) {
+                    Button("取消") { dismiss() }
+                        .macGlassButtonStyle()
+                        .controlSize(.large)
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(isJoining)
+                        .accessibilityIdentifier("mac_join_shared_cancel_button")
+                    Button(isJoining ? "加入中…" : (preview?.alreadyMember == true ? "进入清单" : "确认加入")) {
+                        Task { await join(token: extractedToken) }
+                    }
+                    .macGlassProminentButtonStyle()
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!previewMatchesCurrent || extractedToken == nil || isJoining || isLoadingPreview)
+                    .accessibilityIdentifier("mac_join_shared_confirm_button")
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(preview == nil || token == nil || isJoining)
             }
         }
-        .padding(20)
-        .frame(width: 460)
-        .task {
-            if let token, preview == nil {
-                await loadPreview(token: token)
+        .padding(22)
+        .frame(width: 390)
+        .fixedSize(horizontal: false, vertical: true)
+        .animation(.easeInOut(duration: 0.16), value: preview?.listId)
+        .animation(.easeInOut(duration: 0.16), value: errorMessage)
+        .onAppear {
+            if rawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                isInputFocused = true
             }
         }
+        .onChange(of: rawInput) { _, nextValue in
+            if SharedInviteTokenParser.extractToken(from: nextValue) != previewForToken {
+                invalidatePreview()
+            }
+            if preservedErrorInput == nextValue {
+                preservedErrorInput = nil
+            } else {
+                preservedErrorInput = nil
+                errorMessage = nil
+            }
+        }
+        .onChange(of: store.activeUid) { _, _ in
+            invalidatePreview()
+        }
+        .onChange(of: store.activeSessionId) { _, _ in
+            invalidatePreview()
+        }
+        .task(id: extractedToken) {
+            guard let token = extractedToken else { return }
+            if previewMatchesCurrent { return }
+            let shouldSkipDelay = skipNextDebounce
+                || (token == SharedInviteTokenParser.extractToken(from: initialInput))
+            skipNextDebounce = false
+            if !shouldSkipDelay {
+                try? await Task.sleep(for: .milliseconds(220))
+                guard !Task.isCancelled,
+                      SharedInviteTokenParser.extractToken(from: rawInput) == token
+                else { return }
+            }
+            await loadPreview(token: token)
+        }
+    }
+
+    private func pasteFromClipboard() {
+        guard let pasted = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !pasted.isEmpty
+        else {
+            errorMessage = "剪贴板为空"
+            return
+        }
+        skipNextDebounce = true
+        if SharedInviteTokenParser.extractToken(from: pasted) != nil {
+            preservedErrorInput = nil
+            errorMessage = nil
+            rawInput = pasted
+        } else {
+            preservedErrorInput = pasted
+            rawInput = pasted
+            errorMessage = "剪贴板中未识别到有效的邀请链接或口令"
+        }
+    }
+
+    private func handleSubmit(token: String?, previewMatchesCurrent: Bool) {
+        guard !isJoining && !isLoadingPreview else { return }
+        if previewMatchesCurrent, let token {
+            Task { await join(token: token) }
+        } else if let token {
+            Task { await loadPreview(token: token) }
+        } else if !rawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            errorMessage = "未识别到有效的邀请链接或口令"
+        }
+    }
+
+    private func invalidatePreview() {
+        previewRequestSeq += 1
+        preview = nil
+        previewForToken = nil
+        previewForUid = nil
+        previewForSessionId = nil
+        isLoadingPreview = false
     }
 
     private func loadPreview(token: String?) async {
         guard let token else { return }
+        let startUid = store.activeUid
+        let startSessionId = store.activeSessionId
+        previewRequestSeq += 1
+        let reqSeq = previewRequestSeq
         isLoadingPreview = true
-        defer { isLoadingPreview = false }
         errorMessage = nil
+        defer {
+            if previewRequestSeq == reqSeq {
+                isLoadingPreview = false
+            }
+        }
         do {
-            preview = try await store.previewInvite(token: token)
+            let fetched = try await store.previewInvite(token: token)
+            guard !Task.isCancelled,
+                  previewRequestSeq == reqSeq,
+                  SharedInviteTokenParser.extractToken(from: rawInput) == token,
+                  store.activeUid == startUid,
+                  store.activeSessionId == startSessionId
+            else { return }
+            preview = fetched
+            previewForToken = token
+            previewForUid = startUid
+            previewForSessionId = startSessionId
         } catch {
+            guard !Task.isCancelled,
+                  previewRequestSeq == reqSeq,
+                  SharedInviteTokenParser.extractToken(from: rawInput) == token,
+                  store.activeUid == startUid,
+                  store.activeSessionId == startSessionId
+            else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func join(token: String?) async {
-        guard let token else { return }
+        guard let token,
+              let uid = store.activeUid,
+              preview != nil,
+              previewForToken == token,
+              previewForUid == uid,
+              previewForSessionId == store.activeSessionId
+        else { return }
+        let sessionId = store.activeSessionId
         isJoining = true
         defer { isJoining = false }
         errorMessage = nil
         do {
-            let joined = try await store.joinInvite(token: token)
+            let joined = try await store.joinInvite(
+                token: token,
+                expectedUid: uid,
+                expectedSessionId: sessionId
+            )
             onJoined(joined.list.id)
             dismiss()
         } catch {
@@ -510,7 +696,7 @@ struct MacShareManageSheet: View {
                             }
                             .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .macGlassProminentButtonStyle()
                         .tint(TodoColors.accent)
                         .controlSize(.large)
                         .disabled(isBusy || isCreatingInvite)
@@ -556,7 +742,7 @@ struct MacShareManageSheet: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
 
-                                HStack(spacing: 8) {
+                                MacGlassButtonGroup(spacing: 8) {
                                     Button {
                                         copyInvite(latestInviteUrl)
                                     } label: {
@@ -565,7 +751,7 @@ struct MacShareManageSheet: View {
                                             Text(copiedInvite ? "已复制" : "复制链接")
                                         }
                                     }
-                                    .buttonStyle(.bordered)
+                                    .macGlassButtonStyle()
                                     .tint(copiedInvite ? TodoColors.todayGreen : TodoColors.accent)
                                     .controlSize(.small)
 
@@ -579,7 +765,7 @@ struct MacShareManageSheet: View {
                                             Text("分享")
                                         }
                                     }
-                                    .buttonStyle(.borderedProminent)
+                                    .macGlassProminentButtonStyle()
                                     .tint(TodoColors.accent)
                                     .controlSize(.small)
                                 }
@@ -746,7 +932,8 @@ struct MacShareManageSheet: View {
             HStack {
                 Spacer()
                 Button("完成") { dismiss() }
-                    .buttonStyle(.borderedProminent)
+                    .macGlassProminentButtonStyle()
+                    .controlSize(.large)
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -845,18 +1032,21 @@ struct MacShareManageSheet: View {
                             .onSubmit {
                                 Task { await renameList() }
                             }
-                        Button("保存") {
-                            Task { await renameList() }
+                        MacGlassButtonGroup(spacing: 6) {
+                            Button("保存") {
+                                Task { await renameList() }
+                            }
+                            .macGlassProminentButtonStyle()
+                            .controlSize(.small)
+                            .disabled(isBusy || renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("取消") {
+                                renameText = snapshot.list.title
+                                isEditingTitle = false
+                                isRenameFieldFocused = false
+                            }
+                            .macGlassButtonStyle()
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(isBusy || renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        Button("取消") {
-                            renameText = snapshot.list.title
-                            isEditingTitle = false
-                            isRenameFieldFocused = false
-                        }
-                        .controlSize(.small)
                     }
                 } else {
                     HStack(spacing: 6) {
@@ -1155,7 +1345,7 @@ struct MacSharedGroupTagsSheet: View {
                         Button(isSavingGroupTags ? "保存中…" : "保存分组顺序") {
                             Task { await saveGroupTags() }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .macGlassProminentButtonStyle()
                         .disabled(isSavingGroupTags || isRenamingTag)
                     }
                 }
@@ -1194,6 +1384,8 @@ struct MacSharedGroupTagsSheet: View {
             HStack {
                 Spacer()
                 Button("关闭") { dismiss() }
+                    .macGlassButtonStyle()
+                    .controlSize(.large)
                     .keyboardShortcut(.cancelAction)
             }
         }
@@ -1315,7 +1507,7 @@ struct MacSharedHelpSheet: View {
                 )
             }
             .padding(12)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+            .macSheetCardSurface(minimumCornerRadius: 12)
 
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1327,7 +1519,7 @@ struct MacSharedHelpSheet: View {
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                .macSheetCardSurface(minimumCornerRadius: 12)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Label("隐私数据隔离", systemImage: "lock.shield")
@@ -1338,13 +1530,14 @@ struct MacSharedHelpSheet: View {
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                .macSheetCardSurface(minimumCornerRadius: 12)
             }
 
             HStack {
                 Spacer()
                 Button("知道了") { dismiss() }
-                    .buttonStyle(.borderedProminent)
+                    .macGlassProminentButtonStyle()
+                    .controlSize(.large)
                     .keyboardShortcut(.defaultAction)
             }
         }
