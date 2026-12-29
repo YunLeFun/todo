@@ -1183,6 +1183,16 @@ public sealed class TodoRepository : IAsyncDisposable
         }, cancellationToken);
     }
 
+    public async Task<TodoTaskItem?> GetTaskAsync(string taskId, CancellationToken cancellationToken = default)
+    {
+        var (store, _, generation, _) = SnapshotPartitionState();
+        var record = await store.GetRecordAsync(taskId, cancellationToken).ConfigureAwait(false);
+        if (generation != PartitionGeneration || record is not { Kind: TodoRecordKind.Task, DeletedAt: null }
+            || TodoJson.ParseTaskValue(record.ValueJson) is not { } value)
+            return null;
+        return new TodoTaskItem(record.Id, value, record.Version, record.UpdatedAt, record.CreatedAt);
+    }
+
     public async Task SnoozeTaskReminderAsync(
         string taskId,
         DateTimeOffset snoozeUntilUtc,
@@ -1190,11 +1200,13 @@ public sealed class TodoRepository : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         var existing = await GetTaskAsync(taskId, cancellationToken).ConfigureAwait(false);
+        if (existing is null)
+            return;
         var targetId = string.IsNullOrWhiteSpace(reminderId)
             ? TodoReminderEntry.PrimaryId
             : reminderId.Trim();
         var snoozedIso = snoozeUntilUtc.ToUniversalTime().ToString("O");
-        IReadOnlyList<TodoReminderEntry> current = existing?.EffectiveReminders ?? [];
+        var current = existing.EffectiveReminders;
         var replaced = false;
         var updated = new List<TodoReminderEntry>(current.Count + 1);
         foreach (var entry in current)

@@ -239,32 +239,21 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
         var overdue2Id = await repo.CreateTaskAsync("逾期2", listId: listA, dueDate: twoDaysAgo, addToMyDay: false, today: today);
         var doneOverdueId = await repo.CreateTaskAsync("已完成逾期", dueDate: yesterday, addToMyDay: false, today: today);
         await repo.ToggleTaskCompletedAsync(doneOverdueId, today);
-        var doneOverdueTask = (await repo.GetTaskAsync(doneOverdueId))!;
-        await repo.UpdateTaskAsync(doneOverdueTask with
-        {
-            Value = doneOverdueTask.Value with
-            {
-                CompletedDateTime = new TodoDateTime
-                {
-                    DateTime = $"{today:yyyy-MM-dd}T04:00:00Z",
-                    TimeZone = "UTC",
-                },
-            },
-        });
         var oldDoneOverdueId = await repo.CreateTaskAsync("历史已完成逾期", dueDate: yesterday, addToMyDay: false, today: today);
         await repo.ToggleTaskCompletedAsync(oldDoneOverdueId, today);
-        var oldDoneOverdueTask = (await repo.GetTaskAsync(oldDoneOverdueId))!;
-        await repo.UpdateTaskAsync(oldDoneOverdueTask with
+
+        // Seed completion times independently of the machine's clock and time zone.
+        await using (var store = new SqliteTodoStore(repo.ActivePartition, _tempDir))
         {
-            Value = oldDoneOverdueTask.Value with
+            foreach (var (id, day) in new[] { (doneOverdueId, today), (oldDoneOverdueId, yesterday) })
             {
-                CompletedDateTime = new TodoDateTime
-                {
-                    DateTime = $"{yesterday:yyyy-MM-dd}T00:00:00.0000000",
-                    TimeZone = "UTC",
-                },
-            },
-        });
+                var noon = day.ToDateTime(new TimeOnly(12, 0), DateTimeKind.Local).ToUniversalTime();
+                var completed = new TodoDateTime { DateTime = noon.ToString("O"), TimeZone = "UTC" };
+                await store.MutateRecordAndEnqueueAsync(id, TodoRecordKind.Task, localOnly: true, 1, completed.DateTime,
+                    record => new MutationDraft(TodoJson.SerializeTaskValue(
+                        TodoJson.ParseTaskValue(record!.ValueJson)! with { CompletedDateTime = completed })));
+            }
+        }
         var futureId = await repo.CreateTaskAsync("未来", dueDate: tomorrow, addToMyDay: false, today: today);
         await vm.ReloadSnapshotAsync();
 

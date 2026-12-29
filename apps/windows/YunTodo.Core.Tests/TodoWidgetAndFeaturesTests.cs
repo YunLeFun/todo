@@ -1611,7 +1611,6 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
         var now = new DateTimeOffset(2027, 1, 14, 1, 0, 0, TimeSpan.Zero);
         var task = new TodoTaskItem(
             "11111111-1111-4111-8111-111111111111",
-            1,
             new TodoTaskValue
             {
                 Title = "吃药",
@@ -1623,6 +1622,7 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
                     new TodoReminderEntry { Id = "rem-eve", DateTime = "2027-01-14T10:30:00Z", TimeZone = "UTC" },
                 ],
             },
+            1,
             "2027-01-14T00:00:00Z");
 
         var upcoming = TodoReminderSelection.SelectUpcoming([task], now);
