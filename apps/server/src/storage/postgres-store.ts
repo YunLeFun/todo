@@ -359,6 +359,7 @@ export function createPostgresTodoStore(
       return {
         status: 'ok',
         record: result.record as unknown as TodoRecord,
+        replayed: result.replayed === true,
       }
     },
 

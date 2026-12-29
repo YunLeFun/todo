@@ -5,9 +5,9 @@ import type { TodoEventHub } from '../todo/events.js'
 import { Hono } from 'hono'
 import { AuthVerificationError } from '../auth/types.js'
 import { BotDomainError, createTodoDomainService } from '../domain/todo-domain.js'
-import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit } from '../http-utils.js'
+import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit, tryGetWaitUntil } from '../http-utils.js'
 import { SharedStorageNotReadyError } from '../shared/types.js'
-import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
+import { ExportSnapshotConflictError, StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
 import { isPlainObject, MutationValidationError } from '../todo/validation.js'
 
 /** Supported MCP Streamable HTTP protocol version advertised by 云待办. */
@@ -41,6 +41,8 @@ export interface TodoMcpHandlerDeps extends TodoDomainServiceDeps {
 
 export interface CreateTodoMcpRoutesOptions extends TodoMcpHandlerDeps {
   authVerifier: AuthVerifier
+  allowedOrigins?: readonly string[]
+  resourceMetadataUrl?: string
 }
 
 interface TodoMcpToolDefinition {
@@ -56,10 +58,14 @@ interface TodoMcpToolDefinition {
   execute: (
     args: Record<string, unknown>,
     ctx: TodoMcpContext,
-  ) => Promise<{
-    summary: string
-    structuredContent: Record<string, unknown>
-  }>
+  ) => Promise<Record<string, unknown>>
+}
+
+class McpUnexpectedInternalError extends Error {
+  constructor(message = 'Internal error') {
+    super(message)
+    this.name = 'McpUnexpectedInternalError'
+  }
 }
 
 function jsonRpcResult(id: string | number | null, result: Record<string, unknown>): Record<string, unknown> {
@@ -85,16 +91,17 @@ function jsonRpcError(
   }
 }
 
-function tryGetWaitUntil(c: Context): ((promise: Promise<unknown>) => void) | undefined {
-  try {
-    const execCtx = c.executionCtx
-    if (execCtx && typeof execCtx.waitUntil === 'function')
-      return promise => execCtx.waitUntil(promise)
+function formatToolResult(payload: Record<string, unknown>, isError: boolean): Record<string, unknown> {
+  return {
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(payload),
+      },
+    ],
+    structuredContent: payload,
+    isError,
   }
-  catch {
-    // c.executionCtx throws outside Cloudflare Workers runtime
-  }
-  return undefined
 }
 
 function mapToolError(error: unknown): {
@@ -102,7 +109,7 @@ function mapToolError(error: unknown): {
   code: string
   message: string
   extra?: Record<string, unknown>
-} {
+} | null {
   if (error instanceof BotDomainError) {
     return {
       statusCode: error.status,
@@ -125,6 +132,13 @@ function mapToolError(error: unknown): {
       message: error.message,
     }
   }
+  if (error instanceof ExportSnapshotConflictError) {
+    return {
+      statusCode: 503,
+      code: 'export_conflict',
+      message: error.message,
+    }
+  }
   if (error instanceof StoreBadRequestError) {
     return {
       statusCode: 400,
@@ -139,11 +153,79 @@ function mapToolError(error: unknown): {
       message: error.message,
     }
   }
-  return {
-    statusCode: 500,
-    code: 'internal_error',
-    message: '工具执行失败',
+  return null
+}
+
+function isValidJsonRpcId(id: unknown): id is string | number {
+  return typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id))
+}
+
+function isJsonRpcResponseEnvelope(msg: Record<string, unknown>): boolean {
+  if (!Object.hasOwn(msg, 'id') || Object.hasOwn(msg, 'method'))
+    return false
+  if (msg.id !== null && !isValidJsonRpcId(msg.id))
+    return false
+  const hasResult = Object.hasOwn(msg, 'result')
+  const hasError = Object.hasOwn(msg, 'error')
+  if (hasResult === hasError)
+    return false
+  if (hasError) {
+    if (!isPlainObject(msg.error))
+      return false
+    if (typeof msg.error.code !== 'number' || !Number.isSafeInteger(msg.error.code) || typeof msg.error.message !== 'string')
+      return false
   }
+  return true
+}
+
+function buildBearerChallenge(
+  params: Record<string, string>,
+): string {
+  const parts = Object.entries(params).map(([k, v]) => `${k}="${v.replace(/"/g, '\\"')}"`)
+  return `Bearer ${parts.join(', ')}`
+}
+
+function acceptsJson(acceptHeader: string | undefined): boolean {
+  if (!acceptHeader || !acceptHeader.trim())
+    return true
+  let exactQ: number | undefined
+  let typeWildcardQ: number | undefined
+  let anyWildcardQ: number | undefined
+
+  for (const rawRange of acceptHeader.split(',')) {
+    const segments = rawRange.trim().split(';').map(s => s.trim().toLowerCase())
+    const mediaType = segments[0]
+    if (!mediaType)
+      continue
+    let quality = 1
+    for (let i = 1; i < segments.length; i += 1) {
+      const param = segments[i]
+      if (param.startsWith('q=')) {
+        const parsed = Number.parseFloat(param.slice(2))
+        quality = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1
+          ? parsed
+          : 0
+      }
+    }
+    if (mediaType === 'application/json') {
+      exactQ = exactQ === undefined
+        ? quality
+        : Math.max(exactQ, quality)
+    }
+    else if (mediaType === 'application/*') {
+      typeWildcardQ = typeWildcardQ === undefined
+        ? quality
+        : Math.max(typeWildcardQ, quality)
+    }
+    else if (mediaType === '*/*') {
+      anyWildcardQ = anyWildcardQ === undefined
+        ? quality
+        : Math.max(anyWildcardQ, quality)
+    }
+  }
+
+  const effectiveQ = exactQ ?? typeWildcardQ ?? anyWildcardQ ?? 0
+  return effectiveQ > 0
 }
 
 function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
@@ -163,14 +245,15 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
         properties: {},
         additionalProperties: false,
       },
-      async execute(_args, ctx) {
+      async execute(args, ctx) {
+        if (Object.keys(args).length > 0)
+          throw new MutationValidationError(400, 'invalid_request', 'todo_list_lists 不接受参数')
         const directory = await domain.listDirectory(ctx.uid)
-        const sharedText = directory.sharedListsAvailable
-          ? `，共享清单 ${directory.sharedLists.length} 个`
-          : '（共享清单暂不可用）'
         return {
-          summary: `收件箱未完成 ${directory.inbox.activeTaskCount} 条，个人清单 ${directory.personalLists.length} 个${sharedText}。`,
-          structuredContent: directory as unknown as Record<string, unknown>,
+          inbox: directory.inbox,
+          personalLists: directory.personalLists,
+          sharedLists: directory.sharedLists,
+          sharedListsAvailable: directory.sharedListsAvailable,
         }
       },
     },
@@ -200,10 +283,12 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
           },
           query: {
             type: 'string',
+            maxLength: 200,
             description: '关键词（匹配标题、备注、标签、子步骤）。',
           },
           status: {
             type: 'array',
+            minItems: 1,
             items: {
               type: 'string',
               enum: [
@@ -222,6 +307,8 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
           },
           tags: {
             type: 'array',
+            minItems: 1,
+            maxItems: 10,
             items: { type: 'string' },
             description: '标签筛选（AND 语义，忽略前导 # 和大小写）。',
           },
@@ -236,12 +323,12 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
       },
       async execute(args, ctx) {
         const result = await domain.searchTasks(ctx.uid, args)
-        const summary = result.returnedCount === 0
-          ? '未找到匹配的云待办。'
-          : `共匹配 ${result.totalCount} 条（返回 ${result.returnedCount} 条${result.truncated ? '，已截断' : ''}）：${result.items.slice(0, 5).map(item => item.title).join('；')}。`
         return {
-          summary,
-          structuredContent: result as unknown as Record<string, unknown>,
+          items: result.items,
+          totalCount: result.totalCount,
+          returnedCount: result.returnedCount,
+          truncated: result.truncated,
+          sharedListsAvailable: result.sharedListsAvailable,
         }
       },
     },
@@ -264,21 +351,35 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
           },
           taskId: {
             type: 'string',
+            format: 'uuid',
             description: '任务 UUID。',
           },
           listId: {
             type: ['string', 'null'],
-            description: '共享任务必填；个人任务可选校验（null 表示收件箱）。',
+            description: '共享任务必填 UUID；个人任务可选校验（null 表示收件箱）。',
           },
         },
+        allOf: [
+          {
+            if: {
+              properties: {
+                scope: { const: 'shared' },
+              },
+              required: ['scope'],
+            },
+            then: {
+              required: ['listId'],
+              properties: {
+                listId: { type: 'string', format: 'uuid' },
+              },
+            },
+          },
+        ],
         additionalProperties: false,
       },
       async execute(args, ctx) {
         const task = await domain.getTask(ctx.uid, args)
-        return {
-          summary: `「${task.title}」（${task.listTitle} · ${task.status}）`,
-          structuredContent: { task },
-        }
+        return { task }
       },
     },
     {
@@ -296,6 +397,7 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
           'scope',
           'taskId',
           'mutationId',
+          'listId',
           'title',
         ],
         properties: {
@@ -306,10 +408,12 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
           },
           taskId: {
             type: 'string',
+            format: 'uuid',
             description: '幂等任务 UUID。',
           },
           mutationId: {
             type: 'string',
+            format: 'uuid',
             description: '幂等变更 UUID。',
           },
           listId: {
@@ -318,23 +422,28 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
           },
           membershipInstanceId: {
             type: 'string',
+            format: 'uuid',
             description: '仅 shared 必填：当前成员实例 UUID。',
           },
           title: {
             type: 'string',
+            minLength: 1,
+            maxLength: 512,
             description: '任务标题（1–512 字符）。',
           },
           notes: {
             type: ['string', 'null'],
+            maxLength: 20_000,
             description: '纯文本备注。',
           },
           dueDate: {
             type: ['string', 'null'],
-            description: '截止日期（YYYY-MM-DD 或 ISO 字符串）。',
+            maxLength: 64,
+            description: '截止日期（YYYY-MM-DD 或严格 ISO 字符串）。',
           },
           timeZone: {
             type: 'string',
-            description: 'IANA 时区（默认 Asia/Shanghai）。',
+            description: 'IANA 时区（默认 Asia/Shanghai，适用于 dueDate 和无偏移 reminderAt）。',
           },
           importance: {
             type: 'string',
@@ -343,17 +452,19 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
           },
           tags: {
             type: 'array',
-            items: { type: 'string' },
-            description: '任务标签数组（自动去除前导 #）。',
+            maxItems: 20,
+            items: { type: 'string', maxLength: 64 },
+            description: '任务标签数组（自动去除前导 #；personal 最多 20 个/64 字符，shared 最多 10 个/32 字符）。',
           },
           checklistItems: {
             type: 'array',
+            maxItems: 100,
             items: {
               type: 'object',
               required: ['displayName'],
               properties: {
-                id: { type: 'string' },
-                displayName: { type: 'string' },
+                id: { type: 'string', minLength: 1, maxLength: 64 },
+                displayName: { type: 'string', minLength: 1, maxLength: 512 },
                 isChecked: { type: 'boolean' },
               },
               additionalProperties: false,
@@ -362,13 +473,14 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
           },
           linkedResources: {
             type: 'array',
+            maxItems: 20,
             items: {
               type: 'object',
               required: ['webUrl'],
               properties: {
-                id: { type: 'string' },
-                webUrl: { type: 'string' },
-                displayName: { type: 'string' },
+                id: { type: 'string', minLength: 1, maxLength: 64 },
+                webUrl: { type: 'string', maxLength: 2048 },
+                displayName: { type: 'string', maxLength: 256 },
               },
               additionalProperties: false,
             },
@@ -380,51 +492,71 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
           },
           reminderAt: {
             type: ['string', 'null'],
-            description: '仅 personal：提醒时间（ISO 字符串）。',
+            maxLength: 64,
+            description: '仅 personal：提醒时间（严格 ISO 字符串；无偏移按 timeZone 解析）。',
           },
           assigneeUid: {
             type: ['string', 'null'],
+            maxLength: 128,
             description: '仅 shared：负责人 UID（必须为活跃成员）。',
           },
         },
+        allOf: [
+          {
+            if: {
+              properties: {
+                scope: { const: 'shared' },
+              },
+              required: ['scope'],
+            },
+            then: {
+              required: ['listId', 'membershipInstanceId'],
+              properties: {
+                listId: { type: 'string', format: 'uuid' },
+                tags: {
+                  type: 'array',
+                  maxItems: 10,
+                  items: { type: 'string', maxLength: 32 },
+                },
+              },
+            },
+          },
+        ],
         additionalProperties: false,
       },
       async execute(args, ctx) {
         const result = await domain.createTaskV2(ctx.uid, ctx.clientId, args)
         if (result.scope === 'personal') {
-          deps.eventHub?.publish(ctx.uid, 'mutation')
-          try {
-            deps.onTodosChanged?.(ctx.uid, ctx.waitUntil)
-          }
-          catch {
-            // Never fail task creation because of integration push scheduling
+          if (!result.replayed) {
+            deps.eventHub?.publish(ctx.uid, 'mutation')
+            try {
+              deps.onTodosChanged?.(ctx.uid, ctx.waitUntil)
+            }
+            catch {
+              // Never fail task creation because of integration push scheduling
+            }
           }
           return {
-            summary: `已创建个人待办「${result.task.title}」（${result.task.listTitle}）。`,
-            structuredContent: {
-              scope: result.scope,
-              listId: result.listId,
-              taskId: result.taskId,
-              version: result.version,
-              record: result.record,
-              task: result.task,
-            },
+            scope: result.scope,
+            listId: result.listId,
+            taskId: result.taskId,
+            version: result.version,
+            replayed: result.replayed,
+            record: result.record,
+            task: result.task,
           }
         }
 
         if (result.notifyUids.length > 0)
           deps.eventHub?.publishSharedChange(result.notifyUids)
         return {
-          summary: `已创建共享待办「${result.task.title}」（${result.task.listTitle}）。`,
-          structuredContent: {
-            scope: result.scope,
-            listId: result.listId,
-            taskId: result.taskId,
-            version: result.version,
-            listRevision: result.listRevision,
-            membershipInstanceId: result.membershipInstanceId,
-            task: result.task,
-          },
+          scope: result.scope,
+          listId: result.listId,
+          taskId: result.taskId,
+          version: result.version,
+          listRevision: result.listRevision,
+          membershipInstanceId: result.membershipInstanceId,
+          task: result.task,
         }
       },
     },
@@ -436,29 +568,42 @@ async function handleSingleTodoMcpMessage(
   ctx: TodoMcpContext,
   toolsByName: ReadonlyMap<string, TodoMcpToolDefinition>,
   isBatch: boolean,
-): Promise<TodoMcpHttpResponse> {
-  if (!isPlainObject(body)) {
+): Promise<{
+  kind: 'request' | 'notification' | 'response' | 'invalid'
+  status: 200 | 202 | 400
+  body: Record<string, unknown> | null
+}> {
+  if (!isPlainObject(body) || body.jsonrpc !== '2.0') {
     return {
+      kind: 'invalid',
       status: 400,
       body: jsonRpcError(null, -32600, 'Invalid Request'),
     }
   }
 
-  const hasId = Object.hasOwn(body, 'id')
-  const validId = typeof body.id === 'string'
-    || (typeof body.id === 'number' && Number.isInteger(body.id))
-  if (hasId && !validId) {
+  if (isJsonRpcResponseEnvelope(body)) {
     return {
-      status: 400,
-      body: jsonRpcError(null, -32600, 'Invalid Request: id must be a string or integer'),
+      kind: 'response',
+      status: 202,
+      body: null,
     }
   }
-  const id: string | number | null = validId
+
+  const hasId = Object.hasOwn(body, 'id')
+  if (hasId && !isValidJsonRpcId(body.id)) {
+    return {
+      kind: 'invalid',
+      status: 400,
+      body: jsonRpcError(null, -32600, 'Invalid Request: id must be a string or safe integer'),
+    }
+  }
+  const id: string | number | null = hasId
     ? body.id as string | number
     : null
 
-  if (body.jsonrpc !== '2.0' || typeof body.method !== 'string' || !body.method.trim()) {
+  if (typeof body.method !== 'string' || !body.method.trim()) {
     return {
+      kind: 'invalid',
       status: 400,
       body: jsonRpcError(id, -32600, 'Invalid Request'),
     }
@@ -467,6 +612,7 @@ async function handleSingleTodoMcpMessage(
   // Notifications carry no `id` field and expect HTTP 202 with an empty body.
   if (!hasId) {
     return {
+      kind: 'notification',
       status: 202,
       body: null,
     }
@@ -476,38 +622,42 @@ async function handleSingleTodoMcpMessage(
   if (method === 'initialize') {
     if (isBatch) {
       return {
+        kind: 'invalid',
         status: 400,
         body: jsonRpcError(id, -32600, 'Invalid Request: initialize must not be sent inside a batch'),
       }
     }
-    if (body.params !== undefined) {
-      if (!isPlainObject(body.params)) {
-        return {
-          status: 200,
-          body: jsonRpcError(id, -32602, 'Invalid params: initialize params must be an object.'),
-        }
+    if (!isPlainObject(body.params)) {
+      return {
+        kind: 'request',
+        status: 200,
+        body: jsonRpcError(id, -32602, 'Invalid params: initialize params must be an object.'),
       }
-      if (body.params.protocolVersion !== undefined && typeof body.params.protocolVersion !== 'string') {
-        return {
-          status: 200,
-          body: jsonRpcError(id, -32602, 'Invalid params: protocolVersion must be a string.'),
-        }
+    }
+    if (typeof body.params.protocolVersion !== 'string' || !body.params.protocolVersion.trim()) {
+      return {
+        kind: 'request',
+        status: 200,
+        body: jsonRpcError(id, -32602, 'Invalid params: protocolVersion is required.'),
       }
-      if (body.params.clientInfo !== undefined) {
-        const info = body.params.clientInfo
-        if (
-          !isPlainObject(info)
-          || typeof info.name !== 'string'
-          || typeof info.version !== 'string'
-        ) {
-          return {
-            status: 200,
-            body: jsonRpcError(id, -32602, 'Invalid params: clientInfo must include string name and version.'),
-          }
-        }
+    }
+    if (!isPlainObject(body.params.capabilities)) {
+      return {
+        kind: 'request',
+        status: 200,
+        body: jsonRpcError(id, -32602, 'Invalid params: capabilities must be an object.'),
+      }
+    }
+    const info = body.params.clientInfo
+    if (!isPlainObject(info) || typeof info.name !== 'string' || typeof info.version !== 'string') {
+      return {
+        kind: 'request',
+        status: 200,
+        body: jsonRpcError(id, -32602, 'Invalid params: clientInfo must include string name and version.'),
       }
     }
     return {
+      kind: 'request',
       status: 200,
       body: jsonRpcResult(id, {
         protocolVersion: TODO_MCP_PROTOCOL_VERSION,
@@ -520,13 +670,37 @@ async function handleSingleTodoMcpMessage(
   }
 
   if (method === 'ping') {
+    if (body.params !== undefined && !isPlainObject(body.params)) {
+      return {
+        kind: 'request',
+        status: 200,
+        body: jsonRpcError(id, -32602, 'Invalid params: ping params must be an object.'),
+      }
+    }
     return {
+      kind: 'request',
       status: 200,
       body: jsonRpcResult(id, {}),
     }
   }
 
   if (method === 'tools/list') {
+    if (body.params !== undefined) {
+      if (!isPlainObject(body.params)) {
+        return {
+          kind: 'request',
+          status: 200,
+          body: jsonRpcError(id, -32602, 'Invalid params: tools/list params must be an object.'),
+        }
+      }
+      if (body.params.cursor !== undefined && typeof body.params.cursor !== 'string') {
+        return {
+          kind: 'request',
+          status: 200,
+          body: jsonRpcError(id, -32602, 'Invalid params: cursor must be a string.'),
+        }
+      }
+    }
     const tools = [
       ...toolsByName.values(),
     ]
@@ -538,6 +712,7 @@ async function handleSingleTodoMcpMessage(
         annotations: tool.annotations,
       }))
     return {
+      kind: 'request',
       status: 200,
       body: jsonRpcResult(id, { tools }),
     }
@@ -546,6 +721,7 @@ async function handleSingleTodoMcpMessage(
   if (method === 'tools/call') {
     if (body.params !== undefined && !isPlainObject(body.params)) {
       return {
+        kind: 'request',
         status: 200,
         body: jsonRpcError(id, -32602, 'Invalid params: tools/call params must be an object.'),
       }
@@ -558,6 +734,7 @@ async function handleSingleTodoMcpMessage(
       : ''
     if (!toolName) {
       return {
+        kind: 'request',
         status: 200,
         body: jsonRpcError(id, -32602, 'Missing tool name.'),
       }
@@ -565,12 +742,14 @@ async function handleSingleTodoMcpMessage(
     const tool = toolsByName.get(toolName)
     if (!tool || !ctx.scopes.includes(tool.requiredScope)) {
       return {
+        kind: 'request',
         status: 200,
         body: jsonRpcError(id, -32602, `Unknown or unauthorized tool: ${toolName}`),
       }
     }
     if (params.arguments !== undefined && !isPlainObject(params.arguments)) {
       return {
+        kind: 'request',
         status: 200,
         body: jsonRpcError(id, -32602, 'Invalid params: tool arguments must be an object.'),
       }
@@ -582,43 +761,38 @@ async function handleSingleTodoMcpMessage(
     try {
       const outcome = await tool.execute(args, ctx)
       return {
+        kind: 'request',
         status: 200,
-        body: jsonRpcResult(id, {
-          content: [
-            {
-              type: 'text',
-              text: outcome.summary,
-            },
-          ],
-          structuredContent: outcome.structuredContent,
-          isError: false,
-        }),
+        body: jsonRpcResult(id, formatToolResult(outcome, false)),
       }
     }
     catch (error) {
       const mapped = mapToolError(error)
+      if (!mapped || error instanceof McpUnexpectedInternalError) {
+        return {
+          kind: 'request',
+          status: 200,
+          body: jsonRpcError(id, -32603, 'Internal error'),
+        }
+      }
       return {
+        kind: 'request',
         status: 200,
-        body: jsonRpcResult(id, {
-          content: [
-            {
-              type: 'text',
-              text: mapped.message,
-            },
-          ],
-          structuredContent: {
+        body: jsonRpcResult(
+          id,
+          formatToolResult({
             error: mapped.code,
             statusCode: mapped.statusCode,
             message: mapped.message,
             ...mapped.extra,
-          },
-          isError: true,
-        }),
+          }, true),
+        ),
       }
     }
   }
 
   return {
+    kind: 'request',
     status: 200,
     body: jsonRpcError(id, -32601, `Method not found: ${method}`),
   }
@@ -643,18 +817,46 @@ export async function handleTodoMcpJsonRpc(
         body: jsonRpcError(null, -32600, 'Invalid Request'),
       }
     }
+    const seenRequestIds = new Set<string>()
+    for (const item of body) {
+      if (isPlainObject(item) && Object.hasOwn(item, 'method') && Object.hasOwn(item, 'id') && isValidJsonRpcId(item.id)) {
+        const key = `${typeof item.id}:${String(item.id)}`
+        if (seenRequestIds.has(key)) {
+          return {
+            status: 400,
+            body: jsonRpcError(null, -32600, 'Invalid Request: duplicate id in batch'),
+          }
+        }
+        seenRequestIds.add(key)
+      }
+    }
     const responses: Array<Record<string, unknown>> = []
+    let hasValidRequest = false
+    let hasValidPassive = false
+    let hasInvalid = false
     for (const item of body) {
       const res = await handleSingleTodoMcpMessage(item, ctx, toolsByName, true)
-      if (res.body && !Array.isArray(res.body))
+      if (res.kind === 'request')
+        hasValidRequest = true
+      else if (res.kind === 'notification' || res.kind === 'response')
+        hasValidPassive = true
+      else
+        hasInvalid = true
+      if (res.body)
         responses.push(res.body)
     }
     if (responses.length === 0)
       return { status: 202, body: null }
+    if (!hasValidRequest && !hasValidPassive && hasInvalid)
+      return { status: 400, body: responses }
     return { status: 200, body: responses }
   }
 
-  return handleSingleTodoMcpMessage(body, ctx, toolsByName, false)
+  const single = await handleSingleTodoMcpMessage(body, ctx, toolsByName, false)
+  return {
+    status: single.status,
+    body: single.body,
+  }
 }
 
 /**
@@ -662,13 +864,58 @@ export async function handleTodoMcpJsonRpc(
  */
 export function createTodoMcpRoutes(options: CreateTodoMcpRoutesOptions): Hono {
   const app = new Hono()
+  const allowedOriginSet = options.allowedOrigins?.length
+    ? new Set(options.allowedOrigins.map(origin => origin.replace(/\/+$/, '')))
+    : null
+
+  function checkOrigin(c: Context): Response | null {
+    const origin = c.req.header('Origin')?.trim()
+    if (!origin)
+      return null
+    if (allowedOriginSet && allowedOriginSet.has(origin.replace(/\/+$/, '')))
+      return null
+    c.header('Cache-Control', 'private, no-store')
+    return c.json({
+      statusCode: 403,
+      error: 'forbidden_origin',
+      message: '不允许的请求来源 Origin',
+    }, 403)
+  }
 
   app.post('/', async (c) => {
+    const originErr = checkOrigin(c)
+    if (originErr)
+      return originErr
+
+    const contentType = (c.req.header('Content-Type') ?? '').split(';')[0]?.trim().toLowerCase()
+    if (contentType !== 'application/json') {
+      c.header('Cache-Control', 'private, no-store')
+      return c.json({
+        statusCode: 415,
+        error: 'unsupported_media_type',
+        message: 'Content-Type 必须为 application/json',
+      }, 415)
+    }
+
+    if (!acceptsJson(c.req.header('Accept'))) {
+      c.header('Cache-Control', 'private, no-store')
+      return c.json({
+        statusCode: 406,
+        error: 'not_acceptable',
+        message: 'Accept 头必须接受 application/json',
+      }, 406)
+    }
+
     const authHeader = c.req.header('Authorization') ?? ''
     const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim())
     const token = match?.[1]
     if (!token) {
-      c.header('WWW-Authenticate', 'Bearer realm="yunle-todo"')
+      c.header('WWW-Authenticate', buildBearerChallenge({
+        realm: 'yunle-todo',
+        ...(options.resourceMetadataUrl
+          ? { resource_metadata: options.resourceMetadataUrl }
+          : {}),
+      }))
       c.header('Cache-Control', 'private, no-store')
       return c.json({
         statusCode: 401,
@@ -684,8 +931,23 @@ export function createTodoMcpRoutes(options: CreateTodoMcpRoutesOptions): Hono {
     catch (error) {
       if (error instanceof AuthVerificationError) {
         c.header('Cache-Control', 'private, no-store')
-        if (error.status === 401)
-          c.header('WWW-Authenticate', 'Bearer error="invalid_token"')
+        if (error.status === 401) {
+          c.header('WWW-Authenticate', buildBearerChallenge({
+            error: 'invalid_token',
+            ...(options.resourceMetadataUrl
+              ? { resource_metadata: options.resourceMetadataUrl }
+              : {}),
+          }))
+        }
+        else if (error.status === 403 && error.code === 'insufficient_scope') {
+          c.header('WWW-Authenticate', buildBearerChallenge({
+            error: 'insufficient_scope',
+            scope: 'todos:read',
+            ...(options.resourceMetadataUrl
+              ? { resource_metadata: options.resourceMetadataUrl }
+              : {}),
+          }))
+        }
         return c.json({
           statusCode: error.status,
           error: error.code,
@@ -742,6 +1004,9 @@ export function createTodoMcpRoutes(options: CreateTodoMcpRoutesOptions): Hono {
   })
 
   const methodNotAllowed = (c: Context) => {
+    const originErr = checkOrigin(c)
+    if (originErr)
+      return originErr
     c.header('Allow', 'POST')
     c.header('Cache-Control', 'private, no-store')
     return c.json({

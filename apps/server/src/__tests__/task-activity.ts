@@ -87,10 +87,16 @@ export async function verifyTaskActivity(store: TodoStore) {
   const moved = await mutate(1, move, key)
   expect(moved).toMatchObject({
     status: 'ok',
+    replayed: false,
     record: { version: 2, lastActivityAt: old },
   })
   if (moved.status !== 'ok')
     throw new Error('move failed')
+  expect(await mutate(1, move, key)).toMatchObject({
+    status: 'ok',
+    replayed: true,
+    record: moved.record,
+  })
   expect(moved.record.updatedAt).not.toBe(organized)
   expect((await store.syncPage(uid, initial.cursor, 10)).records).toEqual([moved.record])
   expect(await mutate(1, move)).toMatchObject({
@@ -109,7 +115,11 @@ export async function verifyTaskActivity(store: TodoStore) {
     throw new Error('checklist update failed')
   expect(checked.record.lastActivityAt).toBe(checked.record.updatedAt)
   expect(checked.record.lastActivityAt).not.toBe(old)
-  expect(await mutate(1, move, key)).toEqual(moved)
+  expect(await mutate(1, move, key)).toMatchObject({
+    status: 'ok',
+    record: moved.record,
+    replayed: true,
+  })
   const again = await mutate(3, { ...mixed, listId: undefined, tags: [] })
   expect(again).toMatchObject({
     status: 'ok',

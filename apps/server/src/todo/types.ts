@@ -109,7 +109,7 @@ export interface TodoTimestampRepairResult {
 }
 
 export type MutationApplyResult
-  = | { status: 'ok', record: TodoRecord }
+  = | { status: 'ok', record: TodoRecord, replayed?: boolean }
     | { status: 'conflict', error: 'version_conflict' | 'mutation_reused' | 'list_not_found' | 'list_not_empty', record?: TodoRecord | null }
     | { status: 'limit_exceeded', limit: number }
 

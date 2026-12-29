@@ -218,6 +218,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
               return {
                 status: 'ok',
                 record: mapTodoRow(existingRow),
+                replayed: true,
               }
             }
             return {
@@ -226,6 +227,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
                 ...cachedRecord,
                 createdAt: cachedRecord.createdAt ?? null,
               },
+              replayed: true,
             }
           }
           return { status: 'conflict', error: 'mutation_reused' }
@@ -364,7 +366,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
         db.prepare(PRUNE_TODO_MUTATIONS_SQL)
           .run(uid, subtractDaysIso(nowIso, TODO_MUTATIONS_RETENTION_DAYS), uid, TODO_MUTATIONS_MAX_ROWS_PER_USER)
 
-        return { status: 'ok', record: finalRecord }
+        return { status: 'ok', record: finalRecord, replayed: false }
       })
     },
 

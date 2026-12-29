@@ -2429,11 +2429,79 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
         },
       },
+      '/.well-known/oauth-protected-resource': {
+        get: {
+          tags: ['MCP'],
+          summary: 'OAuth 2.0 受保护资源元数据（RFC 9728 / MCP 自动发现）',
+          operationId: 'getOAuthProtectedResourceMetadata',
+          responses: {
+            200: {
+              description: '返回 resource 与 authorization_servers',
+              content: {
+                'application/json': {
+                  schema: { type: 'object' },
+                },
+              },
+            },
+          },
+        },
+      },
+      '/.well-known/oauth-protected-resource/v1/todo/mcp': {
+        get: {
+          tags: ['MCP'],
+          summary: 'OAuth 2.0 受保护资源元数据（MCP 路径变体，RFC 9728）',
+          operationId: 'getTodoMcpOAuthProtectedResourceMetadata',
+          responses: {
+            200: {
+              description: '返回 resource 与 authorization_servers',
+              content: {
+                'application/json': {
+                  schema: { type: 'object' },
+                },
+              },
+            },
+          },
+        },
+      },
+      '/.well-known/oauth-authorization-server': {
+        get: {
+          tags: ['MCP'],
+          summary: 'OAuth 2.0 授权服务器元数据（RFC 8414 / MCP 自动发现）',
+          operationId: 'getOAuthAuthorizationServerMetadata',
+          responses: {
+            200: {
+              description: '返回 issuer、authorization_endpoint、token_endpoint 与 PKCE S256 能力',
+              content: {
+                'application/json': {
+                  schema: { type: 'object' },
+                },
+              },
+            },
+          },
+        },
+      },
+      '/.well-known/oauth-authorization-server/api/auth': {
+        get: {
+          tags: ['MCP'],
+          summary: 'OAuth 2.0 授权服务器元数据（自建 /api/auth issuer 发现路径，RFC 8414）',
+          operationId: 'getSelfHostedOAuthAuthorizationServerMetadata',
+          responses: {
+            200: {
+              description: '返回 issuer、authorization_endpoint、token_endpoint 与 PKCE S256 能力',
+              content: {
+                'application/json': {
+                  schema: { type: 'object' },
+                },
+              },
+            },
+          },
+        },
+      },
       '/v1/todo/mcp': {
         post: {
           tags: ['MCP'],
           summary: '无状态 Streamable HTTP MCP（JSON-RPC 2.0）入口',
-          description: '通过 OAuth2 Bearer 访问令牌暴露云待办领域工具：仅含 `todos:read` 时可见 `todo_list_lists` / `todo_search_tasks` / `todo_get_task`，包含 `todos:write` 时额外开放幂等创建工具 `todo_create_task`（显式区分 `personal` 与 `shared` 作用域）。支持单条或最多 20 条批处理 JSON-RPC 2.0 请求；通知返回 HTTP `202`。',
+          description: '通过 OAuth2 Bearer 访问令牌暴露云待办领域工具：仅含 `todos:read` 时可见 `todo_list_lists` / `todo_search_tasks` / `todo_get_task`，包含 `todos:write` 时额外开放幂等创建工具 `todo_create_task`（显式区分 `personal` 与 `shared` 作用域）。支持单条或 1–20 条批处理 JSON-RPC 2.0 请求；纯通知/纯响应返回 HTTP `202`；同时在 `content[0].text` 输出完整 JSON 与 `structuredContent` 以兼容 `2025-03-26` 及以上客户端；携带非白名单 `Origin` 返回 `403`。',
           operationId: 'postTodoMcp',
           security: [
             { bearerAuth: [] },
@@ -2451,6 +2519,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                     {
                       type: 'array',
                       items: { type: 'object' },
+                      minItems: 1,
                       maxItems: 20,
                     },
                   ],
@@ -2460,7 +2529,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
           responses: {
             200: {
-              description: 'JSON-RPC 2.0 响应（工具业务错误以 `isError: true` 与结构化 `structuredContent.error` 返回）',
+              description: 'JSON-RPC 2.0 响应（业务/冲突错误以 `isError: true` 与 `structuredContent.error` + `content[0].text` 返回；未预期内部异常返回 `-32603`）',
               headers: subjectHeaderRef,
               content: {
                 'application/json': {
@@ -2477,14 +2546,46 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               },
             },
             202: {
-              description: 'JSON-RPC 2.0 通知已接收（无响应体）',
+              description: '纯 JSON-RPC 通知或响应消息已接收（无响应体）',
               headers: subjectHeaderRef,
             },
             400: {
-              description: '无效 JSON-RPC 请求或 JSON 解析失败（`-32700` / `-32600`）',
+              description: '无效 JSON-RPC 请求、重复批处理 ID 或 JSON 解析失败（`-32700` / `-32600`）',
               content: {
                 'application/json': {
-                  schema: { type: 'object' },
+                  schema: {
+                    oneOf: [
+                      { type: 'object' },
+                      {
+                        type: 'array',
+                        items: { type: 'object' },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            406: {
+              description: 'Accept 头未接受 `application/json`',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            413: {
+              description: '请求体超过 128 KiB 上限',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            415: {
+              description: 'Content-Type 不是 `application/json`',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
                 },
               },
             },
@@ -2496,8 +2597,21 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           summary: '不支持 SSE 持久会话（仅支持 POST JSON-RPC）',
           operationId: 'getTodoMcp',
           responses: {
+            403: {
+              description: '携带不允许的 Origin',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
             405: {
               description: '无状态 Streamable HTTP 端点仅允许 POST',
+              headers: {
+                Allow: {
+                  schema: { type: 'string', example: 'POST' },
+                },
+              },
               content: {
                 'application/json': {
                   schema: { $ref: '#/components/schemas/ErrorResponse' },
@@ -2511,8 +2625,21 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           summary: '不支持会话销毁（仅支持 POST JSON-RPC）',
           operationId: 'deleteTodoMcp',
           responses: {
+            403: {
+              description: '携带不允许的 Origin',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
             405: {
               description: '无状态 Streamable HTTP 端点仅允许 POST',
+              headers: {
+                Allow: {
+                  schema: { type: 'string', example: 'POST' },
+                },
+              },
               content: {
                 'application/json': {
                   schema: { $ref: '#/components/schemas/ErrorResponse' },

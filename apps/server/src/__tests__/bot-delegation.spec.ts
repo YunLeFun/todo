@@ -5,15 +5,21 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { PGlite } from '@electric-sql/pglite'
+import { Hono } from 'hono'
 import { describe, expect, it } from 'vitest'
 import { createServerApp } from '../app.js'
 import { resolveServerConfig } from '../config.js'
 import { deterministicUuidFromSeed } from '../domain/todo-domain.js'
 import { createEntitlementResolver } from '../entitlements/resolver.js'
+import { createBotDelegationRoutes } from '../integrations/bot-delegation-routes.js'
+import { SharedStorageNotReadyError } from '../shared/types.js'
+import { createD1Store } from '../storage/d1-store.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sqlite-store.js'
 import { createPostgresTodoStore } from '../storage/postgres-store.js'
 import { createTodoEventHub } from '../todo/events.js'
+import { ExportSnapshotConflictError } from '../todo/store.js'
 import { validateMutationRequest } from '../todo/validation.js'
+import { createD1TestDatabase } from './d1-shim.js'
 
 const DELEGATION_SECRET = 'bot-todo-delegation-secret-at-least-32-chars!!'
 
@@ -29,8 +35,15 @@ function createSqliteTodoStore() {
   return createNodeSqliteStore(db)
 }
 
-function createSqliteTodoAndSharedStore() {
-  return createSqliteTodoStore()
+function createD1TodoStore() {
+  const dir = fileURLToPath(new URL('../../migrations', import.meta.url).href)
+  const migrationSql = readdirSync(dir)
+    .filter(name => /^\d+_.*\.sql$/.test(name))
+    .sort()
+    .map(name => readFileSync(path.join(dir, name), 'utf8'))
+    .join('\n\n')
+  const { d1 } = createD1TestDatabase(migrationSql)
+  return createD1Store(d1)
 }
 
 async function createPgliteTodoAndSharedStore() {
@@ -497,7 +510,7 @@ describe('first-party YunBot delegation routes (/internal/bot/todos/*)', () => {
   })
 
   it('supports v2 lists, scoped search, task disambiguation, and strict personal/shared create on SQLite', async () => {
-    const store = createSqliteTodoAndSharedStore()
+    const store = createSqliteTodoStore()
     const fixedNowMs = Date.parse('2026-12-29T08:00:00Z')
     const nowSec = Math.floor(fixedNowMs / 1000)
     const nowIso = new Date(fixedNowMs).toISOString()
@@ -516,8 +529,8 @@ describe('first-party YunBot delegation routes (/internal/bot/todos/*)', () => {
       ALLOWED_SUBJECTS: 'uid-alice,uid-bob,uid-outsider',
       REQUIRE_SUBJECT_ALLOWLIST: 'true',
       TODO_BOT_DELEGATION_SECRET: DELEGATION_SECRET,
-      ENFORCE_MEMBERSHIP: 'true',
-      FREE_MAX_TASKS: '5',
+      TODO_ENFORCE_MEMBERSHIP: 'true',
+      TODO_FREE_MAX_TASKS: '5',
       TODO_SHARED_MAX_TASKS_PER_LIST: '2',
     })
     const eventHub = createTodoEventHub()
@@ -539,8 +552,6 @@ describe('first-party YunBot delegation routes (/internal/bot/todos/*)', () => {
     })
 
     // Replace internal eventHub observation using direct route app for SSE spy
-    const { createBotDelegationRoutes } = await import('../integrations/bot-delegation-routes.js')
-    const { Hono } = await import('hono')
     const spyApp = new Hono()
     spyApp.route('/internal/bot/todos', createBotDelegationRoutes({
       store,
@@ -624,6 +635,7 @@ describe('first-party YunBot delegation routes (/internal/bot/todos/*)', () => {
       method: 'initialize',
       params: {
         protocolVersion: '2025-03-26',
+        capabilities: {},
         clientInfo: { name: 'yunbot-test', version: '1.0.0' },
       },
     }, nowSec)
@@ -865,7 +877,11 @@ describe('first-party YunBot delegation routes (/internal/bot/todos/*)', () => {
     expect(receivedEvents.some(e => e.uid === 'uid-bob' && e.type === 'shared_lists_changed')).toBe(true)
 
     // Replay shared mutation idempotently; changed payload -> mutation_reused
-    expect((await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', sharedPayload, nowSec)).isError).toBe(false)
+    const eventCount = receivedEvents.length
+    const sharedReplay = await callSignedMcpTool(spyApp as unknown as ReturnType<typeof createServerApp>, 'uid-alice', 'todo_create_task', sharedPayload, nowSec)
+    expect(sharedReplay.isError).toBe(false)
+    expect(sharedReplay.structuredContent).toEqual(sCreated)
+    expect(receivedEvents).toHaveLength(eventCount)
     const sReuseCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
       ...sharedPayload,
       title: '冲突标题',
@@ -1034,28 +1050,39 @@ describe('first-party YunBot delegation routes (/internal/bot/todos/*)', () => {
     unsubBob()
   })
 
-  it('rejects missing/non-UUID personal listId and supports v2 create/search on PGlite PostgreSQL', async () => {
+  it('rejects missing/non-UUID personal listId and sorts mixed PG timezone timestamps accurately as todo_sync_api', async () => {
     const { store, pg } = await createPgliteTodoAndSharedStore()
     try {
+      await pg.exec('SET ROLE todo_sync_api;')
+      await pg.exec('SET TIME ZONE \'Asia/Shanghai\';')
       const fixedNowMs = Date.parse('2026-12-29T08:00:00Z')
       const nowSec = Math.floor(fixedNowMs / 1000)
       const nowIso = new Date(fixedNowMs).toISOString()
-      const config = resolveServerConfig({
-        AUTH_MODE: 'external',
-        EXTERNAL_AUTH_ISSUER: 'https://auth.yunle.fun/api/auth',
-        TODO_RESOURCE: 'https://todo-api.yunle.fun',
-        EXTERNAL_REQUIRE_STATUS_CHECK: 'true',
-        ALLOWED_SUBJECTS: 'uid-pg-alice',
-        REQUIRE_SUBJECT_ALLOWLIST: 'true',
-        TODO_BOT_DELEGATION_SECRET: DELEGATION_SECRET,
-        ENFORCE_MEMBERSHIP: 'false',
-      })
-      const app = createServerApp({
-        config,
+      const eventHub = createTodoEventHub()
+      let personalPushes = 0
+      const pgSpyApp = new Hono()
+      pgSpyApp.route('/internal/bot/todos', createBotDelegationRoutes({
         store,
-        now: () => fixedNowMs,
+        sharedStore: store,
+        sharedLimits: {
+          maxOwnedLists: 10,
+          maxJoinedLists: 20,
+          maxMembersPerList: 10,
+          maxTasksPerList: 50,
+          maxActiveInvitesPerList: 5,
+        },
+        secret: DELEGATION_SECRET,
+        allowedSubjects: ['uid-pg-alice'],
+        requireSubjectAllowlist: true,
+        requireAccountStatusCheck: true,
         checkAccountStatus: async () => 'allow',
-      })
+        eventHub,
+        onTodosChanged: () => {
+          personalPushes += 1
+        },
+        now: () => fixedNowMs,
+      }))
+      const app = pgSpyApp as unknown as ReturnType<typeof createServerApp>
 
       const badListCall = await callSignedMcpTool(app, 'uid-pg-alice', 'todo_create_task', {
         scope: 'personal',
@@ -1094,6 +1121,7 @@ describe('first-party YunBot delegation routes (/internal/bot/todos/*)', () => {
         },
       })
 
+      // Older shared task (+08:00), then newer personal task (Z) -> personal MUST sort first!
       const createdCall = await callSignedMcpTool(app, 'uid-pg-alice', 'todo_create_task', {
         scope: 'shared',
         taskId: randomUUID(),
@@ -1113,32 +1141,460 @@ describe('first-party YunBot delegation routes (/internal/bot/todos/*)', () => {
         membershipInstanceId: membershipId,
       })
 
+      await new Promise(resolve => setTimeout(resolve, 25))
+      const personalPayload = {
+        scope: 'personal',
+        taskId: randomUUID(),
+        mutationId: randomUUID(),
+        listId: null,
+        title: 'PG 较新个人任务',
+        tags: ['ylf-todo', 'ai'],
+      }
+      const p1 = await callSignedMcpTool(app, 'uid-pg-alice', 'todo_create_task', personalPayload, nowSec)
+      const p2 = await callSignedMcpTool(app, 'uid-pg-alice', 'todo_create_task', personalPayload, nowSec)
+      expect(p1.isError).toBe(false)
+      expect(p1.structuredContent).toMatchObject({ replayed: false })
+      expect(p2.isError).toBe(false)
+      expect(p2.structuredContent).toMatchObject({ replayed: true })
+      expect(personalPushes).toBe(1)
+
       const searchCall = await callSignedMcpTool(app, 'uid-pg-alice', 'todo_search_tasks', {
-        scope: 'shared',
-        listId: sharedListId,
+        scope: 'all',
         tags: ['ylf-todo', 'ai'],
       }, nowSec)
       expect(searchCall.isError).toBe(false)
-      expect(searchCall.structuredContent).toMatchObject({
-        totalCount: 1,
-        items: [
-          expect.objectContaining({ title: 'PG 共享任务' }),
-        ],
-      })
+      const items = searchCall.structuredContent.items as Array<{ title: string }>
+      expect(items.map(i => i.title)).toEqual(['PG 较新个人任务', 'PG 共享任务'])
     }
     finally {
       await pg.close()
     }
   }, 20_000)
 
-  it('keeps deterministicUuidFromSeed byte-for-byte compatible with @yunlefun/todo/domain', async () => {
-    const { deterministicUuid } = await import('../../../../packages/cli/src/domain.js')
-    for (const seed of [
-      'yunle-todo-bot-step-v1:12345678-1234-4234-8234-1234567890ab:0:第一步',
-      'hello-world-seed',
-      'yunle-todo:中文:🚀',
-    ]) {
-      expect(await deterministicUuidFromSeed(seed)).toBe(deterministicUuid(seed))
+  it('suppresses duplicate side effects on personal replay across SQLite and D1, preserves reminders timezone, and survives post-commit title lookup failures', async () => {
+    const fixedNowMs = Date.parse('2026-12-29T08:00:00Z')
+    const nowSec = Math.floor(fixedNowMs / 1000)
+    const limits = {
+      maxOwnedLists: 10,
+      maxJoinedLists: 20,
+      maxMembersPerList: 10,
+      maxTasksPerList: 50,
+      maxActiveInvitesPerList: 50,
+    }
+
+    for (const [label, store] of [
+      [
+        'sqlite',
+        createSqliteTodoStore(),
+      ],
+      [
+        'd1',
+        createD1TodoStore(),
+      ],
+    ] as const) {
+      const eventHub = createTodoEventHub()
+      let personalEvents = 0
+      let pushSchedules = 0
+      const unsub = eventHub.subscribe('uid-alice', (e) => {
+        if (e.type === 'todos_changed')
+          personalEvents += 1
+      })
+      const app = new Hono()
+      app.route('/internal/bot/todos', createBotDelegationRoutes({
+        store,
+        sharedStore: store,
+        sharedLimits: limits,
+        secret: DELEGATION_SECRET,
+        allowedSubjects: ['uid-alice'],
+        requireSubjectAllowlist: true,
+        requireAccountStatusCheck: true,
+        checkAccountStatus: async () => 'allow',
+        eventHub,
+        onTodosChanged: () => {
+          pushSchedules += 1
+        },
+        now: () => fixedNowMs,
+      }))
+      const typedApp = app as unknown as ReturnType<typeof createServerApp>
+
+      // Wall-clock reminder preserves caller timezone; invalid calendar date rejected
+      const badDate = await callSignedMcpTool(typedApp, 'uid-alice', 'todo_create_task', {
+        scope: 'personal',
+        taskId: randomUUID(),
+        mutationId: randomUUID(),
+        listId: null,
+        title: `非法日期-${label}`,
+        reminderAt: '2027-02-30T12:30:00Z',
+      }, nowSec)
+      expect(badDate.isError).toBe(true)
+      expect(badDate.structuredContent).toMatchObject({ statusCode: 400 })
+
+      const payload = {
+        scope: 'personal',
+        taskId: randomUUID(),
+        mutationId: randomUUID(),
+        listId: null,
+        title: `幂等提醒-${label}`,
+        timeZone: 'Asia/Shanghai',
+        reminderAt: '2026-12-30T09:00:00',
+      }
+      const r1 = await callSignedMcpTool(typedApp, 'uid-alice', 'todo_create_task', payload, nowSec)
+      const r2 = await callSignedMcpTool(typedApp, 'uid-alice', 'todo_create_task', payload, nowSec)
+      expect(r1.isError).toBe(false)
+      expect(r1.structuredContent).toMatchObject({
+        replayed: false,
+        record: {
+          value: {
+            isReminderOn: true,
+            reminderDateTime: {
+              dateTime: '2026-12-30T09:00:00',
+              timeZone: 'Asia/Shanghai',
+            },
+          },
+        },
+      })
+      expect(r2.isError).toBe(false)
+      expect(r2.structuredContent).toMatchObject({ replayed: true })
+      expect(personalEvents).toBe(1)
+      expect(pushSchedules).toBe(1)
+
+      // Legacy signed create also retries with a fresh nonce and the same receipt.
+      const path = '/internal/bot/todos/create'
+      const body = JSON.stringify({
+        taskId: randomUUID(),
+        mutationId: randomUUID(),
+        title: label,
+      })
+      const create = () => app.request(path, {
+        method: 'POST',
+        headers: signDelegationHeaders({
+          path,
+          uid: 'uid-alice',
+          bodyText: body,
+          timestampSec: nowSec,
+        }),
+        body,
+      })
+      const first = await create()
+      const retry = await create()
+      expect(first.status).toBe(200)
+      expect(retry.status).toBe(200)
+      expect(await retry.json()).toEqual(await first.json())
+      expect(personalEvents).toBe(2)
+      expect(pushSchedules).toBe(2)
+      unsub()
+    }
+
+    // Post-commit list title lookup failure MUST still succeed and emit notifications
+    const rawStore = createSqliteTodoStore()
+    const listId = randomUUID()
+    const listMut = await validateMutationRequest({
+      mutationId: randomUUID(),
+      id: listId,
+      kind: 'list',
+      version: 0,
+      value: { title: '目标个人清单' },
+    }, { isWebClient: false, dialect: rawStore.dialect })
+    await rawStore.applyMutation('uid-alice', listMut)
+
+    const sharedListId = randomUUID()
+    const membershipId = randomUUID()
+    await rawStore.createSharedList({
+      id: sharedListId,
+      ownerUid: 'uid-alice',
+      title: '目标共享清单',
+      ownerDisplayName: 'Alice',
+      membershipInstanceId: membershipId,
+      nowIso: new Date(fixedNowMs).toISOString(),
+      limits,
+    })
+
+    const flakyStore = {
+      ...rawStore,
+      async exportLiveRecords(): Promise<never> {
+        throw new Error('simulated post-commit personal read failure')
+      },
+      async listSharedLists(): Promise<never> {
+        throw new Error('simulated post-commit shared read failure')
+      },
+    }
+    const eventHub = createTodoEventHub()
+    const seenTypes: string[] = []
+    const unsubFlaky = eventHub.subscribe('uid-alice', e => seenTypes.push(e.type))
+    let flakyPushes = 0
+    const flakyApp = new Hono()
+    flakyApp.route('/internal/bot/todos', createBotDelegationRoutes({
+      store: flakyStore,
+      sharedStore: flakyStore,
+      sharedLimits: limits,
+      secret: DELEGATION_SECRET,
+      allowedSubjects: ['uid-alice'],
+      requireSubjectAllowlist: true,
+      requireAccountStatusCheck: true,
+      checkAccountStatus: async () => 'allow',
+      eventHub,
+      onTodosChanged: () => {
+        flakyPushes += 1
+      },
+      now: () => fixedNowMs,
+    }))
+    const typedFlaky = flakyApp as unknown as ReturnType<typeof createServerApp>
+
+    const pRes = await callSignedMcpTool(typedFlaky, 'uid-alice', 'todo_create_task', {
+      scope: 'personal',
+      taskId: randomUUID(),
+      mutationId: randomUUID(),
+      listId,
+      title: '个人提交成功但标题查询失败',
+    }, nowSec)
+    expect(pRes.isError).toBe(false)
+    expect(flakyPushes).toBe(1)
+
+    const sRes = await callSignedMcpTool(typedFlaky, 'uid-alice', 'todo_create_task', {
+      scope: 'shared',
+      taskId: randomUUID(),
+      mutationId: randomUUID(),
+      listId: sharedListId,
+      membershipInstanceId: membershipId,
+      title: '共享提交成功但标题查询失败',
+    }, nowSec)
+    expect(sRes.isError).toBe(false)
+    expect(seenTypes).toEqual(['todos_changed', 'shared_lists_changed'])
+    unsubFlaky()
+  })
+
+  it('degrades gracefully when shared storage is not ready and maps ExportSnapshotConflictError vs unexpected errors', async () => {
+    const fixedNowMs = Date.parse('2026-12-29T08:00:00Z')
+    const nowSec = Math.floor(fixedNowMs / 1000)
+    const rawStore = createSqliteTodoStore()
+    const seedMut = await validateMutationRequest({
+      mutationId: randomUUID(),
+      id: randomUUID(),
+      kind: 'task',
+      version: 0,
+      value: { title: '个人任务保留', status: 'notStarted' },
+    }, { isWebClient: false, dialect: rawStore.dialect })
+    await rawStore.applyMutation('uid-alice', seedMut)
+
+    const notReadySharedStore = {
+      ...rawStore,
+      async listSharedLists(): Promise<never> {
+        throw new SharedStorageNotReadyError()
+      },
+    }
+    const app = new Hono()
+    app.route('/internal/bot/todos', createBotDelegationRoutes({
+      store: rawStore,
+      sharedStore: notReadySharedStore,
+      sharedLimits: {
+        maxOwnedLists: 10,
+        maxJoinedLists: 20,
+        maxMembersPerList: 10,
+        maxTasksPerList: 50,
+        maxActiveInvitesPerList: 5,
+      },
+      secret: DELEGATION_SECRET,
+      allowedSubjects: ['uid-alice'],
+      requireSubjectAllowlist: true,
+      requireAccountStatusCheck: true,
+      checkAccountStatus: async () => 'allow',
+      now: () => fixedNowMs,
+    }))
+    const typedApp = app as unknown as ReturnType<typeof createServerApp>
+
+    const listsCall = await callSignedMcpTool(typedApp, 'uid-alice', 'todo_list_lists', {}, nowSec)
+    expect(listsCall.isError).toBe(false)
+    expect(listsCall.structuredContent).toMatchObject({ sharedListsAvailable: false, sharedLists: [] })
+
+    const allSearchCall = await callSignedMcpTool(typedApp, 'uid-alice', 'todo_search_tasks', { scope: 'all' }, nowSec)
+    expect(allSearchCall.isError).toBe(false)
+    expect(allSearchCall.structuredContent).toMatchObject({ totalCount: 1, sharedListsAvailable: false })
+
+    const sharedSearchCall = await callSignedMcpTool(typedApp, 'uid-alice', 'todo_search_tasks', { scope: 'shared' }, nowSec)
+    expect(sharedSearchCall.isError).toBe(true)
+    expect(sharedSearchCall.structuredContent).toMatchObject({ statusCode: 503, error: 'shared_storage_not_ready' })
+
+    const conflictStore = {
+      ...rawStore,
+      async exportLiveRecords(): Promise<never> {
+        throw new ExportSnapshotConflictError()
+      },
+    }
+    const conflictApp = new Hono()
+    conflictApp.route('/internal/bot/todos', createBotDelegationRoutes({
+      store: conflictStore,
+      secret: DELEGATION_SECRET,
+      allowedSubjects: ['uid-alice'],
+      requireSubjectAllowlist: true,
+      requireAccountStatusCheck: true,
+      checkAccountStatus: async () => 'allow',
+      now: () => fixedNowMs,
+    }))
+    const conflictCall = await callSignedMcpTool(conflictApp as unknown as ReturnType<typeof createServerApp>, 'uid-alice', 'todo_list_lists', {}, nowSec)
+    expect(conflictCall.isError).toBe(true)
+    expect(conflictCall.structuredContent).toMatchObject({ statusCode: 503, error: 'export_conflict' })
+
+    const boomStore = {
+      ...rawStore,
+      async exportLiveRecords(): Promise<never> {
+        throw new Error('sensitive internal stack detail')
+      },
+    }
+    const boomApp = new Hono()
+    boomApp.route('/internal/bot/todos', createBotDelegationRoutes({
+      store: boomStore,
+      secret: DELEGATION_SECRET,
+      allowedSubjects: ['uid-alice'],
+      requireSubjectAllowlist: true,
+      requireAccountStatusCheck: true,
+      checkAccountStatus: async () => 'allow',
+      now: () => fixedNowMs,
+    }))
+    const boomRes = await callSignedMcp(boomApp as unknown as ReturnType<typeof createServerApp>, 'uid-alice', {
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'tools/call',
+      params: { name: 'todo_list_lists', arguments: {} },
+    }, nowSec)
+    expect(boomRes.status).toBe(200)
+    const boomJson = await boomRes.json()
+    expect(boomJson).toMatchObject({
+      error: { code: -32603, message: 'Internal error' },
+    })
+    expect(JSON.stringify(boomJson)).not.toContain('sensitive internal stack detail')
+  })
+
+  it('preserves pre-change reminder mutation receipts and reports unavailable shared store accurately on personal search', async () => {
+    const fixedNowMs = Date.parse('2026-12-29T08:00:00Z')
+    const nowSec = Math.floor(fixedNowMs / 1000)
+    const store = createSqliteTodoStore()
+
+    // Seed pre-change receipts: (a) explicit-offset verbatim string, (b) offset-free stored with timeZone='UTC'
+    const explicitTaskId = randomUUID()
+    const explicitMutationId = randomUUID()
+    const legacyExplicitMut = await validateMutationRequest({
+      mutationId: explicitMutationId,
+      id: explicitTaskId,
+      kind: 'task',
+      version: 0,
+      value: {
+        title: '旧版显式偏移提醒',
+        status: 'notStarted',
+        importance: 'normal',
+        isReminderOn: true,
+        reminderDateTime: {
+          dateTime: '2026-12-30T09:00:00Z',
+          timeZone: 'UTC',
+        },
+      },
+    }, { isWebClient: false, dialect: store.dialect })
+    await store.applyMutation('uid-alice', legacyExplicitMut)
+
+    const wallTaskId = randomUUID()
+    const wallMutationId = randomUUID()
+    const legacyWallMut = await validateMutationRequest({
+      mutationId: wallMutationId,
+      id: wallTaskId,
+      kind: 'task',
+      version: 0,
+      value: {
+        title: '旧版无偏移提醒',
+        status: 'notStarted',
+        importance: 'normal',
+        isReminderOn: true,
+        reminderDateTime: {
+          dateTime: '2026-12-30T09:00:00',
+          timeZone: 'UTC',
+        },
+      },
+    }, { isWebClient: false, dialect: store.dialect })
+    await store.applyMutation('uid-alice', legacyWallMut)
+
+    // App with NO sharedStore configured
+    const app = new Hono()
+    app.route('/internal/bot/todos', createBotDelegationRoutes({
+      store,
+      secret: DELEGATION_SECRET,
+      allowedSubjects: ['uid-alice'],
+      requireSubjectAllowlist: true,
+      requireAccountStatusCheck: true,
+      checkAccountStatus: async () => 'allow',
+      now: () => fixedNowMs,
+    }))
+    const typedApp = app as unknown as ReturnType<typeof createServerApp>
+
+    const replayExplicit = await callSignedMcpTool(typedApp, 'uid-alice', 'todo_create_task', {
+      scope: 'personal',
+      taskId: explicitTaskId,
+      mutationId: explicitMutationId,
+      listId: null,
+      title: '旧版显式偏移提醒',
+      reminderAt: '2026-12-30T09:00:00Z',
+    }, nowSec)
+    expect(replayExplicit.isError).toBe(false)
+    expect(replayExplicit.structuredContent).toMatchObject({
+      replayed: true,
+      taskId: explicitTaskId,
+      record: {
+        value: {
+          reminderDateTime: {
+            dateTime: '2026-12-30T09:00:00Z',
+            timeZone: 'UTC',
+          },
+        },
+      },
+    })
+
+    const replayWall = await callSignedMcpTool(typedApp, 'uid-alice', 'todo_create_task', {
+      scope: 'personal',
+      taskId: wallTaskId,
+      mutationId: wallMutationId,
+      listId: null,
+      title: '旧版无偏移提醒',
+      timeZone: 'Asia/Shanghai',
+      reminderAt: '2026-12-30T09:00:00',
+    }, nowSec)
+    expect(replayWall.isError).toBe(false)
+    expect(replayWall.structuredContent).toMatchObject({
+      replayed: true,
+      taskId: wallTaskId,
+    })
+
+    // Mismatched payload with same mutationId MUST still fail with 409 mutation_reused
+    const reused = await callSignedMcpTool(typedApp, 'uid-alice', 'todo_create_task', {
+      scope: 'personal',
+      taskId: wallTaskId,
+      mutationId: wallMutationId,
+      listId: null,
+      title: '被篡改的标题',
+      timeZone: 'Asia/Shanghai',
+      reminderAt: '2026-12-30T09:00:00',
+    }, nowSec)
+    expect(reused.isError).toBe(true)
+    expect(reused.structuredContent).toMatchObject({
+      statusCode: 409,
+      error: 'mutation_reused',
+    })
+
+    // Personal-only search with no sharedStore reports sharedListsAvailable: false
+    const personalSearch = await callSignedMcpTool(typedApp, 'uid-alice', 'todo_search_tasks', {
+      scope: 'personal',
+    }, nowSec)
+    expect(personalSearch.isError).toBe(false)
+    expect(personalSearch.structuredContent).toMatchObject({
+      sharedListsAvailable: false,
+      totalCount: 2,
+    })
+  })
+
+  it('matches golden deterministic UUID vectors for @yunlefun/todo/domain parity', async () => {
+    const vectors: Array<[string, string]> = [
+      ['yunle-todo-bot-step-v1:12345678-1234-4234-8234-1234567890ab:0:第一步', 'b0dda07f-0014-5e80-a338-72aeaddee8fe'],
+      ['hello-world-seed', 'b3f75180-bd84-58cc-95ba-085efc91139b'],
+      ['yunle-todo:中文:🚀', 'f54a1820-723e-58f1-b8ed-0647d4adf172'],
+    ]
+    for (const [seed, expected] of vectors) {
+      expect(await deterministicUuidFromSeed(seed)).toBe(expected)
     }
   })
 })

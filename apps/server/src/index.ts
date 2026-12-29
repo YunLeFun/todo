@@ -48,33 +48,14 @@ export { createSelfHostedAuthVerifier, type SelfHostedAuthVerifierOptions } from
 export { type AuthPrincipal, AuthVerificationError, type AuthVerifier } from './auth/types.js'
 export { type AuthMode, DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS, type OAuthClientRegistration, resolveServerConfig, type ServerConfig } from './config.js'
 export {
-  type BotCompactTask,
   type BotCreateTaskV2Outcome,
   BotDomainError,
-  type BotInboxSummary,
   type BotListsDirectoryResult,
-  type BotPersonalListSummary,
   type BotSearchTasksResult,
-  type BotTaskChecklistItem,
   type BotTaskDetail,
-  type BotTaskImportance,
-  type BotTaskLinkedResource,
-  type BotTodoScope,
-  type BotTodoSearchScope,
   createTodoDomainService,
-  deterministicBotStepId,
   deterministicUuidFromSeed,
-  normalizeBotDueDateTime,
-  normalizeChecklistInput,
-  normalizeLinkedResourcesInput,
-  normalizePersonalTagsInput,
-  projectPersonalCompactTask,
-  projectPersonalListDirectory,
-  projectPersonalTaskDetail,
-  projectSharedCompactTask,
-  projectSharedTaskDetail,
   type TodoDomainServiceDeps,
-  validateStrictDateKey,
 } from './domain/todo-domain.js'
 export {
   createMembershipAuthorityChecker,

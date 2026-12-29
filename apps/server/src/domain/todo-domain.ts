@@ -2,6 +2,7 @@ import type { EntitlementResolver } from '../entitlements/types.js'
 import type {
   SharedListLimits,
   SharedListRole,
+  SharedListSnapshot,
   SharedListStore,
   SharedListSummary,
   SharedTaskChecklistItem,
@@ -18,6 +19,7 @@ import type {
 } from '../todo/types.js'
 import { sha256Bytes } from '../crypto.js'
 import { isValidTimeZone } from '../integrations/todo-summary.js'
+import { SharedStorageNotReadyError } from '../shared/types.js'
 import {
   MAX_SHARED_CHECKLIST_ITEMS,
   MAX_SHARED_LINKED_RESOURCES,
@@ -36,6 +38,7 @@ import {
 } from '../todo/validation.js'
 
 const DATE_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
+const STRICT_ISO_DATETIME_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2}|[+-]\d{4})?$/i
 const VALID_IMPORTANCE = new Set(['low', 'normal', 'high'])
 const PERSONAL_MAX_TAGS = 20
 const PERSONAL_MAX_TAG_LENGTH = 64
@@ -159,6 +162,7 @@ export interface BotSearchTasksResult {
   totalCount: number
   returnedCount: number
   truncated: boolean
+  sharedListsAvailable?: boolean
 }
 
 export interface BotTaskDetail {
@@ -190,6 +194,7 @@ export type BotCreateTaskV2Outcome
     listId: string | null
     taskId: string
     version: number
+    replayed: boolean
     record: TodoRecord
     task: BotTaskDetail
   }
@@ -304,23 +309,72 @@ export function validateStrictDateKey(
   return trimmed
 }
 
+function resolveValidatedTimeZone(timeZoneRaw: unknown): string {
+  if (timeZoneRaw === undefined || timeZoneRaw === null)
+    return 'Asia/Shanghai'
+  if (typeof timeZoneRaw !== 'string')
+    throw new MutationValidationError(400, 'invalid_time_zone', 'timeZone 必须是字符串')
+  assertSafeString(timeZoneRaw, 'invalid_time_zone', 'timeZone')
+  const tz = timeZoneRaw.trim()
+  if (!tz || !isValidTimeZone(tz))
+    throw new MutationValidationError(400, 'invalid_time_zone', 'timeZone 不是有效的 IANA 时区')
+  return tz
+}
+
 /**
- * Normalize a Bot due-date input (`YYYY-MM-DD` or ISO timestamp) and optional IANA timezone.
+ * Strictly validate an ISO-8601 date-time string including real calendar date,
+ * wall-clock bounds, and timezone offset bounds.
+ */
+export function parseStrictIsoDateTime(
+  raw: unknown,
+  code = 'invalid_date',
+  label = '日期时间',
+): { raw: string, hasExplicitOffset: boolean } {
+  if (typeof raw !== 'string')
+    throw new MutationValidationError(400, code, `${label} 必须是 ISO 日期时间字符串`)
+  assertSafeString(raw, code, label)
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 64)
+    throw new MutationValidationError(400, code, `${label} 格式无效`)
+  const match = STRICT_ISO_DATETIME_RE.exec(trimmed)
+  if (!match)
+    throw new MutationValidationError(400, code, `${label} 不是合法的 ISO 日期时间格式`)
+
+  validateStrictDateKey(match[1], code, label)
+  const hour = Number(match[2])
+  const minute = Number(match[3])
+  const second = match[4]
+    ? Number(match[4])
+    : 0
+  if (hour > 23 || minute > 59 || second > 59)
+    throw new MutationValidationError(400, code, `${label} 的时分秒超出有效范围`)
+
+  const offset = match[5]
+  if (offset && offset.toUpperCase() !== 'Z') {
+    const compact = offset.replace(':', '')
+    const offsetHour = Number(compact.slice(1, 3))
+    const offsetMinute = Number(compact.slice(3, 5))
+    if (offsetHour > 14 || offsetMinute > 59 || (offsetHour === 14 && offsetMinute > 0))
+      throw new MutationValidationError(400, code, `${label} 的时区偏移超出有效范围`)
+  }
+  const parsedMs = Date.parse(trimmed)
+  if (Number.isNaN(parsedMs))
+    throw new MutationValidationError(400, code, `${label} 不是合法的日期时间`)
+
+  return {
+    raw: trimmed,
+    hasExplicitOffset: Boolean(offset),
+  }
+}
+
+/**
+ * Normalize a Bot due-date input (`YYYY-MM-DD` or strict ISO timestamp) and optional IANA timezone.
  */
 export function normalizeBotDueDateTime(
   raw: unknown,
   timeZoneRaw?: unknown,
 ): { dateTime: string, timeZone: string } {
-  let timeZone = 'Asia/Shanghai'
-  if (timeZoneRaw !== undefined && timeZoneRaw !== null) {
-    if (typeof timeZoneRaw !== 'string')
-      throw new MutationValidationError(400, 'invalid_time_zone', 'timeZone 必须是字符串')
-    assertSafeString(timeZoneRaw, 'invalid_time_zone', 'timeZone')
-    const tz = timeZoneRaw.trim()
-    if (!tz || !isValidTimeZone(tz))
-      throw new MutationValidationError(400, 'invalid_time_zone', 'timeZone 不是有效的 IANA 时区')
-    timeZone = tz
-  }
+  const timeZone = resolveValidatedTimeZone(timeZoneRaw)
   if (typeof raw !== 'string')
     throw new MutationValidationError(400, 'invalid_date', 'dueDate 必须是日期字符串')
   assertSafeString(raw, 'invalid_date', 'dueDate')
@@ -334,10 +388,9 @@ export function normalizeBotDueDateTime(
       timeZone,
     }
   }
-  if (Number.isNaN(Date.parse(trimmed)))
-    throw new MutationValidationError(400, 'invalid_date', 'dueDate 不是合法的 ISO 日期')
+  const parsed = parseStrictIsoDateTime(trimmed, 'invalid_date', 'dueDate')
   return {
-    dateTime: trimmed,
+    dateTime: parsed.raw,
     timeZone,
   }
 }
@@ -861,9 +914,42 @@ function parseRequiredUuidField(raw: unknown, code: string, label: string): stri
   return canonical
 }
 
+function parseTimestampMs(iso: string): number {
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms)
+    ? ms
+    : 0
+}
+
+function appendSharedSnapshotCandidates(
+  snapshot: SharedListSnapshot,
+  candidates: SearchCandidate[],
+): void {
+  const header = snapshot.list
+  for (const task of snapshot.tasks) {
+    if (task.deletedAt !== null || !task.value)
+      continue
+    const compact = projectSharedCompactTask(task, {
+      listId: header.id,
+      listTitle: header.title,
+      listRevision: header.listRevision,
+      membershipInstanceId: header.membershipInstanceId,
+    })
+    candidates.push({
+      compact,
+      searchableText: buildSearchableText(
+        task.value.title,
+        readTaskNotes(task.value.body),
+        compact.tags,
+        readChecklist(task.value.checklistItems),
+      ),
+    })
+  }
+}
+
 /**
- * Create the pure, transport-agnostic Todo domain service used by `/internal/bot/todos/v2/*`
- * and future protocol adapters (such as Remote MCP).
+ * Create the pure, transport-agnostic Todo domain service shared across
+ * `/v1/todo/mcp` and `/internal/bot/todos/mcp`.
  */
 export function createTodoDomainService(deps: TodoDomainServiceDeps) {
   const nowFn = deps.now ?? (() => Date.now())
@@ -879,12 +965,25 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
         sharedListsAvailable: false,
       }
     }
-    const sharedLists = await deps.sharedStore.listSharedLists(uid)
-    return {
-      inbox,
-      personalLists,
-      sharedLists,
-      sharedListsAvailable: true,
+    try {
+      const sharedLists = await deps.sharedStore.listSharedLists(uid)
+      return {
+        inbox,
+        personalLists,
+        sharedLists,
+        sharedListsAvailable: true,
+      }
+    }
+    catch (error) {
+      if (error instanceof SharedStorageNotReadyError) {
+        return {
+          inbox,
+          personalLists,
+          sharedLists: [],
+          sharedListsAvailable: false,
+        }
+      }
+      throw error
     }
   }
 
@@ -1020,54 +1119,34 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
       }
     }
 
+    let sharedListsAvailable = Boolean(deps.sharedStore)
     if (shouldQueryShared) {
       if (!deps.sharedStore) {
         if (scope === 'shared')
           throw new BotDomainError(503, 'shared_lists_unavailable', '当前存储后端不支持共享清单')
+        sharedListsAvailable = false
       }
       else if (scope === 'shared' && typeof listIdFilter === 'string') {
         const snapRes = await deps.sharedStore.getSharedListSnapshot(uid, listIdFilter)
         if (snapRes.status === 'forbidden')
           throw new BotDomainError(403, 'not_a_member', '你已不在该共享清单中')
-        if (snapRes.status === 'ok') {
-          const header = snapRes.snapshot.list
-          for (const task of snapRes.snapshot.tasks) {
-            if (task.deletedAt !== null || !task.value)
-              continue
-            const compact = projectSharedCompactTask(task, {
-              listId: header.id,
-              listTitle: header.title,
-              listRevision: header.listRevision,
-              membershipInstanceId: header.membershipInstanceId,
-            })
-            candidates.push({
-              compact,
-              searchableText: buildSearchableText(task.value.title, readTaskNotes(task.value.body), compact.tags, readChecklist(task.value.checklistItems)),
-            })
-          }
-        }
+        if (snapRes.status === 'ok')
+          appendSharedSnapshotCandidates(snapRes.snapshot, candidates)
       }
       else {
-        const lists = await deps.sharedStore.listSharedLists(uid)
-        for (const list of lists) {
-          const snapRes = await deps.sharedStore.getSharedListSnapshot(uid, list.id)
-          if (snapRes.status !== 'ok')
-            continue
-          const header = snapRes.snapshot.list
-          for (const task of snapRes.snapshot.tasks) {
-            if (task.deletedAt !== null || !task.value)
-              continue
-            const compact = projectSharedCompactTask(task, {
-              listId: header.id,
-              listTitle: header.title,
-              listRevision: header.listRevision,
-              membershipInstanceId: header.membershipInstanceId,
-            })
-            candidates.push({
-              compact,
-              searchableText: buildSearchableText(task.value.title, readTaskNotes(task.value.body), compact.tags, readChecklist(task.value.checklistItems)),
-            })
+        try {
+          const lists = await deps.sharedStore.listSharedLists(uid)
+          for (const list of lists) {
+            const snapRes = await deps.sharedStore.getSharedListSnapshot(uid, list.id)
+            if (snapRes.status === 'ok')
+              appendSharedSnapshotCandidates(snapRes.snapshot, candidates)
           }
+        }
+        catch (error) {
+          if (error instanceof SharedStorageNotReadyError && scope === 'all')
+            sharedListsAvailable = false
+          else
+            throw error
         }
       }
     }
@@ -1091,9 +1170,15 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
     })
 
     filtered.sort((a, b) => {
-      const updatedDiff = b.compact.updatedAt.localeCompare(a.compact.updatedAt)
-      if (updatedDiff !== 0)
-        return updatedDiff
+      const timeDiff = parseTimestampMs(b.compact.updatedAt) - parseTimestampMs(a.compact.updatedAt)
+      if (timeDiff !== 0)
+        return timeDiff
+      const scopeDiff = a.compact.scope.localeCompare(b.compact.scope)
+      if (scopeDiff !== 0)
+        return scopeDiff
+      const listDiff = (a.compact.listId ?? '').localeCompare(b.compact.listId ?? '')
+      if (listDiff !== 0)
+        return listDiff
       return a.compact.taskId.localeCompare(b.compact.taskId)
     })
 
@@ -1103,6 +1188,7 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
       totalCount: filtered.length,
       returnedCount: sliced.length,
       truncated: filtered.length > sliced.length,
+      sharedListsAvailable,
     }
   }
 
@@ -1198,15 +1284,12 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
       importance = rawInput.importance as BotTaskImportance
     }
 
+    const timeZone = resolveValidatedTimeZone(rawInput.timeZone)
     const notes = parseOptionalCreateText(rawInput.notes, 'invalid_value', 'notes', NOTE_MAX_CODE_POINTS)
     const hasDueDate = rawInput.dueDate !== undefined && rawInput.dueDate !== null
     const dueDateTime = hasDueDate
-      ? normalizeBotDueDateTime(rawInput.dueDate, rawInput.timeZone)
+      ? normalizeBotDueDateTime(rawInput.dueDate, timeZone)
       : null
-    if (!hasDueDate && rawInput.timeZone !== undefined && rawInput.timeZone !== null) {
-      if (typeof rawInput.timeZone !== 'string' || !isValidTimeZone(rawInput.timeZone.trim()))
-        throw new MutationValidationError(400, 'invalid_time_zone', 'timeZone 不是有效的 IANA 时区')
-    }
 
     const checklistItems = rawInput.checklistItems !== undefined
       ? await normalizeChecklistInput(rawInput.checklistItems, taskId)
@@ -1230,15 +1313,19 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
         ? validateStrictDateKey(rawInput.myDayDate, 'invalid_my_day_date', 'myDayDate')
         : null
 
-      let reminderAt: string | null = null
+      let parsedReminder: ReturnType<typeof parseStrictIsoDateTime> | null = null
+      let reminderDateTime: { dateTime: string, timeZone: string } | null = null
       if (rawInput.reminderAt !== undefined && rawInput.reminderAt !== null) {
-        if (typeof rawInput.reminderAt !== 'string')
-          throw new MutationValidationError(400, 'invalid_value', 'reminderAt 必须是合法的 ISO 时间字符串')
-        assertSafeString(rawInput.reminderAt, 'invalid_value', 'reminderAt')
-        const trimmedReminder = rawInput.reminderAt.trim()
-        if (!trimmedReminder || trimmedReminder.length > 64 || Number.isNaN(Date.parse(trimmedReminder)))
-          throw new MutationValidationError(400, 'invalid_value', 'reminderAt 必须是合法的 ISO 时间字符串')
-        reminderAt = trimmedReminder
+        parsedReminder = parseStrictIsoDateTime(rawInput.reminderAt, 'invalid_value', 'reminderAt')
+        reminderDateTime = parsedReminder.hasExplicitOffset
+          ? {
+              dateTime: parsedReminder.raw,
+              timeZone: 'UTC',
+            }
+          : {
+              dateTime: parsedReminder.raw,
+              timeZone,
+            }
       }
 
       const tags = rawInput.tags !== undefined
@@ -1262,12 +1349,9 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
         value.dueDateTime = dueDateTime
       if (myDayDate)
         value.myDayDate = myDayDate
-      if (reminderAt) {
+      if (reminderDateTime) {
         value.isReminderOn = true
-        value.reminderDateTime = {
-          dateTime: reminderAt,
-          timeZone: 'UTC',
-        }
+        value.reminderDateTime = reminderDateTime
       }
       if (tags && tags.length > 0)
         value.tags = tags
@@ -1293,7 +1377,7 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
         maxTasks = entitlements.limits.maxTasks
       }
 
-      const result = await deps.store.applyMutation(
+      let result = await deps.store.applyMutation(
         uid,
         mutation,
         undefined,
@@ -1301,6 +1385,42 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
           ? { maxTasks }
           : undefined,
       )
+
+      // Preserve idempotency compatibility with pre-change receipts that stored offset-free reminders with timeZone='UTC'
+      if (
+        result.status === 'conflict'
+        && result.error === 'mutation_reused'
+        && parsedReminder
+        && !parsedReminder.hasExplicitOffset
+        && timeZone !== 'UTC'
+      ) {
+        const legacyMutation = await validateMutationRequest({
+          mutationId,
+          id: taskId,
+          kind: 'task',
+          version: 0,
+          value: {
+            ...value,
+            reminderDateTime: {
+              dateTime: parsedReminder.raw,
+              timeZone: 'UTC',
+            },
+          },
+        }, {
+          isWebClient: false,
+          dialect: deps.store.dialect,
+        })
+        const fallbackResult = await deps.store.applyMutation(
+          uid,
+          legacyMutation,
+          undefined,
+          maxTasks !== undefined
+            ? { maxTasks }
+            : undefined,
+        )
+        if (fallbackResult.status === 'ok' && fallbackResult.replayed === true)
+          result = fallbackResult
+      }
 
       if (result.status === 'limit_exceeded') {
         throw new BotDomainError(
@@ -1330,10 +1450,15 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
         : null
       const listTitleById = new Map<string, string>()
       if (actualListId) {
-        const liveRecords = await deps.store.exportLiveRecords(uid)
-        const listRecord = liveRecords.find(r => r.kind === 'list' && r.id.toLowerCase() === actualListId && r.deletedAt === null && r.value !== null)
-        if (listRecord?.value)
-          listTitleById.set(actualListId, (listRecord.value as TodoListValue).title)
+        try {
+          const liveRecords = await deps.store.exportLiveRecords(uid)
+          const listRecord = liveRecords.find(r => r.kind === 'list' && r.id.toLowerCase() === actualListId && r.deletedAt === null && r.value !== null)
+          if (listRecord?.value)
+            listTitleById.set(actualListId, (listRecord.value as TodoListValue).title)
+        }
+        catch {
+          // Never fail a committed write or skip downstream notifications due to title lookup failure
+        }
       }
 
       return {
@@ -1341,6 +1466,7 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
         listId: actualListId,
         taskId: result.record.id,
         version: result.record.version,
+        replayed: Boolean(result.replayed),
         record: result.record,
         task: projectPersonalTaskDetail(result.record, listTitleById),
       }
@@ -1452,10 +1578,15 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
     }
 
     let listTitle = '共享清单'
-    const sharedLists = await deps.sharedStore.listSharedLists(uid)
-    const matchedList = sharedLists.find(item => item.id.toLowerCase() === listId)
-    if (matchedList)
-      listTitle = matchedList.title
+    try {
+      const sharedLists = await deps.sharedStore.listSharedLists(uid)
+      const matchedList = sharedLists.find(item => item.id.toLowerCase() === listId)
+      if (matchedList)
+        listTitle = matchedList.title
+    }
+    catch {
+      // Never fail a committed write or skip shared change notifications due to title lookup failure
+    }
 
     return {
       scope: 'shared',

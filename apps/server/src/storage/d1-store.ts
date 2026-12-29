@@ -188,6 +188,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
               return {
                 status: 'ok',
                 record: mapTodoRow(currentRow),
+                replayed: true,
               }
             }
             return {
@@ -196,6 +197,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
                 ...cachedRecord,
                 createdAt: cachedRecord.createdAt ?? null,
               },
+              replayed: true,
             }
           }
           return { status: 'conflict', error: 'mutation_reused' }
@@ -500,10 +502,12 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           if (mutRow.request_hash === mutation.requestHash) {
             const cachedRecord = JSON.parse(mutRow.response_json) as TodoRecord
             const freshRow = batchResults[4]?.results?.[0] as RawTodoRecordRow | undefined
+            const isFreshWrite = Boolean(freshRow && freshRow.attempt_id === attemptId)
             if (freshRow && Number(freshRow.version) === cachedRecord.version) {
               return {
                 status: 'ok',
                 record: mapTodoRow(freshRow),
+                replayed: !isFreshWrite,
               }
             }
             return {
@@ -512,6 +516,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
                 ...cachedRecord,
                 createdAt: cachedRecord.createdAt ?? null,
               },
+              replayed: !isFreshWrite,
             }
           }
           return { status: 'conflict', error: 'mutation_reused' }

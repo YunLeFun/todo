@@ -1,4 +1,21 @@
+import type { Context } from 'hono'
+
 const textDecoder = new TextDecoder()
+
+/**
+ * Safely retrieve Cloudflare Workers `executionCtx.waitUntil` when running inside Workers.
+ */
+export function tryGetWaitUntil(c: Context): ((promise: Promise<unknown>) => void) | undefined {
+  try {
+    const execCtx = c.executionCtx
+    if (execCtx && typeof execCtx.waitUntil === 'function')
+      return promise => execCtx.waitUntil(promise)
+  }
+  catch {
+    // c.executionCtx throws outside Cloudflare Workers runtime
+  }
+  return undefined
+}
 
 export class BodyTooLargeError extends Error {
   readonly status = 413 as const

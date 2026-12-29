@@ -7,7 +7,7 @@ import type { TodoStore } from '../todo/store.js'
 import { Buffer } from 'node:buffer'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { Hono } from 'hono'
-import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit } from '../http-utils.js'
+import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit, tryGetWaitUntil } from '../http-utils.js'
 import { handleTodoMcpJsonRpc } from '../mcp/todo-mcp.js'
 import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
 import {
@@ -37,18 +37,6 @@ export interface CreateBotDelegationRoutesOptions {
   onTodosChanged?: (uid: string, waitUntil?: (promise: Promise<unknown>) => void) => void
   now?: () => number
   maxSkewSeconds?: number
-}
-
-function tryGetWaitUntil(c: Context): ((promise: Promise<unknown>) => void) | undefined {
-  try {
-    const execCtx = c.executionCtx
-    if (execCtx && typeof execCtx.waitUntil === 'function')
-      return promise => execCtx.waitUntil(promise)
-  }
-  catch {
-    // c.executionCtx throws outside Cloudflare Workers runtime
-  }
-  return undefined
 }
 
 function constantTimeEqualHexOrString(actual: string, expected: string): boolean {
@@ -368,6 +356,8 @@ export function createBotDelegationRoutes(options: CreateBotDelegationRoutesOpti
       c.header('Cache-Control', 'private, no-store')
 
       if (result.status === 'ok') {
+        if (result.replayed)
+          return c.json({ record: result.record }, 200)
         options.eventHub?.publish(auth.uid, 'mutation')
         try {
           options.onTodosChanged?.(auth.uid, tryGetWaitUntil(c))

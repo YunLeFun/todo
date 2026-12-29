@@ -115,12 +115,19 @@ function buildCorsMiddleware(allowedOrigins: string[]) {
       'DELETE',
       'OPTIONS',
     ],
-    allowHeaders: ['Authorization', 'Content-Type', 'If-None-Match'],
+    allowHeaders: [
+      'Authorization',
+      'Content-Type',
+      'If-None-Match',
+      'MCP-Protocol-Version',
+      'Mcp-Session-Id',
+    ],
     exposeHeaders: [
       'Yunle-Todo-Subject',
       'Content-Disposition',
       'Retry-After',
       'ETag',
+      'WWW-Authenticate',
     ],
     maxAge: 86_400,
     credentials: false,
@@ -256,8 +263,78 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     await next()
     applyBaselineApiHeaders(c)
   })
+  app.use('/.well-known/*', corsMiddleware)
   app.use('/api/auth/oauth2/token', corsMiddleware)
   app.use('/api/auth/oauth2/userinfo', corsMiddleware)
+
+  const selfHostedIssuer = `${config.authOrigin.replace(/\/+$/, '')}/api/auth`
+  const protectedResourceMetadata = () => ({
+    resource: config.todoResource,
+    authorization_servers: [
+      config.authMode === 'external'
+        ? config.externalAuthIssuer
+        : selfHostedIssuer,
+    ],
+    scopes_supported: ['todos:read', 'todos:write'],
+    bearer_methods_supported: ['header'],
+  })
+  const authServerMetadata = () => (
+    config.authMode === 'self-hosted'
+      ? {
+          issuer: selfHostedIssuer,
+          authorization_endpoint: `${selfHostedIssuer}/oauth2/authorize`,
+          token_endpoint: `${selfHostedIssuer}/oauth2/token`,
+          userinfo_endpoint: `${selfHostedIssuer}/oauth2/userinfo`,
+          response_types_supported: ['code'],
+          grant_types_supported: ['authorization_code', 'refresh_token'],
+          code_challenge_methods_supported: ['S256'],
+          scopes_supported: [
+            'openid',
+            'profile',
+            'offline_access',
+            'todos:read',
+            'todos:write',
+          ],
+          token_endpoint_auth_methods_supported: ['none'],
+        }
+      : {
+          issuer: config.externalAuthIssuer,
+          authorization_endpoint: `${config.externalAuthIssuer}/oauth2/authorize`,
+          token_endpoint: `${config.externalAuthIssuer}/oauth2/token`,
+          jwks_uri: config.externalJwksUrl,
+          response_types_supported: ['code'],
+          grant_types_supported: ['authorization_code', 'refresh_token'],
+          code_challenge_methods_supported: ['S256'],
+          scopes_supported: [
+            'openid',
+            'profile',
+            'offline_access',
+            'todos:read',
+            'todos:write',
+          ],
+          token_endpoint_auth_methods_supported: ['none'],
+        }
+  )
+  app.get('/.well-known/oauth-protected-resource', (c) => {
+    c.header('Cache-Control', 'public, max-age=300')
+    applyBaselineApiHeaders(c)
+    return c.json(protectedResourceMetadata(), 200)
+  })
+  app.get('/.well-known/oauth-protected-resource/v1/todo/mcp', (c) => {
+    c.header('Cache-Control', 'public, max-age=300')
+    applyBaselineApiHeaders(c)
+    return c.json(protectedResourceMetadata(), 200)
+  })
+  app.get('/.well-known/oauth-authorization-server', (c) => {
+    c.header('Cache-Control', 'public, max-age=300')
+    applyBaselineApiHeaders(c)
+    return c.json(authServerMetadata(), 200)
+  })
+  app.get('/.well-known/oauth-authorization-server/api/auth', (c) => {
+    c.header('Cache-Control', 'public, max-age=300')
+    applyBaselineApiHeaders(c)
+    return c.json(authServerMetadata(), 200)
+  })
 
   const rawStatusMembership = new Map<string, boolean | undefined>()
   let entitlementResolverRef: EntitlementResolver | undefined
@@ -524,6 +601,17 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     maxActiveInvitesPerList: config.sharedListsMaxActiveInvitesPerList,
   }
 
+  const mcpDiscoveryOrigin = (() => {
+    if (config.publicOriginExplicit || config.authMode !== 'external')
+      return config.publicOrigin
+    try {
+      return new URL(config.todoResource).origin
+    }
+    catch {
+      return config.publicOrigin
+    }
+  })()
+
   const todoMcpRoutes = createTodoMcpRoutes({
     store,
     sharedStore: isSharedListStore(store)
@@ -531,6 +619,14 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
       : undefined,
     sharedLimits,
     authVerifier,
+    allowedOrigins: [
+      ...new Set([
+        ...config.corsOrigins,
+        config.publicOrigin,
+        mcpDiscoveryOrigin,
+      ]),
+    ],
+    resourceMetadataUrl: `${mcpDiscoveryOrigin}/.well-known/oauth-protected-resource`,
     entitlementResolver: resolvedEntitlementResolver,
     eventHub,
     onTodosChanged: integrationDispatcher
