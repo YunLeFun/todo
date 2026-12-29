@@ -68,6 +68,7 @@ export interface ValidatedMutationInput {
   removeGroup: boolean
   webListGroupMode?: 'preserve' | 'remove'
   listId: string | null
+  patchHash?: string
   requestHash: string
   preserveGroupWhenOmitted: boolean
 }

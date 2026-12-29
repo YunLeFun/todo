@@ -231,6 +231,120 @@ function acceptsJson(acceptHeader: string | undefined): boolean {
 function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
   const domain = createTodoDomainService(deps)
 
+  function publish(result: Awaited<ReturnType<typeof domain.changeTask>>, ctx: TodoMcpContext) {
+    if (result.scope === 'personal') {
+      if (!result.replayed) {
+        deps.eventHub?.publish(ctx.uid, 'mutation')
+        try {
+          deps.onTodosChanged?.(ctx.uid, ctx.waitUntil)
+        }
+        catch {
+          // Never fail task creation because of integration push scheduling
+        }
+      }
+      return {
+        scope: result.scope,
+        listId: result.listId,
+        taskId: result.taskId,
+        version: result.version,
+        replayed: result.replayed,
+        record: result.record,
+        task: result.task,
+      }
+    }
+
+    if (result.notifyUids.length > 0)
+      deps.eventHub?.publishSharedChange(result.notifyUids)
+    return {
+      scope: result.scope,
+      listId: result.listId,
+      taskId: result.taskId,
+      version: result.version,
+      listRevision: result.listRevision,
+      membershipInstanceId: result.membershipInstanceId,
+      task: result.task,
+    }
+  }
+
+  function editTool(complete: boolean): TodoMcpToolDefinition {
+    const uuid = { type: 'string', format: 'uuid' }
+    const tags = {
+      type: 'array',
+      items: { type: 'string' },
+      maxItems: 20,
+    }
+    const steps = (key: string) => ({
+      type: 'array',
+      items: {
+        type: 'object',
+        required: [key],
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string' },
+          displayName: { type: 'string' },
+          isChecked: { type: 'boolean' },
+        },
+      },
+    })
+    return {
+      name: complete ? 'todo_complete_task' : 'todo_update_task',
+      description: `${complete ? '完成非重复待办。' : '在原任务追加备注、增减标签或按稳定 ID 增改步骤。'}先读取版本，重试沿用原 mutationId 和参数；冲突时停止并重新确认。`,
+      requiredScope: 'todos:write',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        type: 'object',
+        required: [
+          'scope',
+          'listId',
+          'taskId',
+          'mutationId',
+          'expectedVersion',
+        ],
+        additionalProperties: false,
+        properties: {
+          scope: {
+            type: 'string',
+            enum: ['personal', 'shared'],
+          },
+          taskId: uuid,
+          mutationId: uuid,
+          membershipInstanceId: uuid,
+          listId: {
+            type: ['string', 'null'],
+            format: 'uuid',
+          },
+          expectedVersion: { type: 'integer', minimum: 1, maximum: 2147483646 },
+          ...(complete
+            ? {}
+            : {
+                noteAppend: { type: 'string', minLength: 1 },
+                addTags: tags,
+                removeTags: tags,
+                addSteps: steps('displayName'),
+                updateSteps: steps('id'),
+              }),
+        },
+        if: {
+          properties: {
+            scope: { const: 'shared' },
+          },
+        },
+        then: {
+          required: ['membershipInstanceId'],
+          properties: { listId: uuid },
+        },
+        else: {
+          not: {
+            required: ['membershipInstanceId'],
+          },
+        },
+      },
+      async execute(args, ctx) {
+        return publish(await domain.changeTask(ctx.uid, args, complete), ctx)
+      },
+    }
+  }
+
   return [
     {
       name: 'todo_list_lists',
@@ -526,40 +640,11 @@ function buildTodoMcpTools(deps: TodoMcpHandlerDeps): TodoMcpToolDefinition[] {
       },
       async execute(args, ctx) {
         const result = await domain.createTaskV2(ctx.uid, ctx.clientId, args)
-        if (result.scope === 'personal') {
-          if (!result.replayed) {
-            deps.eventHub?.publish(ctx.uid, 'mutation')
-            try {
-              deps.onTodosChanged?.(ctx.uid, ctx.waitUntil)
-            }
-            catch {
-              // Never fail task creation because of integration push scheduling
-            }
-          }
-          return {
-            scope: result.scope,
-            listId: result.listId,
-            taskId: result.taskId,
-            version: result.version,
-            replayed: result.replayed,
-            record: result.record,
-            task: result.task,
-          }
-        }
-
-        if (result.notifyUids.length > 0)
-          deps.eventHub?.publishSharedChange(result.notifyUids)
-        return {
-          scope: result.scope,
-          listId: result.listId,
-          taskId: result.taskId,
-          version: result.version,
-          listRevision: result.listRevision,
-          membershipInstanceId: result.membershipInstanceId,
-          task: result.task,
-        }
+        return publish(result, ctx)
       },
     },
+    editTool(false),
+    editTool(true),
   ]
 }
 
@@ -799,8 +884,8 @@ async function handleSingleTodoMcpMessage(
 }
 
 /**
- * Handle a stateless Streamable HTTP MCP JSON-RPC 2.0 request (single message or batch array).
- * Shared between `/v1/todo/mcp` (OAuth2 Bearer) and `/internal/bot/todos/mcp` (signed delegation).
+ * Handle a stateless Streamable HTTP MCP JSON-RPC 2.0 request (single message or batch array)
+ * for `/v1/todo/mcp` (OAuth2 Bearer).
  */
 export async function handleTodoMcpJsonRpc(
   body: unknown,

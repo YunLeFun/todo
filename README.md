@@ -113,6 +113,8 @@ ylf-todo tasks                                 # 拉取当前项目未完成待�
 
 完整命令说明、环境变量与安全设计见 [`packages/cli/README.md`](packages/cli/README.md)。
 
+若通过小云 Bot、`el-bot` 或其他兼容 MCP 的 AI 客户端直接接入云待办，请参阅 [Remote MCP 连接与授权规范](docs/mcp.md)（统一入口 `/v1/todo/mcp`）。
+
 ## 质量校验与文档生成
 
 ```bash

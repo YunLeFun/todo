@@ -21,3 +21,18 @@ export function stripActionDeepLinkQuery(pathname: string, search: string): stri
     ? `${pathname}?${cleanQuery}`
     : pathname
 }
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export function parseSharedTaskLink(params: URLSearchParams) {
+  const listId = params.get('listId')
+  const taskId = params.get('taskId')
+  if (params.get('scope') !== 'shared' || ['scope', 'listId', 'taskId'].some(key => params.getAll(key).length !== 1)
+    || !listId || !uuid.test(listId) || !taskId || !uuid.test(taskId)) {
+    return null
+  }
+  return {
+    listId: listId.toLowerCase(),
+    taskId: taskId.toLowerCase(),
+  }
+}

@@ -11,7 +11,7 @@ import { savePendingInvite } from '@/features/shared/pending-invite'
 import { useSharedListsStore } from '@/features/shared/store'
 import { createReminderScheduler, createTodoRealtimeClient, getNotificationPermission } from '@/features/sync'
 import { activateTagColors } from '../sync/tags'
-import { parseActionDeepLink, stripActionDeepLinkQuery } from './action-deep-link'
+import { parseActionDeepLink, parseSharedTaskLink, stripActionDeepLinkQuery } from './action-deep-link'
 import AppSidebar from './AppSidebar.vue'
 import MobileTabBar from './MobileTabBar.vue'
 import { GUEST_PARTITION, useTodoStore } from './store'
@@ -379,19 +379,40 @@ onMounted(async () => {
   reminderScheduler.reconcile(store.tasks)
   flushMicrosoftFlashToast(store.activeUid)
   handleServerMicrosoftCallbackQuery()
-  const hadActionDeepLink = handleActionDeepLinkQuery()
+  const url = new URL(window.location.href)
+  const sharedRequest = url.searchParams.getAll('scope').includes('shared')
+  const link = parseSharedTaskLink(url.searchParams)
+  const initialUid = uid.value
+  const initialSession = sessionId.value
+  if (sharedRequest) {
+    for (const key of ['scope', 'listId', 'taskId'])
+      url.searchParams.delete(key)
+    window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash)
+  }
+  const hadActionDeepLink = sharedRequest || handleActionDeepLinkQuery()
   syncRealtimeState()
   await initialPartitionPromise
   if (hadActionDeepLink)
     store.clearPendingStartupSharedList()
+  if (sharedRequest && !isAuthenticated.value)
+    showToast({ message: '请登录后重新打开共享待办链接', tone: 'warning' })
   if (isAuthenticated.value && uid.value) {
     maybeOpenGuestMigrationPrompt()
     void refreshProfile()
     void sharedStore.syncProfileIfNeeded(displayName.value, avatarUrl.value)
     if (hadActionDeepLink) {
       await sharedStore.refreshInventory()
-      if (sharedStore.activeSharedListId)
+      if (sharedRequest) {
+        const sameSession = () => isAuthenticated.value && uid.value === initialUid && sessionId.value === initialSession && store.activeUid === initialUid
+        if (!sameSession())
+          return
+        const opened = link && await sharedStore.openSharedTask(link.listId, link.taskId)
+        if (!opened && sameSession())
+          showToast({ message: '共享待办不可用，请检查链接、网络或清单访问权限', tone: 'warning' })
+      }
+      else if (sharedStore.activeSharedListId) {
         void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
+      }
     }
     else {
       await applyPendingStartupSharedList(uid.value)

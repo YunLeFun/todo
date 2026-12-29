@@ -257,7 +257,17 @@ final class SharedListsStore {
     }
 
     func refreshSnapshot(listId: String, force: Bool = false) async {
-        guard let uid = activeUid else { return }
+        _ = await loadSnapshot(listId: listId, force: force)
+    }
+
+    func canOpenSharedTask(listId: String, taskId: String) async -> Bool {
+        guard await loadSnapshot(listId: listId, force: true),
+              let snapshot = snapshotsByListId[listId] else { return false }
+        return snapshot.tasks.contains { $0.id == taskId && $0.deletedAt == nil && $0.value != nil }
+    }
+
+    private func loadSnapshot(listId: String, force: Bool = false) async -> Bool {
+        guard let uid = activeUid else { return false }
         let sessionId = activeSessionId
         let startEpoch = listEpochByListId[listId, default: 0]
         let startMembershipId = currentMembershipInstanceId(for: listId)
@@ -287,7 +297,7 @@ final class SharedListsStore {
                 sessionId: sessionId,
                 startEpoch: startEpoch,
                 reqSeq: reqSeq
-            ) else { return }
+            ) else { return false }
 
             switch result {
             case .notModified(let etag):
@@ -305,19 +315,20 @@ final class SharedListsStore {
                 } else if let appliedRev = appliedMutationRevisionByListId[listId],
                           compareRevisions(snapshot.list.listRevision, appliedRev) < 0
                 {
-                    // Stale 200 snapshot older than an already-applied mutation must not roll back UI.
-                    return
+                    // Access was confirmed. Keep the newer snapshot for this membership.
+                    return snapshotsByListId[listId]?.list.membershipInstanceId == snapshot.list.membershipInstanceId
                 }
                 snapshotRevisionByListId[listId] = etag ?? snapshot.list.listRevision
                 snapshotsByListId[listId] = snapshot
                 reconcileSummaryWithSnapshot(snapshot)
             }
+            return true
         } catch let apiError as SharedApiError where apiError.code == "not_a_member" {
             guard activeUid == uid,
                   activeSessionId == sessionId,
                   listEpochByListId[listId, default: 0] == startEpoch,
                   currentMembershipInstanceId(for: listId) == startMembershipId
-            else { return }
+            else { return false }
             purgeListLocal(listId, notifyReason: "你已不在该共享清单中，已返回个人待办")
         } catch {
             if isCurrentListSession(
@@ -330,6 +341,7 @@ final class SharedListsStore {
                 lastErrorMessage = error.localizedDescription
             }
         }
+        return false
     }
 
     func createSharedList(title: String) async throws -> SharedListSummary {

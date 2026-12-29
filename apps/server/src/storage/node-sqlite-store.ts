@@ -58,6 +58,7 @@ import {
   StoreUnavailableError,
 } from '../todo/store.js'
 import { canonicalJsonStringify, measurePgJsonbTextBytes } from '../todo/validation.js'
+import { decodePatchReceipt, patchReceiptQuery } from './patch-receipt.js'
 import { createNodeSqliteSharedStore } from './shared-sqlite-store.js'
 import {
   appendAttachmentToTaskValue,
@@ -192,6 +193,11 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           hasMore,
         }
       })
+    },
+
+    async readPatchReceipt(uid, mutationId, hash, shared) {
+      const { sql, args } = patchReceiptQuery(uid, mutationId, shared)
+      return withSqliteGuard(() => decodePatchReceipt(db.prepare(sql).get(...args), hash, Boolean(shared)))
     },
 
     async applyMutation(

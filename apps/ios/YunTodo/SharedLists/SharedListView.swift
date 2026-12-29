@@ -50,6 +50,15 @@ struct SharedListView: View {
         let sessionId: String?
     }
 
+    private func openLinkedTask() {
+        guard let link = container.pendingSharedTaskLink, link.listId == listId else { return }
+        container.pendingSharedTaskLink = nil
+        selectedTaskForDetail = store.snapshotsByListId[listId]?.tasks.first {
+            $0.id == link.taskId && $0.deletedAt == nil && $0.value != nil
+        }
+        if selectedTaskForDetail == nil { container.sharedLinkError = "共享待办已不可用" }
+    }
+
     var body: some View {
         let summary = store.lists.first(where: { $0.id == listId })
         let snapshot = store.snapshotsByListId[listId]
@@ -472,8 +481,10 @@ struct SharedListView: View {
             optimisticCompletedIds.removeAll()
             externalCelebrationTriggers.removeAll()
             completionCoordinator.clearAll()
+            openLinkedTask()
             await store.refreshSnapshot(listId: listId)
         }
+        .onChange(of: container.pendingSharedTaskLink) { _, _ in openLinkedTask() }
         .onChange(of: store.activeUid) { _, _ in
             quickAddTitle = ""
             activeGroupQuickAddId = nil

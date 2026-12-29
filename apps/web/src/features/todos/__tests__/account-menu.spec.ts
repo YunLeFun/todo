@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
 import { sharedTokenManager, useAuth } from '@/features/auth'
 import AccountMenu from '../AccountMenu.vue'
-import { parseActionDeepLink, stripActionDeepLinkQuery } from '../action-deep-link'
+import { parseActionDeepLink, parseSharedTaskLink, stripActionDeepLinkQuery } from '../action-deep-link'
 import { STARTUP_VIEW_STORAGE_KEY } from '../startup-view'
 import { useTodoStore } from '../store'
 
@@ -477,4 +477,15 @@ describe('accountMenu data & integrations submenu', () => {
       cleanup()
     }
   })
+})
+
+it('requires an unambiguous shared list and task pair', () => {
+  const listId = crypto.randomUUID()
+  const taskId = crypto.randomUUID()
+  const params = new URLSearchParams({ scope: 'shared', listId, taskId })
+  expect(parseSharedTaskLink(params)).toEqual({ listId, taskId })
+  params.append('taskId', taskId)
+  expect(parseSharedTaskLink(params)).toBeNull()
+  params.delete('listId')
+  expect(parseSharedTaskLink(params)).toBeNull()
 })

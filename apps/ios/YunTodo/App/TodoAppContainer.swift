@@ -130,6 +130,23 @@ final class TodoAppContainer {
     private(set) var pendingGuestMigrationPrompt: GuestMigrationPrompt?
     private(set) var pendingLoginURL: URL? = nil
     var smartAddSavedNotice: SmartAddSavedNotice?
+    struct SharedTaskLink: Equatable {
+        let id = UUID()
+        let listId: String
+        let taskId: String
+
+        init?(_ query: [String: String]) {
+            guard query["scope"] == "shared", query["view"] == nil,
+                  let list = UUID(uuidString: query["listId"] ?? ""),
+                  let task = UUID(uuidString: query["taskId"] ?? "") else { return nil }
+            listId = list.uuidString.lowercased()
+            taskId = task.uuidString.lowercased()
+        }
+    }
+
+    var sharedLinkError: String?
+    var pendingSharedTaskLink: SharedTaskLink?
+    private var sharedLinkRequest: UUID?
     var pendingDeepLinkTaskId: String?
     var pendingSharedInviteInput: String?
     var isQuickAddPresented: Bool = false
@@ -330,6 +347,10 @@ final class TodoAppContainer {
             Task { @MainActor [weak self] in
                 // observeSnapshot immediately replays the current session on registration.
                 guard let self, self.authSnapshot != snapshot else { return }
+                if self.authSnapshot.uid != snapshot.uid || self.authSnapshot.sessionId != snapshot.sessionId || snapshot.status != .authenticated {
+                    self.pendingSharedTaskLink = nil
+                    self.sharedLinkRequest = nil
+                }
                 self.authSnapshot = snapshot
                 self.applyAuthSnapshotToRepository(snapshot)
                 self.syncSharedHint(for: snapshot)
@@ -1178,6 +1199,36 @@ final class TodoAppContainer {
         case "quick-add":
             handleQuickAddDeepLink(query: query)
         case "open":
+            sharedLinkRequest = nil
+            pendingSharedTaskLink = nil
+            sharedLinkError = nil
+            if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "scope" }) == true,
+               query?["scope"] != "personal" {
+                pendingDeepLinkTaskId = nil
+                requestedFilterKey = nil
+                guard let query, let link = SharedTaskLink(query) else {
+                    sharedLinkError = "共享待办链接无效"
+                    return
+                }
+                guard authSnapshot.status == .authenticated, let uid = authSnapshot.uid,
+                      sharedListsStore.activeUid == uid else {
+                    sharedLinkError = "请登录后重新打开共享待办链接"
+                    return
+                }
+                sharedLinkRequest = link.id
+                Task { [weak self] in
+                    guard let self else { return }
+                    let available = await sharedListsStore.canOpenSharedTask(listId: link.listId, taskId: link.taskId)
+                    guard sharedLinkRequest == link.id, authSnapshot.uid == uid else { return }
+                    sharedLinkRequest = nil
+                    if available {
+                        pendingSharedTaskLink = link
+                    } else if sharedListsStore.removedListNotice == nil {
+                        sharedLinkError = "共享待办不可用，请检查网络或清单访问权限"
+                    }
+                }
+                return
+            }
             if let view = query?["view"]?.trimmingCharacters(in: .whitespacesAndNewlines), !view.isEmpty {
                 requestedFilterKey = view
             } else if let listId = query?["listId"]?.trimmingCharacters(in: .whitespacesAndNewlines), !listId.isEmpty {

@@ -82,6 +82,20 @@ struct TodoRootView: View {
         } message: {
             Text(container.pendingGuestMigrationPrompt?.alertMessage ?? "")
         }
+        .alert("无法打开共享待办", isPresented: Binding(
+            get: { container.sharedLinkError != nil },
+            set: { if !$0 { container.sharedLinkError = nil } }
+        )) {
+            Button("确定", role: .cancel) { container.sharedLinkError = nil }
+        } message: {
+            Text(container.sharedLinkError ?? "")
+        }
+        .onChange(of: container.pendingSharedTaskLink, initial: true) { _, link in
+            guard let link else { return }
+            pendingStartupSharedListId = nil
+            selectedTaskForDetail = nil
+            selectRoute(.shared(link.listId))
+        }
         .onChange(of: container.pendingDeepLinkTaskId, initial: true) { _, newTaskId in
             guard let newTaskId else { return }
             pendingStartupSharedListId = nil

@@ -615,6 +615,20 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     }
   }
 
+  async function openSharedTask(listId: string, taskId: string): Promise<boolean> {
+    const scope = ensureScopeMatches()
+    if (!scope || !checkOnline())
+      return false
+    const snapshot = await refreshSnapshot(listId, { force: true }).catch(() => null)
+    if (!snapshot || currentScope()?.key !== scope.key || snapshot.list.id !== listId
+      || !snapshot.tasks.some(task => task.id === taskId && !task.deletedAt && task.value)) {
+      return false
+    }
+    todoStore.activeNav = { type: 'shared', listId }
+    selectedTaskId.value = taskId
+    return true
+  }
+
   async function selectSharedList(listId: string): Promise<void> {
     todoStore.activeNav = { type: 'shared', listId }
     await refreshSnapshot(listId).catch(() => null)
@@ -1224,6 +1238,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     syncProfileIfNeeded,
     refreshInventory,
     refreshSnapshot,
+    openSharedTask,
     selectSharedList,
     createSharedList,
     updateSharedList,

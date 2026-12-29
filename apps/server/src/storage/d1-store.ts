@@ -58,6 +58,7 @@ import {
   StoreUnavailableError,
 } from '../todo/store.js'
 import { canonicalJsonStringify, measurePgJsonbTextBytes } from '../todo/validation.js'
+import { decodePatchReceipt, patchReceiptQuery } from './patch-receipt.js'
 import { createD1SharedStore } from './shared-d1-store.js'
 import {
   appendAttachmentToTaskValue,
@@ -156,6 +157,11 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           hasMore,
         }
       })
+    },
+
+    async readPatchReceipt(uid, mutationId, hash, shared) {
+      const { sql, args } = patchReceiptQuery(uid, mutationId, shared)
+      return withD1Guard(async () => decodePatchReceipt(await db.prepare(sql).bind(...args).first(), hash, Boolean(shared)))
     },
 
     async applyMutation(

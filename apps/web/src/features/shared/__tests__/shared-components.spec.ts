@@ -249,8 +249,9 @@ describe('shared project list UI components', () => {
       getDeploymentId: () => 'dep-drawer',
       isOnline: () => true,
     })
-    await sharedStore.selectSharedList(listId)
-    sharedStore.selectedTaskId = taskId
+    expect(await sharedStore.openSharedTask(listId, taskId)).toBe(true)
+    expect(sharedStore.selectedTaskId).toBe(taskId)
+    expect(sharedStore.activeSharedListId).toBe(listId)
 
     const el = document.body.appendChild(document.createElement('div'))
     const app = createApp(SharedTaskDetailDrawer)

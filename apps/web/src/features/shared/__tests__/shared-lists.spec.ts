@@ -986,6 +986,28 @@ describe('useSharedListsStore', () => {
     expect(sharedStore.snapshotsByListId.get(listId)?.list.allowCollaboratorDelete).toBe(true)
   })
 
+  it('does not open a cached or personal task after a shared link loses access', async () => {
+    const store = useSharedListsStore()
+    const getSnapshot = vi.fn().mockRejectedValue(new SharedApiError(403, 'not_a_member', 'removed'))
+    store.configureDeps({
+      apiClient: { getSnapshot } as unknown as SharedApiClient,
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: 'u-1',
+        sessionId: 'sess-1',
+        profile: null,
+        profileScopeGranted: true,
+      }),
+      getDeploymentId: () => 'dep-link',
+      isOnline: () => true,
+    })
+    const previous = useTodoStore().activeNav
+    expect(await store.openSharedTask('list-id', 'task-id')).toBe(false)
+    expect(getSnapshot).toHaveBeenCalledWith('list-id', expect.objectContaining({ knownRevision: null }))
+    expect(store.selectedTaskId).toBeNull()
+    expect(useTodoStore().activeNav).toEqual(previous)
+  })
+
   it('syncProfileIfNeeded forwards avatarUrl, deduplicates unchanged pairs, and re-syncs when avatar changes or clears', async () => {
     const upsertProfile = vi.fn<SharedApiClient['upsertProfile']>(async (displayName, scope) => ({
       displayName,

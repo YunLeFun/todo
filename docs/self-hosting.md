@@ -280,7 +280,9 @@ pnpm server:artifact
 >      pnpm server:migrate:pg -- --only 20261228010000_simulation_cleanup.sql
 >      pnpm server:migrate:pg -- --only 20261229010000_task_last_activity.sql
 >      pnpm server:migrate:pg -- --only 20261229020000_todo_apply_replayed.sql
+>      pnpm server:migrate:pg -- --only 20261229030000_todo_patch_hash.sql
 >    ```
+>    在启用 MCP 更新与完成工具前执行 `20261229030000_todo_patch_hash.sql`，确保跨午夜重试仍能识别原操作。SQLite 和 D1 复用原有回执表。
 >    注意：`20261229020000_todo_apply_replayed.sql` 是个人任务幂等重放识别及 MCP 重放副作用抑制（不重复触发 SSE / 推送）的前置迁移。
 >    个人回执裁剪与批量清理已完成待办还需在 SQLite/D1 侧应用 `0011_todo_mutations_retention.sql`（Node 本地 SQLite 启动自动应用；D1 通过 `wrangler d1 migrations apply` 应用）。
 >    可直接在 Docker Compose 的 `.env` 中覆盖防滥用上限变量（`docker-compose.yml` 已透传至容器）：`TODO_SHARED_MAX_OWNED_LISTS`（默认 `20`）、`TODO_SHARED_MAX_JOINED_LISTS`（`50`）、`TODO_SHARED_MAX_MEMBERS_PER_LIST`（`20`）、`TODO_SHARED_MAX_TASKS_PER_LIST`（`300`）、`TODO_SHARED_MAX_ACTIVE_INVITES_PER_LIST`（`5`）。使用方式见 [shared-lists.md](./shared-lists.md)。

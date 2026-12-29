@@ -338,6 +338,34 @@ nonisolated final class SharedListsTests: XCTestCase {
     }
 
     @MainActor
+    func testSharedLinkRequiresLiveTaskAndFreshAccess() async {
+        let (client, store, task) = await loadedSharedList()
+        let live = await store.canOpenSharedTask(listId: "list-1", taskId: task.id)
+        XCTAssertTrue(live)
+        var newer = task
+        newer.version += 1
+        client.mutateHandler = { _, _, _, _, _, _ in
+            SharedMutationOutcome(task: newer, listRevision: "11")
+        }
+        _ = try? await store.mutateTask(listId: "list-1", taskId: task.id, expectedVersion: 1, value: newer.value)
+        let afterStaleSnapshot = await store.canOpenSharedTask(listId: "list-1", taskId: task.id)
+        XCTAssertTrue(afterStaleSnapshot)
+        XCTAssertEqual(store.snapshotsByListId["list-1"]?.tasks.first?.version, newer.version)
+        XCTAssertNil(client.lastKnownRevisionSent)
+        let missing = await store.canOpenSharedTask(listId: "list-1", taskId: "other")
+        XCTAssertFalse(missing)
+        client.snapshotHandler = { _, _ in throw URLError(.notConnectedToInternet) }
+        let offline = await store.canOpenSharedTask(listId: "list-1", taskId: task.id)
+        XCTAssertFalse(offline)
+        client.snapshotHandler = { _, _ in
+            throw SharedApiError(status: 403, code: "not_a_member", message: "removed")
+        }
+        let revoked = await store.canOpenSharedTask(listId: "list-1", taskId: task.id)
+        XCTAssertFalse(revoked)
+        XCTAssertNil(store.snapshotsByListId["list-1"])
+    }
+
+    @MainActor
     func testSharedChimeWaitsForSuccessfulMutationAndIgnoresReplays() async throws {
         let (client, store, task) = await loadedSharedList()
         var plays = 0

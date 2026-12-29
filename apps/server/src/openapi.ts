@@ -2435,6 +2435,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           summary: 'OAuth 2.0 受保护资源元数据（RFC 9728 / MCP 自动发现）',
           operationId: 'getOAuthProtectedResourceMetadata',
           responses: {
+            404: { description: '当前部署的资源或签发方与该发现路径不匹配' },
             200: {
               description: '返回 resource 与 authorization_servers',
               content: {
@@ -2452,25 +2453,9 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           summary: 'OAuth 2.0 受保护资源元数据（MCP 路径变体，RFC 9728）',
           operationId: 'getTodoMcpOAuthProtectedResourceMetadata',
           responses: {
+            404: { description: '当前部署的资源或签发方与该发现路径不匹配' },
             200: {
               description: '返回 resource 与 authorization_servers',
-              content: {
-                'application/json': {
-                  schema: { type: 'object' },
-                },
-              },
-            },
-          },
-        },
-      },
-      '/.well-known/oauth-authorization-server': {
-        get: {
-          tags: ['MCP'],
-          summary: 'OAuth 2.0 授权服务器元数据（RFC 8414 / MCP 自动发现）',
-          operationId: 'getOAuthAuthorizationServerMetadata',
-          responses: {
-            200: {
-              description: '返回 issuer、authorization_endpoint、token_endpoint 与 PKCE S256 能力',
               content: {
                 'application/json': {
                   schema: { type: 'object' },
@@ -2486,6 +2471,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           summary: 'OAuth 2.0 授权服务器元数据（自建 /api/auth issuer 发现路径，RFC 8414）',
           operationId: 'getSelfHostedOAuthAuthorizationServerMetadata',
           responses: {
+            404: { description: '当前部署的资源或签发方与该发现路径不匹配' },
             200: {
               description: '返回 issuer、authorization_endpoint、token_endpoint 与 PKCE S256 能力',
               content: {
@@ -2501,7 +2487,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
         post: {
           tags: ['MCP'],
           summary: '无状态 Streamable HTTP MCP（JSON-RPC 2.0）入口',
-          description: '通过 OAuth2 Bearer 访问令牌暴露云待办领域工具：仅含 `todos:read` 时可见 `todo_list_lists` / `todo_search_tasks` / `todo_get_task`，包含 `todos:write` 时额外开放幂等创建工具 `todo_create_task`（显式区分 `personal` 与 `shared` 作用域）。支持单条或 1–20 条批处理 JSON-RPC 2.0 请求；纯通知/纯响应返回 HTTP `202`；同时在 `content[0].text` 输出完整 JSON 与 `structuredContent` 以兼容 `2025-03-26` 及以上客户端；携带非白名单 `Origin` 返回 `403`。',
+          description: '通过 OAuth2 Bearer 访问令牌暴露云待办领域工具：仅含 `todos:read` 时可见 `todo_list_lists` / `todo_search_tasks` / `todo_get_task`，包含 `todos:write` 时额外开放 `todo_create_task`、`todo_update_task` 和 `todo_complete_task`，后两者要求 expectedVersion、mutationId，并按稳定步骤 ID 和标签增量修改或完成非重复任务（显式区分 `personal` 与 `shared` 作用域）。支持单条或 1–20 条批处理 JSON-RPC 2.0 请求；纯通知/纯响应返回 HTTP `202`；同时在 `content[0].text` 输出完整 JSON 与 `structuredContent` 以兼容 `2025-03-26` 及以上客户端；携带非白名单 `Origin` 返回 `403`。',
           operationId: 'postTodoMcp',
           security: [
             { bearerAuth: [] },

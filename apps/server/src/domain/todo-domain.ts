@@ -17,7 +17,7 @@ import type {
   TodoStatus,
   TodoTaskValue,
 } from '../todo/types.js'
-import { sha256Bytes } from '../crypto.js'
+import { sha256Bytes, sha256Hex } from '../crypto.js'
 import { isValidTimeZone } from '../integrations/todo-summary.js'
 import { SharedStorageNotReadyError } from '../shared/types.js'
 import {
@@ -27,6 +27,7 @@ import {
   validateSharedUuid,
 } from '../shared/validation.js'
 import {
+  canonicalJsonStringify,
   codePointLength,
   hasUnpairedSurrogate,
   isPlainObject,
@@ -947,9 +948,102 @@ function appendSharedSnapshotCandidates(
   }
 }
 
+async function patchTaskValue(current: TodoTaskValue | SharedTaskValue, input: Record<string, unknown>, mutationId: string) {
+  const value: Record<string, unknown> = { ...current }
+  if (input.noteAppend !== undefined) {
+    if (typeof input.noteAppend !== 'string' || !input.noteAppend.trim())
+      throw new MutationValidationError(400, 'invalid_value', '追加备注不能为空')
+    assertSafeString(input.noteAppend, 'invalid_value', 'noteAppend')
+    const body = current.body
+    if (body != null && typeof body !== 'string' && (!isPlainObject(body) || typeof body.content !== 'string' || (body.contentType && body.contentType !== 'text')))
+      throw new BotDomainError(409, 'unsupported_body', '当前备注格式不支持安全追加')
+    const old = readTaskNotes(body)
+    const content = (old
+      ? `${old}\n\n`
+      : '') + input.noteAppend.trim()
+    if (codePointLength(content) > NOTE_MAX_CODE_POINTS)
+      throw new MutationValidationError(400, 'invalid_value', '追加后备注过长')
+    value.body = {
+      ...(isPlainObject(body)
+        ? body
+        : {}),
+      content,
+      contentType: 'text',
+    }
+  }
+  const add = input.addTags === undefined
+    ? []
+    : normalizePersonalTagsInput(input.addTags)
+  const remove = new Set((input.removeTags === undefined
+    ? []
+    : normalizePersonalTagsInput(input.removeTags)).map(t => t.toLowerCase()))
+  if (add.some(t => remove.has(t.toLowerCase())))
+    throw new MutationValidationError(400, 'invalid_tags', '不能同时添加和移除相同标签')
+  if (add.length || remove.size) {
+    const kept = (current.tags ?? []).filter(t => !remove.has(normalizeTagName(t).toLowerCase()))
+    const existing = new Set(kept.map(t => normalizeTagName(t).toLowerCase()))
+    const tags = normalizePersonalTagsInput([
+      ...kept,
+      ...add.filter(t => !existing.has(t.toLowerCase())),
+    ])
+    if (tags.length)
+      value.tags = tags
+    else
+      delete value.tags
+  }
+  const added = input.addSteps === undefined
+    ? []
+    : await normalizeChecklistInput(input.addSteps, mutationId)
+  const updates = input.updateSteps === undefined
+    ? []
+    : input.updateSteps
+  if (!Array.isArray(updates) || updates.length > MAX_SHARED_CHECKLIST_ITEMS)
+    throw new MutationValidationError(400, 'invalid_value', 'updateSteps 必须是有效的步骤数组')
+  if (added.length || updates.length) {
+    const original = current.checklistItems ?? []
+    if (!Array.isArray(original) || original.length + added.length > MAX_SHARED_CHECKLIST_ITEMS)
+      throw new MutationValidationError(400, 'invalid_value', '步骤格式或数量不符合要求')
+    const steps = [...original]
+    const seen = new Set<string>()
+    for (const update of updates) {
+      if (!isPlainObject(update) || typeof update.id !== 'string' || !update.id.trim() || seen.has(update.id) || (update.displayName === undefined && update.isChecked === undefined))
+        throw new MutationValidationError(400, 'invalid_value', '需要唯一的步骤 ID 和修改内容')
+      assertAllowedKeys(update, CHECKLIST_ALLOWED_KEYS)
+      if ((update.displayName !== undefined && typeof update.displayName !== 'string')
+        || (update.isChecked !== undefined && typeof update.isChecked !== 'boolean')) {
+        throw new MutationValidationError(400, 'invalid_value', '步骤名称必须是字符串，勾选状态必须是布尔值')
+      }
+      seen.add(update.id)
+      const matches = steps.filter(step => step?.id === update.id)
+      if (matches.length !== 1)
+        throw new BotDomainError(409, 'step_conflict', '步骤已变化，请重新确认')
+      const [step] = matches
+      const [normalized] = await normalizeChecklistInput([
+        {
+          id: update.id,
+          displayName: update.displayName ?? step.displayName,
+          isChecked: update.isChecked ?? step.isChecked,
+        },
+      ], mutationId)
+      steps[steps.indexOf(step)] = {
+        ...step,
+        ...normalized,
+      }
+    }
+    if (added.some(item => steps.some(step => step?.id === item.id)))
+      throw new BotDomainError(409, 'step_conflict', '新增步骤 ID 已存在')
+    value.checklistItems = [
+      ...steps,
+      ...added,
+    ]
+  }
+  if (input.noteAppend === undefined && !add.length && !remove.size && !updates.length && !added.length)
+    throw new MutationValidationError(400, 'invalid_value', '请提供增量修改')
+  return value
+}
+
 /**
- * Create the pure, transport-agnostic Todo domain service shared across
- * `/v1/todo/mcp` and `/internal/bot/todos/mcp`.
+ * Create the pure, transport-agnostic Todo domain service backing `/v1/todo/mcp`.
  */
 export function createTodoDomainService(deps: TodoDomainServiceDeps) {
   const nowFn = deps.now ?? (() => Date.now())
@@ -1119,7 +1213,9 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
       }
     }
 
-    let sharedListsAvailable = Boolean(deps.sharedStore)
+    let sharedListsAvailable = deps.sharedStore
+      ? (shouldQueryShared || undefined)
+      : false
     if (shouldQueryShared) {
       if (!deps.sharedStore) {
         if (scope === 'shared')
@@ -1526,23 +1622,176 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
     if (assigneeUid !== undefined)
       sharedValue.assigneeUid = assigneeUid
 
-    const validatedShared = await validateSharedMutationRequest({
+    return applyShared(uid, listId, {
       mutationId,
       taskId,
       membershipInstanceId,
       expectedVersion: 0,
       value: sharedValue,
     })
+  }
 
+  async function changeTask(uid: string, input: Record<string, unknown>, complete: boolean): Promise<BotCreateTaskV2Outcome> {
+    const { scope, expectedVersion } = input
+    if (scope !== 'personal' && scope !== 'shared')
+      throw new MutationValidationError(400, 'invalid_scope', '请指定 personal 或 shared')
+    const keys = new Set([
+      'scope',
+      'listId',
+      'taskId',
+      'mutationId',
+      'expectedVersion',
+    ])
+    if (scope === 'shared')
+      keys.add('membershipInstanceId')
+    if (!complete) {
+      for (const key of [
+        'noteAppend',
+        'addTags',
+        'removeTags',
+        'addSteps',
+        'updateSteps',
+      ])
+        keys.add(key)
+    }
+    assertAllowedKeys(input, keys)
+    if (typeof expectedVersion !== 'number' || !Number.isSafeInteger(expectedVersion) || expectedVersion < 1 || expectedVersion >= 2147483647)
+      throw new MutationValidationError(400, 'invalid_version', '请提供原任务的正整数版本号')
+    const taskId = parseRequiredUuidField(input.taskId, 'invalid_id', 'taskId')
+    const mutationId = parseRequiredUuidField(input.mutationId, 'invalid_id', 'mutationId')
+    // Hash the requested edit, never the re-read snapshot or server completion time.
+    const requestHash = await sha256Hex(canonicalJsonStringify(['mcp-edit-v1', complete, input]))
+    const nowIso = new Date(nowFn()).toISOString()
+    if (scope === 'shared') {
+      const listId = parseRequiredUuidField(input.listId, 'invalid_list_id', 'listId')
+      const membershipInstanceId = parseRequiredUuidField(input.membershipInstanceId, 'invalid_membership_instance_id', 'membershipInstanceId')
+      if (!deps.sharedStore || !deps.sharedLimits)
+        throw new BotDomainError(503, 'shared_lists_unavailable', '共享清单不可用')
+      const snap = await deps.sharedStore.getSharedListSnapshot(uid, listId)
+      if (snap.status !== 'ok')
+        throw new BotDomainError(403, 'not_a_member', '无法访问该共享清单')
+      if (snap.snapshot.list.membershipInstanceId !== membershipInstanceId)
+        throw new BotDomainError(409, 'membership_changed', '成员身份已变化，请重新确认')
+      const task = snap.snapshot.tasks.find(t => t.id === taskId && !t.deletedAt)
+      if (!task?.value || task.version !== expectedVersion) {
+        const receipt = await deps.store.readPatchReceipt?.(uid, mutationId, requestHash, { listId, membershipInstanceId })
+        if (receipt?.reused)
+          throw new BotDomainError(409, 'mutation_reused', '操作 ID 已被其他请求使用')
+        if (receipt?.task && receipt.listRevision) {
+          const { task: prior, listRevision } = receipt
+          return {
+            scope,
+            listId,
+            taskId,
+            version: prior.version,
+            listRevision,
+            membershipInstanceId,
+            notifyUids: [],
+            task: projectSharedTaskDetail(prior, {
+              listId,
+              listTitle: snap.snapshot.list.title,
+              listRevision,
+              membershipInstanceId,
+            }),
+          }
+        }
+        if (!task?.value)
+          throw new BotDomainError(404, 'task_not_found', '未找到目标共享任务')
+        throw new BotDomainError(409, 'version_conflict', '共享任务已变化，请重新确认', { task, listRevision: snap.snapshot.list.listRevision })
+      }
+      const value = await editValue(task.value)
+      return applyShared(uid, listId, {
+        taskId,
+        mutationId,
+        membershipInstanceId,
+        expectedVersion,
+        value,
+      }, requestHash)
+    }
+
+    const listId = input.listId === null
+      ? null
+      : parseRequiredUuidField(input.listId, 'invalid_list_id', 'listId')
+    const records = await deps.store.exportLiveRecords(uid)
+    const task = records.find(t => t.kind === 'task' && t.id === taskId && !t.deletedAt)
+    const current = task?.value as TodoTaskValue | null
+    const matchesList = (current?.listId?.toLowerCase() ?? null) === listId
+    if (!task || !current || !matchesList || task.version !== expectedVersion) {
+      const receipt = await deps.store.readPatchReceipt?.(uid, mutationId, requestHash)
+      if (receipt?.reused)
+        throw new BotDomainError(409, 'mutation_reused', '操作 ID 已被其他请求使用')
+      if (receipt?.record) {
+        const { record } = receipt
+        return {
+          scope,
+          listId,
+          taskId,
+          version: record.version,
+          record,
+          replayed: true,
+          task: projectPersonalTaskDetail(record, projectPersonalListDirectory(records).listTitleById),
+        }
+      }
+      if (!task || !current || !matchesList)
+        throw new BotDomainError(404, 'task_not_found', '未找到目标个人任务')
+      throw new BotDomainError(409, 'version_conflict', '个人任务已变化，请重新确认', { record: task })
+    }
+    const value = await editValue(current)
+    const mutation = await validateMutationRequest({
+      mutationId,
+      id: taskId,
+      kind: 'task',
+      version: expectedVersion,
+      value,
+    }, { isWebClient: false, dialect: deps.store.dialect })
+    const result = await deps.store.applyMutation(uid, { ...mutation, requestHash, patchHash: requestHash }, nowIso)
+    if (result.status === 'limit_exceeded')
+      throw new BotDomainError(402, 'task_limit_exceeded', '任务数量达到上限')
+    if (result.status === 'conflict')
+      throw new BotDomainError(409, result.error, '任务或操作已变化，请刷新后重新确认', { record: result.record ?? null })
+    return {
+      scope,
+      listId,
+      taskId,
+      version: result.record.version,
+      record: result.record,
+      replayed: Boolean(result.replayed),
+      task: projectPersonalTaskDetail(result.record, projectPersonalListDirectory(records).listTitleById),
+    }
+
+    async function editValue(current: TodoTaskValue | SharedTaskValue) {
+      if (complete) {
+        if (scope === 'personal' && 'recurrence' in current && current.recurrence != null)
+          throw new BotDomainError(409, 'recurrence_not_supported', '请在客户端完成重复待办以生成下期')
+        if (current.status === 'completed')
+          throw new BotDomainError(409, 'already_completed', '该任务已完成')
+        return {
+          ...current,
+          status: 'completed',
+          ...(scope === 'personal'
+            ? {
+                completedDateTime: { dateTime: nowIso, timeZone: 'UTC' },
+              }
+            : {}),
+        }
+      }
+      return patchTaskValue(current, input, mutationId)
+    }
+  }
+
+  async function applyShared(uid: string, listId: string, request: Record<string, unknown>, patchHash?: string): Promise<BotCreateTaskV2Outcome> {
+    if (!deps.sharedStore || !deps.sharedLimits)
+      throw new BotDomainError(503, 'shared_lists_unavailable', '共享清单不可用')
+    const validatedShared = await validateSharedMutationRequest(request)
     const result = await deps.sharedStore.applySharedTaskMutation({
       listId,
       actorUid: uid,
       membershipInstanceId: validatedShared.membershipInstanceId,
       mutationId: validatedShared.mutationId,
       taskId: validatedShared.taskId,
-      expectedVersion: 0,
+      expectedVersion: validatedShared.expectedVersion,
       value: validatedShared.value,
-      requestHash: validatedShared.requestHash,
+      requestHash: patchHash ?? validatedShared.requestHash,
       nowIso: new Date(nowFn()).toISOString(),
       limits: deps.sharedLimits,
     })
@@ -1610,5 +1859,6 @@ export function createTodoDomainService(deps: TodoDomainServiceDeps) {
     searchTasks,
     getTask,
     createTaskV2,
+    changeTask,
   }
 }

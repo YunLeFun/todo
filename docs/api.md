@@ -156,7 +156,7 @@ pnpm docs:openapi
 
 ## 5. 数据库迁移与微软待办导入工具
 
-- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`、`20261214020000_shared_list_collaborator_delete.sql`、`20261214030000_shared_profile_avatar.sql`、`20261214040000_rename_categories_to_tags.sql`、`20261214050000_shared_list_group_tags.sql`、`20261221010000_shared_list_admin.sql`、`20261222010000_todo_completed_cleanup_and_mutations_retention.sql`、`20261224010000_todo_record_created_at_and_timestamp_repair.sql`、`20261228010000_simulation_cleanup.sql`、`20261229010000_task_last_activity.sql`、`20261229020000_todo_apply_replayed.sql`（启用个人重放识别与 MCP 重放副作用抑制的前置迁移），亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
+- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`、`20261214020000_shared_list_collaborator_delete.sql`、`20261214030000_shared_profile_avatar.sql`、`20261214040000_rename_categories_to_tags.sql`、`20261214050000_shared_list_group_tags.sql`、`20261221010000_shared_list_admin.sql`、`20261222010000_todo_completed_cleanup_and_mutations_retention.sql`、`20261224010000_todo_record_created_at_and_timestamp_repair.sql`、`20261228010000_simulation_cleanup.sql`、`20261229010000_task_last_activity.sql`、`20261229020000_todo_apply_replayed.sql`、`20261229030000_todo_patch_hash.sql`（MCP 个人任务重放和增量更新的前置迁移），亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
 - **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`、`0006_shared_list_collaborator_delete.sql`、`0007_shared_profile_avatar.sql`、`0008_rename_categories_to_tags.sql`、`0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`、`0011_todo_mutations_retention.sql`、`0012_todo_record_created_at.sql`、`0013_todo_last_activity.sql`、`0014_shared_task_last_activity.sql`，Node 本地 SQLite 启动时自动按序应用）。
 - **记录顶层时间与无损回填**：`TodoRecord` 顶层包含不可变、服务端持有的 `createdAt: string | null`（历史迁移前记录为 `null`）与 `updatedAt: string`（均统一为 UTC `YYYY-MM-DDTHH:mm:ss.sssZ`）。普通 `/v1/todos/mutations` 不接受客户端自报历史时间；`/v1/todos/import/preview` 与 `/v1/todos/import/apply` 支持在 `version = 0` 新建记录上携带可选历史 `createdAt` / `updatedAt`（不晚于服务端当前时间 + 5 分钟，超出当前时间部分按当前时间截断，且 `todo_mutations.created_at` 始终取真实服务器时间）。`POST /v1/integrations/microsoft-todo/repair-timestamps` 免费开放（无会员门禁），使用短时只读 Graph 访问令牌读取清单任务时间并匹配主 ID、旧 CLI 稳定 ID 及存活的重导代数 ID（`:r1`、`:r2`…），仅推进 `change_seq`（不递增 `version`），无损补齐缺失的 `createdAt` 并在 `version === 1` 时修正 `updatedAt`。
 - **批量清理已完成待办**：`POST /v1/todos/completed/cleanup`（需 `todos:write`，请求体 `{ mode: 'older_than_days' | 'all', olderThanDays?, dryRun?, limit? }`，默认 `limit = 200`、最大 `500`；免费与超限用户永远放行）。`older_than_days` 仅按 `completedDateTime.dateTime`（无时区后缀按 UTC）判断，缺失或非法完成时间的任务跳过不删；`all` 模式清理全部已完成任务。删除写墓碑但不写入个人幂等回执表；非 `dryRun` 且有删除时合并触发 1 次 SSE 与集成推送，并异步回收关联 COS 附件。
@@ -255,15 +255,25 @@ iOS 开启「同步到系统日历」并授权后，保存或同步到本机的�
 
 ## Remote MCP 协议入口（`/v1/todo/mcp`）
 
-`POST /v1/todo/mcp` 提供无状态 Streamable HTTP MCP（JSON-RPC 2.0，协议版本 `2025-03-26`）接口，兼容官方 OAuth2（含 `bot-server`、`todo-cli` 及开放平台客户端）与自建模式；`GET` / `DELETE` 返回 `405` 并携带 `Allow: POST`。内部第一方免登委托入口 `POST /internal/bot/todos/mcp` 复用同一套处理器。
+`POST /v1/todo/mcp` 是云待办唯一的统一 MCP 协议入口，提供无状态 Streamable HTTP MCP（JSON-RPC 2.0，协议版本 `2025-03-26`）接口，兼容官方 OAuth2（含 `bot-server`、`todo-cli` 及开放平台客户端）与自建模式；`GET` / `DELETE` 返回 `405` 并携带 `Allow: POST`。完整的连接、OAuth 自动发现、PKCE 授权、客户端准入、工具 Schema 与联调示例见 [Remote MCP 连接与授权规范](./mcp.md)。
 
 - **Scope 分级**：
   - `todos:read`：开放只读工具 `todo_list_lists`、`todo_search_tasks`、`todo_get_task`。
-  - `todos:write`：额外开放幂等创建工具 `todo_create_task`（缺少写权限时在 `tools/list` 隐藏，直接调用返回 JSON-RPC `-32602`）。
+  - `todos:write`：额外开放 `todo_create_task`、`todo_update_task` 和 `todo_complete_task`（缺少写权限时在 `tools/list` 隐藏，直接调用返回 JSON-RPC `-32602`）。
 - **契约与边界**：
   - `todo_create_task` 显式区分 `scope: "personal" | "shared"`：`personal` 必须传 `listId`（收件箱传 `null`，清单不存在直接返回 `list_not_found`，不退回收件箱）；`shared` 必填 `listId` 与 `membershipInstanceId`，拒绝 `myDayDate` / `reminderAt` 等个人专属字段。
   - 兼容 `2025-03-26` 及以上客户端：工具成功与业务错误结果均在 `content[0].text` 输出完整序列化 JSON，并同步附带 `structuredContent`（未预期内部异常返回 JSON-RPC `-32603`）。
   - 传输安全与内容协商：强制 `Content-Type: application/json`（否则 `415`）、验证 `Accept` 接受 JSON（否则 `406`）、服务端校验 `Origin` 白名单（非白名单返回 `403`，无 `Origin` 非浏览器客户端放行）；请求体上限 `128 KiB`（超出返回 `413`）；`401` / `403 insufficient_scope` 均返回 RFC 6750 `WWW-Authenticate`（并由 CORS 暴露）。
-  - OAuth 自动发现：提供 `GET /.well-known/oauth-protected-resource`（含 `/v1/todo/mcp` 后缀变体）、`GET /.well-known/oauth-authorization-server` 与自建 issuer 路径变体 `GET /.well-known/oauth-authorization-server/api/auth`，按 `external` / `self-hosted` 模式返回对应元数据。
+  - OAuth 自动发现以 `WWW-Authenticate` 中的 `resource_metadata` 为准。资源为站点根地址时使用 `GET /.well-known/oauth-protected-resource`，有路径时在其后追加资源路径。其他路径返回 404。外部模式向 `authorization_servers` 指向的签发方发现端点，自建模式使用 `GET /.well-known/oauth-authorization-server/api/auth`。
+  - 个人搜索未查询已配置的共享存储时省略 `sharedListsAvailable`，未配置或已知未就绪时返回 `false`。
   - 支持单条及 1–20 条批处理 JSON-RPC 请求（批内请求 `id` 不可重复）；纯通知或纯响应消息（含纯被动批处理）返回 HTTP `202`。
   - 幂等重放保护：个人与共享任务的幂等重放均不重复触发 SSE 广播或外部集成推送。个人任务创建结果中的 `replayed` 标识是否命中历史回执。旧版委托接口 `POST /internal/bot/todos/create` 使用新 nonce 和相同请求体重试时也只返回原有 `record`，不重复广播或推送。
+
+#### 增量更新与完成
+
+先用 `todo_get_task` 确认作用域和目标。两种写操作都要求 `scope`、`taskId`、`listId`、`mutationId`（每次新操作使用新 UUID）和 `expectedVersion`（读取到的正整数版本）。个人收件箱传 `listId: null`。共享清单还要传当前的 `membershipInstanceId`。
+
+- `todo_update_task` 至少提供一项增量。用 `noteAppend` 追加纯文本，用 `addTags`、`removeTags` 增减标签。用 `addSteps: [{"displayName":"核对日期"}]` 新增步骤，可指定唯一 ID。用 `updateSteps: [{"id":"原步骤 ID","isChecked":true}]` 按 ID 修改名称或勾选状态，不接受数组下标或全量覆盖。
+- `todo_complete_task` 仅完成当前任务。个人重复待办返回 `recurrence_not_supported`，请在支持生成下期的客户端完成。已完成的任务再次以新请求完成时返回 `already_completed`。
+- 网络重试必须原样重发，跨午夜也保持原版本、参数和操作 ID。回执保留期内，任务移动、删除后仍能重放已提交的结果，共享任务要求原成员身份仍有效。收到 `version_conflict`、`membership_changed`、`step_conflict`、`mutation_reused` 时停止，重新读取并请用户确认，禁止自动换版本覆盖。
+- 通知链接采用 Web `/?scope=shared&listId=<清单 UUID>&taskId=<任务 UUID>` 或 Apple `fun.yunle.todo://open?scope=shared&listId=<清单 UUID>&taskId=<任务 UUID>`。客户端用当前登录身份确认清单与任务，不能访问时提示用户，不打开同 ID 的个人任务。

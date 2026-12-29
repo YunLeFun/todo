@@ -37,7 +37,15 @@ export class StoreUnavailableError extends Error {
   }
 }
 
+export interface PatchReceipt {
+  record?: TodoRecord
+  task?: import('../shared/types.js').SharedTaskRecord
+  listRevision?: string
+  reused?: boolean
+}
+
 export interface TodoStore {
+  readPatchReceipt?: (uid: string, mutationId: string, hash: string, shared?: { listId: string, membershipInstanceId: string }) => Promise<PatchReceipt>
   readonly dialect?: 'postgres' | 'sqlite' | 'd1'
   syncPage: (uid: string, cursor: string, limit: number) => Promise<SyncPage>
   applyMutation: (

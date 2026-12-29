@@ -78,6 +78,7 @@ export interface CreatePostgresTodoStoreOptions {
 }
 
 const OPERATION_SQL = {
+  patch_receipt: 'select todo_sync.patch_receipt($1::uuid, $2::text, $3::uuid, $4::uuid) as result',
   control_simulation: 'select todo_sync.control_simulation($1::boolean, $2::jsonb) as result',
   todo_sync_pull: 'select todo_sync.todo_sync_pull($1::bigint, $2::integer) as result',
   todo_sync_apply: 'select todo_sync.todo_sync_apply($1::uuid, $2::uuid, $3::text, $4::integer, $5::jsonb) as result',
@@ -88,6 +89,7 @@ const OPERATION_SQL = {
 } as const
 
 interface TodoOperations {
+  patch_receipt: [mutation: string, hash: string, list: string | null, membership: string | null]
   control_simulation: [purge: boolean, objects: string | null]
   todo_sync_pull: [cursor: string, limit: number]
   todo_sync_apply: [mutationId: string, id: string, kind: 'list' | 'task', version: number, value: unknown]
@@ -227,6 +229,7 @@ export function createPostgresTodoStore(
     operation: T,
     args: TodoOperations[T],
     txOptions?: {
+      patchHash?: string
       webListGroupMode?: 'remove' | 'preserve'
       maxTasks?: number | null
     },
@@ -240,6 +243,8 @@ export function createPostgresTodoStore(
       try {
         await client.query('begin')
         await client.query('select set_config(\'yunlefun.todo_user\', $1, true)', [uid])
+        if (txOptions?.patchHash)
+          await client.query('select set_config(\'yunlefun.todo_patch_hash\', $1, true)', [txOptions.patchHash])
         if (txOptions?.webListGroupMode)
           await client.query('select set_config(\'yunlefun.web_list_group_mode\', $1, true)', [txOptions.webListGroupMode])
         if (txOptions?.maxTasks !== undefined && txOptions.maxTasks !== null) {
@@ -309,6 +314,15 @@ export function createPostgresTodoStore(
       }
     },
 
+    async readPatchReceipt(uid, mutationId, hash, shared) {
+      return runForUser(uid, 'patch_receipt', [
+        mutationId,
+        hash,
+        shared?.listId ?? null,
+        shared?.membershipInstanceId ?? null,
+      ])
+    },
+
     async applyMutation(
       uid: string,
       mutation: ValidatedMutationInput,
@@ -328,6 +342,7 @@ export function createPostgresTodoStore(
             : mutation.value,
         ],
         {
+          patchHash: mutation.patchHash,
           webListGroupMode: mutation.webListGroupMode,
           maxTasks: options?.maxTasks,
         },

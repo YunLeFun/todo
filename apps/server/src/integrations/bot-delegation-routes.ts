@@ -1,14 +1,12 @@
 import type { Context } from 'hono'
 import type { AccountStatusDecision } from '../auth/external-verifier.js'
 import type { EntitlementResolver } from '../entitlements/types.js'
-import type { SharedListLimits, SharedListStore } from '../shared/types.js'
 import type { TodoEventHub } from '../todo/events.js'
 import type { TodoStore } from '../todo/store.js'
 import { Buffer } from 'node:buffer'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { Hono } from 'hono'
 import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit, tryGetWaitUntil } from '../http-utils.js'
-import { handleTodoMcpJsonRpc } from '../mcp/todo-mcp.js'
 import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
 import {
   MAX_MUTATION_BODY_BYTES,
@@ -24,8 +22,6 @@ const MAX_NONCE_CACHE_SIZE = 4096
 
 export interface CreateBotDelegationRoutesOptions {
   store: TodoStore
-  sharedStore?: SharedListStore
-  sharedLimits?: SharedListLimits
   secret: string
   allowedClients?: string[]
   allowedSubjects?: string[]
@@ -386,50 +382,6 @@ export function createBotDelegationRoutes(options: CreateBotDelegationRoutesOpti
         return handled
       throw error
     }
-  })
-
-  app.post('/mcp', async (c) => {
-    const auth = await verifyDelegatedRequest(c, '/internal/bot/todos/mcp')
-    if (auth instanceof Response)
-      return auth
-
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(auth.rawBody)
-    }
-    catch {
-      c.header('Yunle-Todo-Subject', auth.uid)
-      c.header('Cache-Control', 'private, no-store')
-      return c.json({
-        jsonrpc: '2.0',
-        id: null,
-        error: {
-          code: -32700,
-          message: 'Parse error',
-        },
-      }, 400)
-    }
-
-    const res = await handleTodoMcpJsonRpc(parsed, {
-      uid: auth.uid,
-      clientId: auth.delegateClient,
-      scopes: ['todos:read', 'todos:write'],
-      waitUntil: tryGetWaitUntil(c),
-    }, {
-      store: options.store,
-      sharedStore: options.sharedStore,
-      sharedLimits: options.sharedLimits,
-      entitlementResolver: options.entitlementResolver,
-      eventHub: options.eventHub,
-      onTodosChanged: options.onTodosChanged,
-      now: options.now,
-    })
-
-    c.header('Yunle-Todo-Subject', auth.uid)
-    c.header('Cache-Control', 'private, no-store')
-    if (res.status === 202)
-      return c.body(null, 202)
-    return c.json(res.body, res.status)
   })
 
   return app

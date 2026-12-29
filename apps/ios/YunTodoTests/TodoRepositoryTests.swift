@@ -519,6 +519,11 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
 
     @MainActor
     func testDuplicateQueryKeysDoNotCrashDeepLinkParser() {
+        let id = UUID().uuidString
+        let shared = TodoAppContainer.SharedTaskLink(["scope": "shared", "listId": id, "taskId": id])
+        XCTAssertEqual(shared?.taskId, id.lowercased())
+        XCTAssertNil(TodoAppContainer.SharedTaskLink(["scope": "shared", "taskId": id]))
+        XCTAssertNil(TodoAppContainer.SharedTaskLink(["scope": "personal", "listId": id, "taskId": id]))
         let badUrl = URL(string: "fun.yunle.todo://open?taskId=a&taskId=b")!
         XCTAssertNil(TodoAppContainer.parseUniqueQueryParams(from: badUrl))
 

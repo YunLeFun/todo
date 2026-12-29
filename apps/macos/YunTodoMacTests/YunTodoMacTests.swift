@@ -210,6 +210,11 @@ nonisolated final class YunTodoMacTests: XCTestCase {
         container.handleIncomingURL(URL(string: "fun.yunle.todo://open?view=important&taskId=TASK-123")!)
         XCTAssertEqual(container.requestedFilterKey, "important")
         XCTAssertEqual(container.pendingDeepLinkTaskId, "task-123")
+        container.handleIncomingURL(URL(string: "fun.yunle.todo://open?scope=shared&listId=\(UUID())&taskId=\(UUID())")!)
+        XCTAssertNil(container.pendingDeepLinkTaskId)
+        XCTAssertNil(container.requestedFilterKey)
+        XCTAssertNil(container.pendingSharedTaskLink)
+        XCTAssertNotNil(container.sharedLinkError)
 
         container.handleIncomingURL(URL(string: "fun.yunle.todo://quick-add")!)
         XCTAssertTrue(container.isQuickAddPresented)
