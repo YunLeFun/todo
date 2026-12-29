@@ -1,8 +1,38 @@
 import Foundation
 
+extension TodoListItem {
+    // An incomplete group reference must not hide its list or produce a second sidebar row.
+    nonisolated var sidebarGroup: TodoListGroupRef? {
+        guard let id = value.groupId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+              let name = value.groupName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty
+        else { return nil }
+        return TodoListGroupRef(id: id, name: name)
+    }
+}
+
+// A list and a group can have the same raw ID. Keep them distinct in the sidebar.
+nonisolated enum ListSidebarItemID: Codable, Hashable, Sendable {
+    case group(String)
+    case list(String)
+
+    var groupID: String? {
+        guard case .group(let id) = self else { return nil }
+        return id
+    }
+
+    var listID: String? {
+        guard case .list(let id) = self else { return nil }
+        return id
+    }
+}
+
 nonisolated struct ListGroupPreferences: Codable, Equatable, Sendable {
     var collapsedGroupIds: [String]
     var groupOrder: [String]
+    // Preserve the two legacy projections for clients that render groups separately.
+    // The empty key holds the ungrouped lists. Only rootOrder interleaves them with folders.
+    private var listOrderByGroup: [String: [String]] = [:]
+    private var rootOrder: [ListSidebarItemID] = []
 
     init(collapsedGroupIds: [String] = [], groupOrder: [String] = []) {
         self.collapsedGroupIds = Self.normalizeIds(collapsedGroupIds)
@@ -14,6 +44,8 @@ nonisolated struct ListGroupPreferences: Codable, Equatable, Sendable {
         let collapsed = try container.decodeIfPresent([String].self, forKey: .collapsedGroupIds) ?? []
         let order = try container.decodeIfPresent([String].self, forKey: .groupOrder) ?? []
         self.init(collapsedGroupIds: collapsed, groupOrder: order)
+        listOrderByGroup = try container.decodeIfPresent([String: [String]].self, forKey: .listOrderByGroup) ?? [:]
+        rootOrder = try container.decodeIfPresent([ListSidebarItemID].self, forKey: .rootOrder) ?? []
     }
 
     var collapsedSet: Set<String> {
@@ -34,15 +66,19 @@ nonisolated struct ListGroupPreferences: Codable, Equatable, Sendable {
         if collapsed {
             nextCollapsed.append(normalized)
         }
-        return ListGroupPreferences(collapsedGroupIds: nextCollapsed, groupOrder: groupOrder)
+        var next = self
+        next.collapsedGroupIds = nextCollapsed
+        return next
     }
 
     func removing(groupId: String) -> ListGroupPreferences {
         guard let normalized = Self.normalizeId(groupId) else { return self }
-        return ListGroupPreferences(
-            collapsedGroupIds: collapsedGroupIds.filter { $0 != normalized },
-            groupOrder: groupOrder.filter { $0 != normalized }
-        )
+        var next = self
+        next.collapsedGroupIds.removeAll { $0 == normalized }
+        next.groupOrder.removeAll { $0 == normalized }
+        next.rootOrder.removeAll { $0 == .group(normalized) }
+        next.listOrderByGroup[normalized] = nil
+        return next
     }
 
     func moving(groupId: String, direction: Int, currentOrderedIds: [String]) -> ListGroupPreferences {
@@ -62,10 +98,55 @@ nonisolated struct ListGroupPreferences: Codable, Equatable, Sendable {
         let normalizedIncoming = Self.normalizeIds(orderedIds)
         let incomingSet = Set(normalizedIncoming)
         let trailing = groupOrder.filter { !incomingSet.contains($0) }
-        return ListGroupPreferences(
-            collapsedGroupIds: collapsedGroupIds,
-            groupOrder: normalizedIncoming + trailing
-        )
+        var next = self
+        next.groupOrder = normalizedIncoming + trailing
+        // The group-only reorder sheet keeps independent lists in their current slots.
+        if !rootOrder.isEmpty {
+            var groups = normalizedIncoming.makeIterator()
+            next.rootOrder = rootOrder.compactMap { item in
+                guard let id = item.groupID else { return item }
+                guard incomingSet.contains(id) else { return nil }
+                return groups.next().map(ListSidebarItemID.group)
+            }
+            next.rootOrder.append(contentsOf: groups.map(ListSidebarItemID.group))
+        }
+        return next
+    }
+
+    func orderedRootItems(groups: [TodoListGroupBucket], ungrouped: [TodoListItem]) -> [ListSidebarItemID] {
+        let items = groups.map { ListSidebarItemID.group($0.id) } + ungrouped.map { .list($0.id) }
+        guard !rootOrder.isEmpty else { return items }
+        var remaining = Set(items)
+        let saved = rootOrder.filter { remaining.remove($0) != nil }
+        return saved + items.filter { remaining.contains($0) }
+    }
+
+    /// Preserve the default name order for lists that have never been positioned.
+    func orderedLists(_ lists: [TodoListItem], in groupId: String?) -> [TodoListItem] {
+        guard let ids = listOrderByGroup[groupId ?? ""], !ids.isEmpty else { return lists }
+        var remaining = Dictionary(uniqueKeysWithValues: lists.map { ($0.id, $0) })
+        let ordered = ids.compactMap { remaining.removeValue(forKey: $0) }
+        return ordered + lists.filter { remaining[$0.id] != nil }
+    }
+
+    mutating func setSidebarOrder(_ items: [ListSidebarItemID], in groupId: String?, currentLists: [TodoListItem]) {
+        // Discard deleted lists and stale positions left by moves between groups.
+        let membership = Dictionary(uniqueKeysWithValues: currentLists.map { ($0.id, $0.sidebarGroup?.id ?? "") })
+        let groups = Set(membership.values)
+        if groupId == nil { rootOrder = items }
+        rootOrder.removeAll { item in
+            switch item {
+            case .group(let id): !groups.contains(id)
+            case .list(let id): membership[id] != ""
+            }
+        }
+        if groupId == nil { groupOrder = rootOrder.compactMap(\.groupID) }
+        groupOrder.removeAll { !groups.contains($0) }
+        listOrderByGroup[groupId ?? ""] = items.compactMap(\.listID)
+        for (key, order) in listOrderByGroup {
+            let live = order.filter { membership[$0] == key }
+            listOrderByGroup[key] = live.isEmpty ? nil : live
+        }
     }
 
     private static func normalizeId(_ raw: String) -> String? {
@@ -138,24 +219,18 @@ nonisolated final class ListGroupPreferencesStore: @unchecked Sendable {
 
         var grouped: [String: GroupAggregate] = [:]
         for list in lists {
-            guard let rawGid = list.value.groupId?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawGid.isEmpty,
-                  let rawName = list.value.groupName?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawName.isEmpty
-            else {
-                continue
-            }
-            if var existing = grouped[rawGid] {
+            guard let group = list.sidebarGroup else { continue }
+            if var existing = grouped[group.id] {
                 existing.lists.append(list)
                 if list.updatedAt > existing.updatedAt || (list.updatedAt == existing.updatedAt && list.id < existing.sourceListId) {
-                    existing.name = rawName
+                    existing.name = group.name
                     existing.updatedAt = list.updatedAt
                     existing.sourceListId = list.id
                 }
-                grouped[rawGid] = existing
+                grouped[group.id] = existing
             } else {
-                grouped[rawGid] = GroupAggregate(
-                    name: rawName,
+                grouped[group.id] = GroupAggregate(
+                    name: group.name,
                     updatedAt: list.updatedAt,
                     sourceListId: list.id,
                     lists: [list]
@@ -176,7 +251,7 @@ nonisolated final class ListGroupPreferencesStore: @unchecked Sendable {
                 }
                 return TodoListGroupBucket(
                     group: TodoListGroupRef(id: gid, name: agg.name),
-                    lists: sortedLists,
+                    lists: prefs.orderedLists(sortedLists, in: gid),
                     isCollapsed: collapsedSet.contains(gid)
                 )
             }

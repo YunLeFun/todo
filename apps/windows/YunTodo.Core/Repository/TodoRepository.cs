@@ -63,8 +63,12 @@ public sealed record TodoListGroupBucket(
         return grouped
             .Select(kvp =>
             {
+                var order = prefs.ListOrderByGroup.GetValueOrDefault(kvp.Key) ?? [];
+                var ranks = order.Select((id, index) => (id, index))
+                    .ToDictionary(x => x.id, x => x.index, StringComparer.OrdinalIgnoreCase);
                 var sortedLists = kvp.Value.Lists
-                    .OrderBy(l => l.Title, StringComparer.CurrentCultureIgnoreCase)
+                    .OrderBy(l => ranks.GetValueOrDefault(l.Id, int.MaxValue))
+                    .ThenBy(l => l.Title, StringComparer.CurrentCultureIgnoreCase)
                     .ToList();
                 var openCount = sortedLists.Sum(l => l.ActiveTaskCount);
                 return new TodoListGroupBucket(
@@ -517,6 +521,43 @@ public sealed class TodoRepository : IAsyncDisposable
         }, cancellationToken);
     }
 
+    public async Task<bool> MoveSidebarItemAsync(
+        SidebarItem item,
+        SidebarTarget target,
+        long expectedGeneration,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, _, generation, localOnly) = SnapshotPartitionState();
+        if (generation != expectedGeneration) return false;
+
+        SqliteTodoStore.SidebarEdit? Resolve(IReadOnlyList<StoredTodoRecord> records, ListGroupPreferences prefs)
+        {
+            if (generation != PartitionGeneration) return null;
+            var layout = ReadListLayout(records, prefs);
+            if (layout.Move(prefs, item, target) is not { } edit) return null;
+            if (!edit.MembershipChanged)
+                return new(edit.Preferences);
+
+            var record = records.FirstOrDefault(r => string.Equals(r.Id, item.Id, StringComparison.OrdinalIgnoreCase));
+            if (record is null || TodoJson.ParseListValue(record.ValueJson) is not { } current) return null;
+            var value = current with { Group = edit.Group };
+            var (createdAtMs, nowIso) = AllocateStamp();
+            var draft = new MutationDraft(TodoJson.SerializeListValue(value), RemoveGroup: edit.Group is null);
+            return new(edit.Preferences, new(record, draft, localOnly, createdAtMs, nowIso));
+        }
+
+        try
+        {
+            var result = await Task.Run(() => store.EditSidebarAsync(ListGroupPrefsMetaKey, readLists: true,
+                Resolve, cancellationToken), cancellationToken).ConfigureAwait(false);
+            return result.Applied;
+        }
+        catch (ObjectDisposedException) when (generation != PartitionGeneration)
+        {
+            return false;
+        }
+    }
+
     public Task<ListGroupPreferences> GetListGroupPreferencesAsync(CancellationToken cancellationToken = default)
     {
         var (store, _, _, _) = SnapshotPartitionState();
@@ -530,60 +571,40 @@ public sealed class TodoRepository : IAsyncDisposable
     public Task<ListGroupPreferences> ToggleListGroupCollapsedAsync(string groupId, CancellationToken cancellationToken = default)
     {
         var (store, _, _, _) = SnapshotPartitionState();
-        return Task.Run(async () =>
-        {
-            var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
-            var current = ListGroupPreferences.Parse(raw);
-            var updated = current.WithToggledCollapsed(groupId);
-            if (!updated.ValueEquals(current))
-                await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
-            return updated;
-        }, cancellationToken);
+        return Task.Run(() => EditGroupPreferencesAsync(store, prefs => prefs.WithToggledCollapsed(groupId),
+            cancellationToken), cancellationToken);
     }
 
     public Task<ListGroupPreferences> SetListGroupCollapsedAsync(string groupId, bool collapsed, CancellationToken cancellationToken = default)
     {
         var (store, _, _, _) = SnapshotPartitionState();
-        return Task.Run(async () =>
-        {
-            var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
-            var current = ListGroupPreferences.Parse(raw);
-            var updated = current.WithCollapsed(groupId, collapsed);
-            if (!updated.ValueEquals(current))
-                await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
-            return updated;
-        }, cancellationToken);
+        return Task.Run(() => EditGroupPreferencesAsync(store, prefs => prefs.WithCollapsed(groupId, collapsed),
+            cancellationToken), cancellationToken);
     }
 
-    public Task<ListGroupPreferences> MoveListGroupAsync(string groupId, int delta, CancellationToken cancellationToken = default)
+    public Task<ListGroupPreferences> MoveListGroupAsync(string groupId, int delta, CancellationToken cancellationToken = default) =>
+        EditGroupOrderAsync((prefs, ids) => prefs.WithMovedGroup(groupId, delta, ids), cancellationToken);
+
+    public Task<ListGroupPreferences> ReorderListGroupsAsync(IReadOnlyList<string> orderedIds, CancellationToken cancellationToken = default) =>
+        EditGroupOrderAsync((prefs, ids) =>
+        {
+            var incoming = new HashSet<string>(orderedIds.Select(id => id.Trim()), StringComparer.OrdinalIgnoreCase);
+            return prefs.WithReorderedGroups(orderedIds.Concat(ids.Where(id => !incoming.Contains(id))).ToList());
+        }, cancellationToken);
+
+    private Task<ListGroupPreferences> EditGroupOrderAsync(
+        Func<ListGroupPreferences, IReadOnlyList<string>, ListGroupPreferences> update,
+        CancellationToken cancellationToken)
     {
         var (store, _, _, _) = SnapshotPartitionState();
         return Task.Run(async () =>
         {
-            var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
-            var current = ListGroupPreferences.Parse(raw);
-            var orderedIds = await GetCurrentBucketIdsAsync(store, current, cancellationToken).ConfigureAwait(false);
-            var updated = current.WithMovedGroup(groupId, delta, orderedIds);
-            if (!updated.ValueEquals(current))
-                await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
-            return updated;
-        }, cancellationToken);
-    }
-
-    public Task<ListGroupPreferences> ReorderListGroupsAsync(IReadOnlyList<string> orderedIds, CancellationToken cancellationToken = default)
-    {
-        var (store, _, _, _) = SnapshotPartitionState();
-        return Task.Run(async () =>
-        {
-            var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
-            var current = ListGroupPreferences.Parse(raw);
-            var currentBucketIds = await GetCurrentBucketIdsAsync(store, current, cancellationToken).ConfigureAwait(false);
-            var incomingSet = new HashSet<string>(orderedIds.Select(id => id.Trim()), StringComparer.OrdinalIgnoreCase);
-            var merged = orderedIds.Concat(currentBucketIds.Where(id => !incomingSet.Contains(id))).ToList();
-            var updated = current.WithReorderedGroups(merged);
-            if (!updated.ValueEquals(current))
-                await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
-            return updated;
+            var result = await store.EditSidebarAsync(ListGroupPrefsMetaKey, readLists: true, (records, prefs) =>
+            {
+                var ids = ReadListLayout(records, prefs).Groups.Select(b => b.GroupId).ToList();
+                return new(update(prefs, ids));
+            }, cancellationToken).ConfigureAwait(false);
+            return result.Preferences;
         }, cancellationToken);
     }
 
@@ -675,30 +696,25 @@ public sealed class TodoRepository : IAsyncDisposable
             }
 
             if (count > 0)
-            {
-                var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
-                var currentPrefs = ListGroupPreferences.Parse(raw);
-                var updatedPrefs = currentPrefs.WithRemovedGroup(normalizedGroupId);
-                if (!updatedPrefs.ValueEquals(currentPrefs))
-                    await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updatedPrefs.ToJson(), cancellationToken).ConfigureAwait(false);
-            }
+                await EditGroupPreferencesAsync(store, prefs => prefs.WithRemovedGroup(normalizedGroupId), cancellationToken)
+                    .ConfigureAwait(false);
             return count;
         }, cancellationToken);
     }
 
-    private static async Task ExpandGroupIfCollapsedAsync(SqliteTodoStore store, string groupId, CancellationToken cancellationToken)
+    private static Task ExpandGroupIfCollapsedAsync(SqliteTodoStore store, string groupId, CancellationToken cancellationToken) =>
+        EditGroupPreferencesAsync(store, prefs => prefs.WithCollapsed(groupId, false), cancellationToken);
+
+    private static async Task<ListGroupPreferences> EditGroupPreferencesAsync(
+        SqliteTodoStore store, Func<ListGroupPreferences, ListGroupPreferences> update, CancellationToken cancellationToken)
     {
-        var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
-        var current = ListGroupPreferences.Parse(raw);
-        if (!current.IsCollapsed(groupId))
-            return;
-        var updated = current.WithCollapsed(groupId, false);
-        await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
+        var result = await store.EditSidebarAsync(ListGroupPrefsMetaKey, readLists: false,
+            (_, prefs) => new(update(prefs)), cancellationToken).ConfigureAwait(false);
+        return result.Preferences;
     }
 
-    private static async Task<IReadOnlyList<string>> GetCurrentBucketIdsAsync(SqliteTodoStore store, ListGroupPreferences prefs, CancellationToken cancellationToken)
+    private static ListSidebarLayout ReadListLayout(IReadOnlyList<StoredTodoRecord> records, ListGroupPreferences prefs)
     {
-        var records = await store.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
         var listItems = new List<TodoListItem>();
         var updatedAtById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var rec in records)
@@ -711,9 +727,7 @@ public sealed class TodoRepository : IAsyncDisposable
             listItems.Add(new TodoListItem(rec.Id, parsed.Title, parsed.Group, rec.Version, 0));
             updatedAtById[rec.Id] = rec.UpdatedAt;
         }
-        return TodoListGroupBucket.BuildBuckets(listItems, prefs, updatedAtById)
-            .Select(b => b.GroupId)
-            .ToList();
+        return new ListSidebarLayout(listItems, prefs, updatedAtById);
     }
 
     public Task<bool> DeleteListAsync(string listId, bool deleteTasks = false, CancellationToken cancellationToken = default)

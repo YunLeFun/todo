@@ -195,6 +195,51 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         }
     }
 
+    internal sealed record SidebarMembership(
+        StoredTodoRecord List, MutationDraft Draft, bool LocalOnly, long CreatedAtMs, string NowIso);
+
+    internal sealed record SidebarEdit(ListGroupPreferences Preferences, SidebarMembership? Membership = null);
+
+    // Collapse and reorder share one preference record. Keep read-modify-write under the same
+    // lock as list mutations, even for a collapse that doesn't need to load the lists.
+    internal async Task<(bool Applied, ListGroupPreferences Preferences)> EditSidebarAsync(
+        string prefsKey,
+        bool readLists,
+        Func<IReadOnlyList<StoredTodoRecord>, ListGroupPreferences, SidebarEdit?> resolve,
+        CancellationToken cancellationToken)
+    {
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var raw = await GetMetaLockedAsync(conn, tx, prefsKey, cancellationToken).ConfigureAwait(false);
+            var prefs = ListGroupPreferences.Parse(raw);
+            IReadOnlyList<StoredTodoRecord> records = readLists
+                ? await LoadRecordsByKindLockedAsync(conn, tx, TodoRecordKind.List, false, cancellationToken).ConfigureAwait(false)
+                : [];
+            var edit = resolve(records, prefs);
+            if (edit is null || (edit.Membership is null && edit.Preferences.ValueEquals(prefs)))
+                return (false, prefs);
+
+            if (edit.Membership is { } change)
+            {
+                var result = await ApplyMutationDraftLockedAsync(conn, tx, change.List.Id, TodoRecordKind.List,
+                    change.List, change.Draft, change.LocalOnly, change.CreatedAtMs, change.NowIso,
+                    mutationIdOverride: null, dependsOnMutationId: null, cancellationToken).ConfigureAwait(false);
+                if (result is null) return (false, prefs);
+            }
+
+            await SetMetaLockedAsync(conn, tx, prefsKey, edit.Preferences.ToJson(), cancellationToken).ConfigureAwait(false);
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return (true, edit.Preferences);
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
     public async Task<RecurringCompletionOutcome?> CompleteTaskAtomicallyAsync(
         string taskId,
         TodoStatus targetStatus,

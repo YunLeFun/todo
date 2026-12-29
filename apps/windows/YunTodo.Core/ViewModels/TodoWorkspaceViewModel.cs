@@ -166,6 +166,8 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public event EventHandler? SnapshotReloaded;
 
     public ObservableCollection<TodoListItem> CustomLists { get; } = [];
+    public ListSidebarLayout Sidebar { get; private set; } = new([], ListGroupPreferences.Empty);
+    public long SidebarGeneration => _publishedPartitionGeneration;
     public ObservableCollection<TodoListGroupBucket> ListGroupBuckets { get; } = [];
     public ObservableCollection<TodoListItem> UngroupedLists { get; } = [];
     public ObservableCollection<TodoTaskItem> ActiveTasks { get; } = [];
@@ -598,12 +600,13 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         }
         _listTitleById = nextListTitles;
 
+        Sidebar = new(snapshot.Lists, snapshot.ResolvedGroupPreferences);
         ListGroupBuckets.Clear();
-        foreach (var bucket in TodoListGroupBucket.BuildBuckets(snapshot.Lists, snapshot.ResolvedGroupPreferences))
+        foreach (var bucket in Sidebar.Groups)
             ListGroupBuckets.Add(bucket);
 
         UngroupedLists.Clear();
-        foreach (var list in snapshot.Lists.Where(l => l.Group is null || string.IsNullOrWhiteSpace(l.Group.Id) || string.IsNullOrWhiteSpace(l.Group.Name)))
+        foreach (var list in Sidebar.Ungrouped)
             UngroupedLists.Add(list);
 
         if (CurrentFilter == TodoSmartFilter.CustomList
@@ -1229,6 +1232,18 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         await _repository.SetListGroupAsync(listId, groupId, groupTitle, cancellationToken);
         await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task<bool> MoveSidebarItemAsync(
+        SidebarItem item,
+        SidebarTarget target,
+        long expectedGeneration,
+        CancellationToken cancellationToken = default)
+    {
+        if (!await _repository.MoveSidebarItemAsync(item, target, expectedGeneration, cancellationToken))
+            return false;
+        await ReloadSnapshotAsync(cancellationToken);
+        return true;
     }
 
     public async Task ToggleListGroupCollapsedAsync(string groupId, CancellationToken cancellationToken = default)

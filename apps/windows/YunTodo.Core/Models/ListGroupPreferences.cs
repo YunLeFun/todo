@@ -18,13 +18,27 @@ public sealed record ListGroupPreferences
     [JsonPropertyName("groupOrder")]
     public IReadOnlyList<string> GroupOrder { get; init; }
 
+    public IReadOnlyList<string> RootOrder { get; init; }
+
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> ListOrderByGroup { get; init; }
+
     [JsonConstructor]
     public ListGroupPreferences(
         IReadOnlyList<string>? collapsedGroupIds,
-        IReadOnlyList<string>? groupOrder)
+        IReadOnlyList<string>? groupOrder,
+        IReadOnlyList<string>? rootOrder = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? listOrderByGroup = null)
     {
         CollapsedGroupIds = NormalizeIds(collapsedGroupIds);
         GroupOrder = NormalizeIds(groupOrder);
+        RootOrder = NormalizeIds(rootOrder);
+        var children = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+        if (listOrderByGroup is not null)
+        {
+            foreach (var (key, ids) in listOrderByGroup)
+                if (NormalizeId(key) is { } id) children[id] = NormalizeIds(ids);
+        }
+        ListOrderByGroup = children;
     }
 
     public bool IsCollapsed(string groupId)
@@ -54,7 +68,7 @@ public sealed record ListGroupPreferences
         if (collapsed)
             next.Add(normalized);
 
-        return new ListGroupPreferences(next, GroupOrder);
+        return this with { CollapsedGroupIds = next };
     }
 
     public ListGroupPreferences WithRemovedGroup(string groupId)
@@ -65,7 +79,9 @@ public sealed record ListGroupPreferences
 
         return new ListGroupPreferences(
             CollapsedGroupIds.Where(id => !string.Equals(id, normalized, StringComparison.OrdinalIgnoreCase)).ToList(),
-            GroupOrder.Where(id => !string.Equals(id, normalized, StringComparison.OrdinalIgnoreCase)).ToList());
+            GroupOrder.Where(id => !string.Equals(id, normalized, StringComparison.OrdinalIgnoreCase)).ToList(),
+            RootOrder.Where(key => key != $"group:{normalized}").ToList(),
+            ListOrderByGroup.Where(pair => pair.Key != normalized).ToDictionary());
     }
 
     public ListGroupPreferences WithMovedGroup(string groupId, int delta, IReadOnlyList<string> currentOrderedIds)
@@ -101,7 +117,19 @@ public sealed record ListGroupPreferences
             if (!incomingSet.Contains(existing))
                 merged.Add(existing);
         }
-        return new ListGroupPreferences(CollapsedGroupIds, merged);
+        if (RootOrder.Count == 0)
+            return this with { GroupOrder = merged };
+        var groups = new Queue<string>(incoming);
+        var roots = new List<string>();
+        foreach (var key in RootOrder)
+        {
+            if (!key.StartsWith("group:", StringComparison.Ordinal))
+                roots.Add(key);
+            else if (incomingSet.Contains(key[6..]) && groups.TryDequeue(out var next))
+                roots.Add($"group:{next}");
+        }
+        roots.AddRange(groups.Select(id => $"group:{id}"));
+        return this with { GroupOrder = merged, RootOrder = roots };
     }
 
     public string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
@@ -125,7 +153,11 @@ public sealed record ListGroupPreferences
         if (other is null)
             return false;
         return CollapsedGroupIds.SequenceEqual(other.CollapsedGroupIds, StringComparer.OrdinalIgnoreCase)
-            && GroupOrder.SequenceEqual(other.GroupOrder, StringComparer.OrdinalIgnoreCase);
+            && GroupOrder.SequenceEqual(other.GroupOrder, StringComparer.OrdinalIgnoreCase)
+            && RootOrder.SequenceEqual(other.RootOrder, StringComparer.OrdinalIgnoreCase)
+            && ListOrderByGroup.Count == other.ListOrderByGroup.Count
+            && ListOrderByGroup.All(pair => other.ListOrderByGroup.TryGetValue(pair.Key, out var ids)
+                && pair.Value.SequenceEqual(ids, StringComparer.OrdinalIgnoreCase));
     }
 
     private static string? NormalizeId(string? raw)

@@ -1,8 +1,12 @@
+import type { SidebarOrder } from './sidebar-order'
 import type { LocalListGroup } from '@/features/sync'
+import { normalizeSidebarOrder } from './sidebar-order'
 
 const GROUP_STORAGE_PREFIX = 'yunlefun-todo:groups:'
 
 export interface GroupStorage {
+  loadOrder: (uid: string) => SidebarOrder
+  saveOrder: (uid: string, order: SidebarOrder) => void
   loadGroups: (uid: string) => LocalListGroup[]
   saveGroups: (uid: string, groups: LocalListGroup[]) => void
   updateGroups: (uid: string, updater: (current: LocalListGroup[]) => LocalListGroup[]) => LocalListGroup[]
@@ -68,6 +72,33 @@ function cloneGroups(groups: LocalListGroup[]): LocalListGroup[] {
  */
 export function createLocalGroupStorage(storagePrefix: string = GROUP_STORAGE_PREFIX): GroupStorage {
   const memoryFallback = new Map<string, LocalListGroup[]>()
+  const orderPrefix = `sidebar-order:${storagePrefix}`
+  const memoryOrders = new Map<string, SidebarOrder>()
+
+  function loadOrder(uid: string): SidebarOrder {
+    const fallback = memoryOrders.get(uid)
+    if (fallback)
+      return fallback
+    try {
+      const raw = window.localStorage.getItem(orderPrefix + uid)
+      if (raw)
+        return normalizeSidebarOrder(JSON.parse(raw))
+    }
+    catch {
+      // Private browsing can disable localStorage.
+    }
+    return {}
+  }
+
+  function saveOrder(uid: string, order: SidebarOrder) {
+    try {
+      window.localStorage.setItem(orderPrefix + uid, JSON.stringify(order))
+      memoryOrders.delete(uid)
+    }
+    catch {
+      memoryOrders.set(uid, order)
+    }
+  }
 
   function storageKey(uid: string): string {
     return `${storagePrefix}${uid}`
@@ -123,6 +154,12 @@ export function createLocalGroupStorage(storagePrefix: string = GROUP_STORAGE_PR
     const onStorage = (event: StorageEvent) => {
       if (event.storageArea !== window.localStorage || !event.key)
         return
+      if (event.key.startsWith(orderPrefix)) {
+        const uid = event.key.slice(orderPrefix.length)
+        memoryOrders.delete(uid)
+        listener(uid)
+        return
+      }
       if (!event.key.startsWith(storagePrefix))
         return
       const uid = event.key.slice(storagePrefix.length)
@@ -137,6 +174,8 @@ export function createLocalGroupStorage(storagePrefix: string = GROUP_STORAGE_PR
   }
 
   return {
+    loadOrder,
+    saveOrder,
     loadGroups,
     saveGroups,
     updateGroups,
@@ -149,6 +188,7 @@ export function createLocalGroupStorage(storagePrefix: string = GROUP_STORAGE_PR
  */
 export function createMemoryGroupStorage(): GroupStorage {
   const byUid = new Map<string, LocalListGroup[]>()
+  const orders = new Map<string, SidebarOrder>()
 
   function loadGroups(uid: string): LocalListGroup[] {
     return cloneGroups(byUid.get(uid) ?? [])
@@ -169,6 +209,8 @@ export function createMemoryGroupStorage(): GroupStorage {
   }
 
   return {
+    loadOrder: uid => normalizeSidebarOrder(orders.get(uid)),
+    saveOrder: (uid, order) => orders.set(uid, normalizeSidebarOrder(order)),
     loadGroups,
     saveGroups,
     updateGroups,

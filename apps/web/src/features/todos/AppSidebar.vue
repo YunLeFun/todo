@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { SidebarItem } from './sidebar-order'
 import type { SidebarOverflowMenuItem } from './SidebarOverflowMenu.vue'
 import type { SmartViewKey, TodoListGroupView, TodoListItem } from './store'
 import { useDark, useStorage, useToggle } from '@vueuse/core'
@@ -7,10 +8,12 @@ import { getAppSubtitle } from '@/config/env'
 import { useAuth } from '@/features/auth'
 import { useSharedListsStore } from '@/features/shared/store'
 import AccountMenu from './AccountMenu.vue'
+import { groupKey, listKey } from './sidebar-order'
 import SidebarListItem from './SidebarListItem.vue'
 import SidebarOverflowMenu from './SidebarOverflowMenu.vue'
 import SidebarSharedSection from './SidebarSharedSection.vue'
 import { TASK_DRAG_MIME, TASK_DRAG_TEXT_PREFIX, useTodoStore } from './store'
+import { useSidebarDrag } from './use-sidebar-drag'
 import { useToast } from './use-toast'
 import { SMART_VIEW_LIST } from './view-theme'
 
@@ -115,21 +118,42 @@ const ungroupDialogOpen = computed({
   },
 })
 
-const draggingListId = ref<string | null>(null)
-const draggingGroupId = ref<string | null>(null)
-const dropTargetGroupId = ref<string | null>(null)
-const dropTargetUngrouped = ref(false)
 const dropTargetTaskKey = ref<string | null>(null)
-const dropGroupIndicator = ref<{ groupId: string, position: 'before' | 'after' } | null>(null)
-
-const LIST_DRAG_MIME = 'application/x-yunle-list-id'
-const GROUP_DRAG_MIME = 'application/x-yunle-group-id'
-
-const draggingListHasGroup = computed(() => {
-  if (!draggingListId.value)
-    return false
-  return Boolean(store.lists.find(list => list.id === draggingListId.value)?.group)
+const drag = useSidebarDrag(store)
+const sidebarRows = computed(() => {
+  type Row = SidebarItem & { index: number, count: number, parent: string | null }
+  const rows: Row[] = []
+  store.sidebarItems.forEach((item, index) => {
+    rows.push({
+      ...item,
+      index,
+      count: store.sidebarItems.length,
+      parent: null,
+    })
+    const group = item.group
+    if (group?.isExpanded) {
+      group.lists.forEach((list, i) => {
+        rows.push({
+          key: listKey(list.id),
+          list,
+          index: i,
+          count: group.lists.length,
+          parent: group.id,
+        })
+      })
+    }
+  })
+  return rows
 })
+
+function moveOut(list: TodoListItem) {
+  const parent = list.group?.id
+  if (!parent)
+    return
+  const index = store.sidebarItems.findIndex(item => item.key === groupKey(parent))
+  if (index >= 0)
+    void store.moveSidebarItem(listKey(list.id), { groupId: null, before: store.sidebarItems[index + 1]?.key ?? null }, store.activeUid)
+}
 
 function selectSmart(key: SmartViewKey) {
   store.activeNav = { type: 'smart', key }
@@ -248,15 +272,6 @@ function handleGroupOverflowSelect(group: TodoListGroupView, actionId: string) {
     pendingUngroup.value = group
 }
 
-function resetDragState() {
-  draggingListId.value = null
-  draggingGroupId.value = null
-  dropTargetGroupId.value = null
-  dropTargetUngrouped.value = false
-  dropTargetTaskKey.value = null
-  dropGroupIndicator.value = null
-}
-
 function isTaskDragEvent(event: DragEvent): boolean {
   if (store.draggingTaskId)
     return true
@@ -290,9 +305,6 @@ function onTaskListTargetDragOver(event: DragEvent, targetListId: string | null)
   if (event.dataTransfer)
     event.dataTransfer.dropEffect = 'move'
   dropTargetTaskKey.value = targetListId ?? 'inbox'
-  dropTargetGroupId.value = null
-  dropTargetUngrouped.value = false
-  dropGroupIndicator.value = null
 }
 
 function onTaskListTargetDragLeave(targetListId: string | null) {
@@ -308,7 +320,7 @@ async function onTaskListTargetDrop(event: DragEvent, targetListId: string | nul
   event.stopPropagation()
   const taskId = readDraggedTaskId(event)
   store.draggingTaskId = null
-  resetDragState()
+  dropTargetTaskKey.value = null
   if (!taskId)
     return
   const originUid = store.activeUid
@@ -333,150 +345,6 @@ async function onTaskListTargetDrop(event: DragEvent, targetListId: string | nul
       await store.moveTaskToList(taskId, result.previousListId)
     },
   })
-}
-
-function onListDragStart(event: DragEvent, listId: string) {
-  draggingGroupId.value = null
-  dropGroupIndicator.value = null
-  draggingListId.value = listId
-  if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = 'move'
-    event.dataTransfer.setData(LIST_DRAG_MIME, listId)
-    event.dataTransfer.setData('text/plain', `list:${listId}`)
-  }
-}
-
-function onListDragEnd() {
-  resetDragState()
-}
-
-function onGroupDragStart(event: DragEvent, groupId: string) {
-  draggingListId.value = null
-  dropTargetGroupId.value = null
-  dropTargetUngrouped.value = false
-  draggingGroupId.value = groupId
-  if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = 'move'
-    event.dataTransfer.setData(GROUP_DRAG_MIME, groupId)
-    event.dataTransfer.setData('text/plain', `group:${groupId}`)
-  }
-}
-
-function onGroupDragEnd() {
-  resetDragState()
-}
-
-function readDraggedListId(event: DragEvent): string | null {
-  if (store.draggingTaskId)
-    return null
-  if (draggingListId.value)
-    return draggingListId.value
-  if (event.dataTransfer?.getData(TASK_DRAG_MIME))
-    return null
-  const mimeId = event.dataTransfer?.getData(LIST_DRAG_MIME)
-  if (mimeId)
-    return mimeId
-  const plain = event.dataTransfer?.getData('text/plain') || ''
-  if (plain.startsWith(TASK_DRAG_TEXT_PREFIX))
-    return null
-  if (plain.startsWith('list:'))
-    return plain.slice('list:'.length)
-  return plain && !plain.startsWith('group:')
-    ? plain
-    : null
-}
-
-function readDraggedGroupId(event: DragEvent): string | null {
-  if (draggingGroupId.value)
-    return draggingGroupId.value
-  const mimeId = event.dataTransfer?.getData(GROUP_DRAG_MIME)
-  if (mimeId)
-    return mimeId
-  const plain = event.dataTransfer?.getData('text/plain') || ''
-  if (plain.startsWith('group:'))
-    return plain.slice('group:'.length)
-  return null
-}
-
-function computeGroupDropPosition(event: DragEvent): 'before' | 'after' {
-  const el = event.currentTarget as HTMLElement | null
-  if (!el)
-    return 'before'
-  const rect = el.getBoundingClientRect()
-  if (rect.height <= 0)
-    return 'before'
-  return event.clientY < rect.top + rect.height / 2
-    ? 'before'
-    : 'after'
-}
-
-function onGroupDragOver(event: DragEvent, groupId: string) {
-  if (isTaskDragEvent(event))
-    return
-  const activeGroupId = readDraggedGroupId(event)
-  if (activeGroupId) {
-    dropTargetGroupId.value = null
-    dropTargetUngrouped.value = false
-    if (activeGroupId === groupId) {
-      dropGroupIndicator.value = null
-      return
-    }
-    dropGroupIndicator.value = {
-      groupId,
-      position: computeGroupDropPosition(event),
-    }
-    return
-  }
-
-  if (!readDraggedListId(event))
-    return
-  dropGroupIndicator.value = null
-  dropTargetGroupId.value = groupId
-  dropTargetUngrouped.value = false
-}
-
-function onGroupDragLeave(groupId: string) {
-  if (dropTargetGroupId.value === groupId)
-    dropTargetGroupId.value = null
-  if (dropGroupIndicator.value?.groupId === groupId)
-    dropGroupIndicator.value = null
-}
-
-async function onGroupDrop(event: DragEvent, groupId: string) {
-  if (isTaskDragEvent(event))
-    return
-  const draggedGroupId = readDraggedGroupId(event)
-  if (draggedGroupId) {
-    const position = dropGroupIndicator.value?.groupId === groupId
-      ? dropGroupIndicator.value.position
-      : computeGroupDropPosition(event)
-    resetDragState()
-    if (draggedGroupId === groupId)
-      return
-    const currentIds = store.listGroups.map(group => group.id)
-    const remaining = currentIds.filter(id => id !== draggedGroupId)
-    const targetIndex = remaining.indexOf(groupId)
-    if (targetIndex === -1)
-      return
-    const insertAt = position === 'after'
-      ? targetIndex + 1
-      : targetIndex
-    remaining.splice(insertAt, 0, draggedGroupId)
-    store.reorderGroups(remaining)
-    return
-  }
-
-  const listId = readDraggedListId(event)
-  resetDragState()
-  if (listId)
-    await store.assignListToGroup(listId, groupId)
-}
-
-async function onUngroupedDrop(event: DragEvent) {
-  const listId = readDraggedListId(event)
-  resetDragState()
-  if (listId)
-    await store.assignListToGroup(listId, null)
 }
 </script>
 
@@ -600,52 +468,63 @@ async function onUngroupedDrop(event: DragEvent) {
           暂无清单，点击右上角创建
         </p>
 
-        <div v-else class="space-y-1">
-          <ul v-if="store.listGroups.length" class="space-y-0.5">
+        <ul
+          v-else
+          data-testid="sidebar-personal-items"
+          class="sidebar-items"
+          @dragover="drag.onDragOver"
+          @dragleave="drag.onDragLeave"
+          @drop="drag.onDrop"
+          @pointerdown="drag.onPointerDown"
+          @pointermove="drag.onPointerMove"
+          @pointerup="drag.onPointerUp"
+          @pointercancel="drag.cancelPointer"
+          @lostpointercapture="drag.cancelPointer"
+        >
+          <template v-for="row in sidebarRows" :key="row.key">
             <li
-              v-for="(group, groupIndex) in store.listGroups"
-              :key="group.id"
-              class="rounded-ylf-sm transition-colors"
-              :class="[
-                dropTargetGroupId === group.id ? 'bg-brand-soft/60 ring-1 ring-brand/40' : '',
-                dropGroupIndicator?.groupId === group.id && dropGroupIndicator.position === 'before'
-                  ? 'shadow-[inset_0_2px_0_0_var(--color-brand)]'
-                  : '',
-                dropGroupIndicator?.groupId === group.id && dropGroupIndicator.position === 'after'
-                  ? 'shadow-[inset_0_-2px_0_0_var(--color-brand)]'
-                  : '',
-              ]"
-              @dragover.prevent="onGroupDragOver($event, group.id)"
-              @dragleave="onGroupDragLeave(group.id)"
-              @drop.prevent="onGroupDrop($event, group.id)"
+              v-if="row.group"
+              :data-sidebar-key="row.key"
+              :data-testid="`sidebar-group-${row.group.id}`"
+              :data-drop="drag.edge(row.key)"
+              class="rounded-ylf-sm relative"
+              :class="{ 'opacity-50': drag.source.value?.key === row.key }"
+              @keydown.alt.up.prevent="store.nudgeSidebarItem(row.key, null, 'up')"
+              @keydown.alt.down.prevent="store.nudgeSidebarItem(row.key, null, 'down')"
             >
               <div
                 draggable="true"
                 class="group flex items-center relative"
-                @dragstart="onGroupDragStart($event, group.id)"
-                @dragend="onGroupDragEnd"
+                @dragstart="drag.startGroup($event, row.group.id)"
+                @dragend="drag.reset"
               >
+                <span data-reorder-handle aria-hidden="true" @click.stop>
+                  <span class="i-lucide-grip-vertical size-4" />
+                </span>
                 <button
                   type="button"
-                  :aria-expanded="group.isExpanded"
+                  :aria-expanded="row.group.isExpanded"
+                  aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
                   class="text-sm text-fg px-2.5 pr-12 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center [@media(hover:none)]:pr-14 group-has-[:focus-visible]:pr-22 max-md:min-h-11 [@media(hover:hover)]:group-hover:pr-22 [@media(hover:hover)]:hover:bg-fg/[4.5%] dark:[@media(hover:hover)]:hover:bg-white/5"
-                  @click="store.toggleGroupExpanded(group.id)"
+                  @click="store.toggleGroupExpanded(row.group.id)"
                 >
                   <span class="shrink-0 grid h-5 w-5 place-items-center">
                     <span
                       class="i-lucide-chevron-right text-fg-subtle size-3.5 transition-transform duration-150"
-                      :class="group.isExpanded ? 'rotate-90' : ''"
+                      :class="row.group.isExpanded ? 'rotate-90' : ''"
                     />
                   </span>
-                  <span class="font-medium text-left flex-1 truncate">{{ group.name }}</span>
+                  <span class="font-medium text-left flex-1 truncate">{{ row.group.name }}</span>
+                  <span v-if="row.group.isExpanded && !row.group.lists.length" class="text-[11px] text-fg-subtle">暂无清单</span>
                 </button>
 
-                <div class="flex gap-0.5 items-center right-1.5 absolute">
+                <span v-if="drag.edge(row.key) === 'inside'" class="text-xs text-brand font-medium right-3 absolute">移入</span>
+                <div v-else class="flex gap-0.5 items-center right-1.5 absolute">
                   <span
-                    v-if="!group.isExpanded && group.openTaskCount > 0"
+                    v-if="!row.group.isExpanded && row.group.openTaskCount > 0"
                     class="text-xs text-fg-subtle pr-1 tabular-nums group-has-[:focus-visible]:hidden [@media(hover:hover)]:group-hover:hidden"
                   >
-                    {{ group.openTaskCount }}
+                    {{ row.group.openTaskCount }}
                   </span>
                   <div class="gap-0.5 hidden items-center group-has-[:focus-visible]:flex [@media(hover:hover)]:group-hover:flex">
                     <button
@@ -653,7 +532,7 @@ async function onUngroupedDrop(event: DragEvent) {
                       aria-label="在此分组新建清单"
                       title="在此分组新建清单"
                       class="text-fg-muted rounded-ylf-2xs grid h-6.5 w-6.5 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
-                      @click.stop="openCreateList(group.id)"
+                      @click.stop="openCreateList(row.group.id)"
                     >
                       <span class="i-lucide-plus size-3.5" />
                     </button>
@@ -662,7 +541,7 @@ async function onUngroupedDrop(event: DragEvent) {
                       aria-label="重命名分组"
                       title="重命名分组"
                       class="text-fg-muted rounded-ylf-2xs grid h-6.5 w-6.5 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
-                      @click.stop="openRenameGroup(group)"
+                      @click.stop="openRenameGroup(row.group)"
                     >
                       <span class="i-lucide-pencil size-3.5" />
                     </button>
@@ -671,7 +550,7 @@ async function onUngroupedDrop(event: DragEvent) {
                       aria-label="解散分组"
                       title="解散分组"
                       class="text-fg-muted rounded-ylf-2xs grid h-6.5 w-6.5 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft"
-                      @click.stop="pendingUngroup = group"
+                      @click.stop="pendingUngroup = row.group"
                     >
                       <span class="i-lucide-folder-x size-3.5" />
                     </button>
@@ -680,73 +559,43 @@ async function onUngroupedDrop(event: DragEvent) {
                   <SidebarOverflowMenu
                     menu-label="分组更多操作"
                     min-width-class="min-w-140px"
-                    :items="getGroupOverflowItems(groupIndex, store.listGroups.length)"
-                    @select="action => handleGroupOverflowSelect(group, action)"
+                    :items="getGroupOverflowItems(row.index, row.count)"
+                    @select="action => handleGroupOverflowSelect(row.group!, action)"
                   />
                 </div>
               </div>
-
-              <div v-if="group.isExpanded" class="ml-5 mt-0.5 pl-9px border-l border-border/50">
-                <p v-if="!group.lists.length" class="text-[11px] text-fg-subtle px-2.5 py-1.5">
-                  暂无清单
-                </p>
-                <ul v-else class="space-y-0.5">
-                  <SidebarListItem
-                    v-for="list in group.lists"
-                    :key="list.id"
-                    :list="list"
-                    :active="store.activeNav.type === 'list' && store.activeNav.listId === list.id"
-                    :task-count="store.listTaskCounts.get(list.id)"
-                    :share-action-label="shareListActionLabel"
-                    :drop-target-active="dropTargetTaskKey === list.id"
-                    @select="selectList"
-                    @edit="openEditList"
-                    @copy-to-shared="handleCopyListToShared"
-                    @delete="openDeleteList"
-                    @dragstart="onListDragStart"
-                    @dragend="onListDragEnd"
-                    @task-dragover="onTaskListTargetDragOver"
-                    @task-dragleave="onTaskListTargetDragLeave"
-                    @task-drop="onTaskListTargetDrop"
-                  />
-                </ul>
-              </div>
             </li>
-          </ul>
-
-          <div
-            v-if="draggingListHasGroup"
-            class="text-xs text-fg-muted px-3 py-2 border rounded-ylf-sm border-dashed flex gap-1.5 transition-colors items-center justify-center"
-            :class="dropTargetUngrouped ? 'border-brand text-brand bg-brand-soft/60' : 'border-border-strong bg-surface/60'"
-            @dragover.prevent="dropTargetUngrouped = true; dropTargetGroupId = null"
-            @dragleave="dropTargetUngrouped = false"
-            @drop.prevent="onUngroupedDrop($event)"
-          >
-            <span class="i-lucide-folder-output size-3.5" />
-            <span>拖到此处移出分组</span>
-          </div>
-
-          <ul v-if="store.ungroupedLists.length" class="space-y-0.5">
             <SidebarListItem
-              v-for="list in store.ungroupedLists"
-              :key="list.id"
-              :list="list"
-              :active="store.activeNav.type === 'list' && store.activeNav.listId === list.id"
-              :task-count="store.listTaskCounts.get(list.id)"
+              v-else
+              :data-sidebar-key="row.key"
+              :data-testid="`sidebar-list-${row.list.id}`"
+              :data-parent="row.parent"
+              :data-drop="drag.edge(row.key)"
+              :class="{ 'opacity-50': drag.source.value?.key === row.key || (row.parent && drag.source.value?.key === groupKey(row.parent)) }"
+              :list="row.list"
+              :active="store.activeNav.type === 'list' && store.activeNav.listId === row.list.id"
+              :task-count="store.listTaskCounts.get(row.list.id)"
               :share-action-label="shareListActionLabel"
-              :drop-target-active="dropTargetTaskKey === list.id"
+              :drop-target-active="dropTargetTaskKey === row.list.id"
+              :can-move-up="row.index > 0"
+              :can-move-down="row.index < row.count - 1"
+              @keydown.alt.up.prevent="store.nudgeSidebarItem(row.key, row.parent, 'up')"
+              @keydown.alt.down.prevent="store.nudgeSidebarItem(row.key, row.parent, 'down')"
+              @keydown.alt.left.prevent="moveOut(row.list!)"
+              @move="direction => store.nudgeSidebarItem(row.key, row.parent, direction)"
+              @move-out="moveOut"
               @select="selectList"
               @edit="openEditList"
               @copy-to-shared="handleCopyListToShared"
               @delete="openDeleteList"
-              @dragstart="onListDragStart"
-              @dragend="onListDragEnd"
+              @dragstart="drag.startList"
+              @dragend="drag.reset"
               @task-dragover="onTaskListTargetDragOver"
               @task-dragleave="onTaskListTargetDragLeave"
               @task-drop="onTaskListTargetDrop"
             />
-          </ul>
-        </div>
+          </template>
+        </ul>
       </div>
 
       <SidebarSharedSection
@@ -806,3 +655,47 @@ async function onUngroupedDrop(event: DragEvent) {
     />
   </aside>
 </template>
+
+<style scoped>
+.sidebar-items > li {
+  padding-block: 1px;
+}
+.sidebar-items > [data-parent] {
+  padding-left: 30px;
+  background-image: linear-gradient(var(--ylf-c-border), var(--ylf-c-border));
+  background-size: 1px 100%;
+  background-position: 20px center;
+  background-repeat: no-repeat;
+}
+.sidebar-items > [data-drop="inside"] {
+  background-color: var(--ylf-c-brand-soft);
+  box-shadow: inset 0 0 0 1px var(--ylf-c-brand);
+}
+.sidebar-items > [data-drop]:not([data-drop="inside"])::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--ylf-c-brand);
+  pointer-events: none;
+  z-index: 1;
+}
+.sidebar-items > [data-drop^="child-"]::after { left: 30px; }
+.sidebar-items > [data-drop$="-before"]::after { top: 0; }
+.sidebar-items > [data-drop$="-after"]::after { bottom: 0; }
+.sidebar-items :deep([data-reorder-handle]) { display: none; }
+@media (any-pointer: coarse) {
+  .sidebar-items :deep([data-reorder-handle]) {
+    display: grid;
+    flex-shrink: 0;
+    width: 28px;
+    height: 44px;
+    place-items: center;
+    color: var(--ylf-c-text-3);
+    touch-action: none;
+    -webkit-touch-callout: none;
+  }
+  .sidebar-items :deep([data-reorder-handle] + button) { min-width: 0; }
+}
+</style>

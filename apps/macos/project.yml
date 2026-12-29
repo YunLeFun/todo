@@ -32,6 +32,7 @@ targets:
       - path: ../ios/YunTodo/SharedLists/SharedListApiClient.swift
       - path: ../ios/YunTodo/SharedLists/SharedListsStore.swift
       - path: ../ios/YunTodo/Notifications/TodoNotificationScheduler.swift
+      - path: ../ios/YunTodo/UI/Overview/ListSidebarDrag.swift
       - path: ../ios/YunTodo/UI/QuickAdd/SmartAddView.swift
       - path: ../ios/YunTodo/UI/QuickAdd/SmartAddImageProcessor.swift
       - path: ../ios/YunTodo/App/TodoAppContainer.swift
@@ -83,6 +84,7 @@ targets:
     platform: macOS
     sources:
       - path: YunTodoMacTests
+      - path: ../ios/YunTodoTests/ListSidebarDragTests.swift
     dependencies:
       - target: YunTodoMac
     settings:

@@ -709,8 +709,8 @@ struct TodoRootView: View {
             onToggleGroupCollapsed: { groupId in
                 repo.toggleListGroupCollapsed(groupId: groupId)
             },
-            onMoveGroup: { groupId, direction in
-                repo.moveListGroup(groupId: groupId, direction: direction)
+            onMoveSidebarItem: { drag, groupId, next in
+                drag.move(to: groupId, before: next, repository: repo)
             },
             onReorderGroups: { orderedIds in
                 repo.reorderListGroups(orderedIds: orderedIds)

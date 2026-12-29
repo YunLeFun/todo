@@ -19,7 +19,7 @@ struct ListsOverviewView: View {
     let onRenameGroup: (_ groupId: String, _ newName: String) -> Void
     let onUngroup: (_ groupId: String) -> Void
     let onToggleGroupCollapsed: (_ groupId: String) -> Void
-    let onMoveGroup: (_ groupId: String, _ direction: Int) -> Void
+    let onMoveSidebarItem: (_ drag: SidebarDrag, _ groupId: String?, _ before: ListSidebarItemID?) -> Bool
     let onReorderGroups: (_ orderedIds: [String]) -> Void
     let onOpenAccountSheet: () -> Void
     let onOpenQuickAdd: () -> Void
@@ -38,6 +38,8 @@ struct ListsOverviewView: View {
     @State private var isSearchPresented = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    @State private var sidebarDrop: ListSidebarLayout.Drop?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isReorderingGroups: Bool = false
     @State private var reorderDraftGroups: [TodoListGroupRef] = []
 
@@ -72,11 +74,8 @@ struct ListsOverviewView: View {
             TodoSearchHelper.matches(task, query: trimmedQuery, listTitles: listTitlesById)
         }
 
-        let groupBuckets = ListGroupPreferencesStore.buildBuckets(
-            lists: snapshot.lists,
-            prefs: snapshot.groupPreferences
-        )
-        let ungroupedLists = snapshot.lists.filter { $0.value.groupId == nil }
+        let layout = ListSidebarLayout(snapshot: snapshot)
+        let groupBuckets = layout.groups
 
         Group {
             if !trimmedQuery.isEmpty && matches.isEmpty {
@@ -87,8 +86,7 @@ struct ListsOverviewView: View {
                         listTitlesById: listTitlesById,
                         trimmedQuery: trimmedQuery,
                         matches: matches,
-                        groupBuckets: groupBuckets,
-                        ungroupedLists: ungroupedLists
+                        layout: layout
                     )
                 }
                 .listStyle(.sidebar)
@@ -98,8 +96,7 @@ struct ListsOverviewView: View {
                         listTitlesById: listTitlesById,
                         trimmedQuery: trimmedQuery,
                         matches: matches,
-                        groupBuckets: groupBuckets,
-                        ungroupedLists: ungroupedLists
+                        layout: layout
                     )
                 }
                 .listStyle(.insetGrouped)
@@ -220,13 +217,15 @@ struct ListsOverviewView: View {
                 Form {
                     Section("选择已有分组") {
                         Button {
-                            onAssignListGroup(list.id, nil)
+                            if let groupId = list.sidebarGroup?.id {
+                                move(.list(.init(listId: list.id, uid: snapshot.activeUid)), before: layout.itemAfterGroup(groupId))
+                            }
                             groupingList = nil
                         } label: {
                             HStack {
                                 Text("移出分组")
                                 Spacer()
-                                if list.value.groupId == nil {
+                                if list.sidebarGroup?.id == nil {
                                     Image(systemName: "checkmark")
                                         .foregroundStyle(TodoColors.accent)
                                 }
@@ -236,13 +235,15 @@ struct ListsOverviewView: View {
 
                         ForEach(groupBuckets, id: \.group.id) { bucket in
                             Button {
-                                onAssignListGroup(list.id, bucket.group)
+                                if list.sidebarGroup?.id != bucket.id {
+                                    move(.list(.init(listId: list.id, uid: snapshot.activeUid)), to: bucket.id, before: nil)
+                                }
                                 groupingList = nil
                             } label: {
                                 HStack {
                                     Text(bucket.group.name)
                                     Spacer()
-                                    if list.value.groupId == bucket.group.id {
+                                    if list.sidebarGroup?.id == bucket.group.id {
                                         Image(systemName: "checkmark")
                                             .foregroundStyle(TodoColors.accent)
                                     }
@@ -312,6 +313,10 @@ struct ListsOverviewView: View {
             .presentationDragIndicator(.visible)
         }
         .onChange(of: snapshot.activeUid) { _, _ in
+            sidebarDrop = nil
+            isReorderingGroups = false
+            reorderDraftGroups = []
+            groupingList = nil
             deletingList = nil
             deletingListOriginUid = nil
         }
@@ -403,8 +408,7 @@ struct ListsOverviewView: View {
         listTitlesById: [String: String],
         trimmedQuery: String,
         matches: [TodoTaskItem],
-        groupBuckets: [TodoListGroupBucket],
-        ungroupedLists: [TodoListItem]
+        layout: ListSidebarLayout
     ) -> some View {
         if !trimmedQuery.isEmpty {
             Section("搜索结果（\(matches.count)）") {
@@ -510,8 +514,7 @@ struct ListsOverviewView: View {
 
             personalListsSection(
                 listCounts: counts.byList,
-                groupBuckets: groupBuckets,
-                ungroupedLists: ungroupedLists
+                layout: layout
             )
 
             if !hasSharedLists {
@@ -727,8 +730,7 @@ struct ListsOverviewView: View {
     @ViewBuilder
     private func personalListsSection(
         listCounts: [String: Int],
-        groupBuckets: [TodoListGroupBucket],
-        ungroupedLists: [TodoListItem]
+        layout: ListSidebarLayout
     ) -> some View {
         Section {
             if snapshot.lists.isEmpty {
@@ -740,22 +742,32 @@ struct ListsOverviewView: View {
                 }
                 .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
             } else {
-                ForEach(Array(groupBuckets.enumerated()), id: \.element.group.id) { index, bucket in
-                    groupHeaderRow(
-                        bucket: bucket,
-                        index: index,
-                        allBuckets: groupBuckets,
-                        listCounts: listCounts
-                    )
-                    if !bucket.isCollapsed {
-                        ForEach(bucket.lists) { list in
-                            customListRow(list, listCounts: listCounts, indented: true)
+                ForEach(layout.rows) { row in
+                    Group {
+                        switch row {
+                        case .group(let bucket):
+                            groupHeaderRow(bucket: bucket, layout: layout, listCounts: listCounts)
+                        case .list(let list):
+                            customListRow(list, listCounts: listCounts, layout: layout)
                         }
                     }
-                }
-
-                ForEach(ungroupedLists) { list in
-                    customListRow(list, listCounts: listCounts, indented: false)
+                    .frame(minHeight: 52)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 12))
+                    .background {
+                        SidebarRowDrop(row: row, layout: layout, preview: $sidebarDrop) { drag, target in
+                            move(drag, to: target.groupId, before: target.before)
+                        }
+                    }
+                    .overlay {
+                        if let drop = sidebarDrop, drop.marker == row.id, drop.edge != .inside {
+                            Capsule()
+                                .fill(TodoColors.accent)
+                                .frame(height: 2)
+                                .padding(.leading, drop.target.groupId == nil ? 0 : 18)
+                                .frame(maxHeight: .infinity, alignment: drop.edge == .before ? .top : .bottom)
+                                .allowsHitTesting(false)
+                        }
+                    }
                 }
             }
         } header: {
@@ -789,10 +801,11 @@ struct ListsOverviewView: View {
     @ViewBuilder
     private func groupHeaderRow(
         bucket: TodoListGroupBucket,
-        index: Int,
-        allBuckets: [TodoListGroupBucket],
+        layout: ListSidebarLayout,
         listCounts: [String: Int]
     ) -> some View {
+        let drag = SidebarDrag.group(id: bucket.id, uid: snapshot.activeUid)
+        let targeted = sidebarDrop?.marker == drag.id && sidebarDrop?.edge == .inside
         let collapsed = bucket.isCollapsed
         let openCount = collapsed ? bucket.openTaskCount(listCounts: listCounts) : 0
 
@@ -808,48 +821,44 @@ struct ListsOverviewView: View {
                         .foregroundStyle(.tertiary)
                         .rotationEffect(.degrees(collapsed ? 0 : 90))
                         .frame(width: 12)
-                    Image(systemName: "folder")
+                    Image(systemName: targeted ? "folder.badge.plus" : "folder")
                         .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(targeted ? TodoColors.accent : Color.secondary)
                     Text(bucket.group.name)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer()
-                    if collapsed && openCount > 0 {
+                    if targeted {
+                        Text("移入")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(TodoColors.accent)
+                    } else if collapsed && openCount > 0 {
                         Text("\(openCount)")
                             .font(.subheadline.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                 }
+                .frame(minHeight: 28)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("overview.group.\(bucket.id)")
+            .accessibilityValue(collapsed ? "已折叠" : "已展开")
 
             Menu {
                 Button("在此分组新建清单", systemImage: "plus") {
                     presentNewList(groupId: bucket.group.id)
                 }
                 Divider()
-                if index > 0 {
-                    Button("上移分组", systemImage: "arrow.up") {
-                        onMoveGroup(bucket.group.id, -1)
-                    }
-                }
-                if index < allBuckets.count - 1 {
-                    Button("下移分组", systemImage: "arrow.down") {
-                        onMoveGroup(bucket.group.id, 1)
-                    }
-                }
-                if allBuckets.count > 1 {
+                moveActions(drag, groupId: nil, layout: layout)
+                if layout.groups.count > 1 {
                     Button("调整分组顺序…", systemImage: "arrow.up.arrow.down") {
-                        reorderDraftGroups = allBuckets.map(\.group)
+                        reorderDraftGroups = layout.groups.map(\.group)
                         isReorderingGroups = true
                     }
                 }
-                if allBuckets.count > 1 {
-                    Divider()
-                }
+                Divider()
                 Button("重命名分组", systemImage: "pencil") {
                     renamingGroup = bucket.group
                     renameGroupText = bucket.group.name
@@ -868,11 +877,8 @@ struct ListsOverviewView: View {
             .tint(.secondary)
             .accessibilityLabel("\(bucket.group.name) 分组操作")
         }
-        .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 12))
-        .draggable("group:\(bucket.group.id)")
-        .dropDestination(for: String.self) { items, _ in
-            handleOverviewDrop(items: items, ontoGroup: bucket, allBuckets: allBuckets)
-        }
+        .listRowBackground(targeted ? TodoColors.accent.opacity(0.14) : nil)
+        .draggable(drag)
     }
 
     @ViewBuilder
@@ -1193,7 +1199,8 @@ struct ListsOverviewView: View {
         }
     }
 
-    private func customListRow(_ list: TodoListItem, listCounts: [String: Int], indented: Bool) -> some View {
+    private func customListRow(_ list: TodoListItem, listCounts: [String: Int], layout: ListSidebarLayout) -> some View {
+        let drag = SidebarListDrag(listId: list.id, uid: snapshot.activeUid)
         let filter = TodoFilter.customList(list.id)
         let count = listCounts[list.id, default: 0]
 
@@ -1217,27 +1224,66 @@ struct ListsOverviewView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(.leading, indented ? 18 : 0)
+        .padding(.leading, list.sidebarGroup?.id != nil ? 18 : 0)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(count > 0 ? "\(list.value.title)，\(count) 项待办" : list.value.title)
 
         let route = WorkspaceRoute.personal(filter)
-        return Group {
-            if isSidebarMode {
+        return HStack(spacing: 8) {
+            Button {
+                onSelectRoute(route)
+            } label: {
                 content
-                    .tag(route)
-            } else {
-                Button {
-                    onSelectRoute(route)
-                } label: {
-                    content
-                }
-                .foregroundStyle(.primary)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("overview.list.\(list.id)")
+
+            Menu {
+                Button("重命名", systemImage: "pencil") {
+                    renamingList = list
+                    renameListText = list.value.title
+                }
+                Button("移动分组", systemImage: "folder") {
+                    newGroupNameText = ""
+                    groupingList = list
+                }
+                moveActions(.list(drag), groupId: list.sidebarGroup?.id, layout: layout)
+                if !layout.groups.isEmpty {
+                    Menu("移到分组上方", systemImage: "arrow.up.to.line") {
+                        ForEach(layout.groups) { bucket in
+                            Button(bucket.group.name) {
+                                move(.list(drag), before: .group(bucket.id))
+                            }
+                            .accessibilityIdentifier("overview.moveBefore.\(bucket.id)")
+                        }
+                    }
+                    .accessibilityIdentifier("overview.moveBeforeGroup")
+                }
+                Button(copyToSharedMenuLabel, systemImage: "person.2") {
+                    onCopyListToShared(list.id)
+                }
+                Divider()
+                Button("删除清单", systemImage: "trash", role: .destructive) {
+                    deletingList = list
+                    deletingListOriginUid = snapshot.activeUid
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("\(list.value.title) 清单操作")
+            .accessibilityIdentifier("overview.listMenu.\(list.id)")
         }
-        .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
-        .draggable("list:\(list.id)")
+        .contentShape(Rectangle())
+        .tag(route)
+        .draggable(drag)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button {
                 deletingList = list
@@ -1254,53 +1300,33 @@ struct ListsOverviewView: View {
             }
             .tint(TodoColors.plannedPurple)
         }
-        .contextMenu {
-            Button("重命名", systemImage: "pencil") {
-                renamingList = list
-                renameListText = list.value.title
+    }
+
+    @ViewBuilder
+    private func moveActions(_ drag: SidebarDrag, groupId: String?, layout: ListSidebarLayout) -> some View {
+        let siblings = layout.siblings(in: groupId)
+        if let index = siblings.firstIndex(of: drag.id) {
+            let isGroup = drag.id.groupID != nil
+            if index > 0 {
+                Button(isGroup ? "上移分组" : "上移清单", systemImage: "arrow.up") {
+                    move(drag, to: groupId, before: siblings[index - 1])
+                }
+                .accessibilityIdentifier("overview.moveUp")
             }
-            Button("移动分组", systemImage: "folder") {
-                newGroupNameText = ""
-                groupingList = list
-            }
-            Button(copyToSharedMenuLabel, systemImage: "person.2") {
-                onCopyListToShared(list.id)
-            }
-            Divider()
-            Button("删除清单", systemImage: "trash", role: .destructive) {
-                deletingList = list
-                deletingListOriginUid = snapshot.activeUid
+            if index + 1 < siblings.count {
+                Button(isGroup ? "下移分组" : "下移清单", systemImage: "arrow.down") {
+                    move(drag, to: groupId, before: index + 2 < siblings.count ? siblings[index + 2] : nil)
+                }
+                .accessibilityIdentifier("overview.moveDown")
             }
         }
     }
 
-    private func handleOverviewDrop(
-        items: [String],
-        ontoGroup targetBucket: TodoListGroupBucket,
-        allBuckets: [TodoListGroupBucket]
-    ) -> Bool {
-        guard let payload = items.first else { return false }
-        if payload.hasPrefix("group:") {
-            let draggedGroupId = String(payload.dropFirst("group:".count))
-            guard draggedGroupId != targetBucket.group.id else { return false }
-            let currentIds = allBuckets.map(\.group.id)
-            guard let sourceIdx = currentIds.firstIndex(of: draggedGroupId),
-                  let targetIdx = currentIds.firstIndex(of: targetBucket.group.id)
-            else {
-                return false
-            }
-            var reordered = currentIds
-            let moved = reordered.remove(at: sourceIdx)
-            reordered.insert(moved, at: targetIdx)
-            onReorderGroups(reordered)
-            return true
+    @discardableResult
+    private func move(_ drag: SidebarDrag, to groupId: String? = nil, before next: ListSidebarItemID?) -> Bool {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            onMoveSidebarItem(drag, groupId, next)
         }
-        if payload.hasPrefix("list:") {
-            let listId = String(payload.dropFirst("list:".count))
-            onAssignListGroup(listId, targetBucket.group)
-            return true
-        }
-        return false
     }
 }
 

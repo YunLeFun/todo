@@ -2,6 +2,25 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>fun.yunle.todo.sidebar-list</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.item</string>
+      </array>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>fun.yunle.todo.sidebar-group</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.item</string>
+      </array>
+    </dict>
+  </array>
   <key>YunleContinuationGroup</key>
   <string>$(AppIdentifierPrefix)fun.yunle.shared.continuation</string>
   <key>NSCameraUsageDescription</key>

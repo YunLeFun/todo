@@ -6,6 +6,9 @@ import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.local.MutationDraft
 import `fun`.yunle.todo.data.local.TodoLocalStore
 import `fun`.yunle.todo.data.model.ListGroupPreferences
+import `fun`.yunle.todo.data.model.ListSidebar
+import `fun`.yunle.todo.data.model.SidebarItem
+import `fun`.yunle.todo.data.model.SidebarTarget
 import `fun`.yunle.todo.data.model.MyDayDisplayMode
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.SyncNotice
@@ -1235,56 +1238,89 @@ class TodoRepository(
                 }
             }
         }
-        var didMutate = false
-        var unchangedRecord: `fun`.yunle.todo.data.model.TodoRecord? = null
-        val record = synchronized(lock) {
+        val result = synchronized(lock) {
             val uid = activeUid
-            val updated = syncEngine.enqueuePatch(
-                uid = uid,
-                id = listId,
-                kind = TodoRecordKind.LIST,
-                localOnly = isLocalOnly,
-            ) { persisted ->
-                val rawJson = persisted?.valueJson ?: return@enqueuePatch MutationDraft.Abort
-                if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
-                val parsed = TodoJson.parseListValue(rawJson)
-                val targetTitle = trimmedTitle ?: parsed.title
-                val titleChanged = trimmedTitle != null && targetTitle != parsed.title
-                val groupChanged = when (resolvedGroupPatch) {
-                    OptionalPatch.Unchanged -> false
-                    is OptionalPatch.Set -> {
-                        val nextG = resolvedGroupPatch.value
-                        parsed.groupId != nextG?.id || parsed.groupName != nextG?.name
-                    }
-                }
-                if (!titleChanged && !groupChanged) {
-                    unchangedRecord = persisted
-                    return@enqueuePatch MutationDraft.Abort
-                }
-                val nextJson = TodoJson.buildListJson(
-                    title = targetTitle,
-                    existingRawJson = rawJson,
-                    group = resolvedGroupPatch,
-                )
-                if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
-                    return@enqueuePatch MutationDraft.Abort
-                }
-                val removeGroup = resolvedGroupPatch is OptionalPatch.Set && resolvedGroupPatch.value == null
-                MutationDraft.Apply(nextJson, removeGroup = removeGroup)
-            }
-            if (updated != null) {
-                if (resolvedGroupPatch is OptionalPatch.Set) {
-                    resolvedGroupPatch.value?.let { expandGroupIfCollapsedLocked(uid, it.id) }
-                }
-                _snapshot.value = buildSnapshot(uid)
-                didMutate = true
-            }
-            updated ?: unchangedRecord
+            val result = patchListLocked(uid, listId, trimmedTitle, resolvedGroupPatch)
+            if (result.changed) _snapshot.value = buildSnapshot(uid)
+            result
         }
-        if (didMutate) {
-            notifyMutated()
+        if (result.changed) notifyMutated()
+        return result.record?.toListItemOrNull()
+    }
+
+    private data class ListEdit(val record: TodoRecord?, val changed: Boolean)
+
+    private fun patchListLocked(
+        uid: String,
+        listId: String,
+        trimmedTitle: String?,
+        resolvedGroupPatch: OptionalPatch<TodoListGroupRef?>,
+    ): ListEdit {
+        var unchangedRecord: TodoRecord? = null
+        val updated = syncEngine.enqueuePatch(
+            uid = uid,
+            id = listId,
+            kind = TodoRecordKind.LIST,
+            localOnly = isLocalOnly,
+        ) { persisted ->
+            val rawJson = persisted?.valueJson ?: return@enqueuePatch MutationDraft.Abort
+            if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
+            val parsed = TodoJson.parseListValue(rawJson)
+            val targetTitle = trimmedTitle ?: parsed.title
+            val titleChanged = trimmedTitle != null && targetTitle != parsed.title
+            val groupChanged = when (resolvedGroupPatch) {
+                OptionalPatch.Unchanged -> false
+                is OptionalPatch.Set -> {
+                    val nextG = resolvedGroupPatch.value
+                    parsed.groupId != nextG?.id || parsed.groupName != nextG?.name
+                }
+            }
+            if (!titleChanged && !groupChanged) {
+                unchangedRecord = persisted
+                return@enqueuePatch MutationDraft.Abort
+            }
+            val nextJson = TodoJson.buildListJson(
+                title = targetTitle,
+                existingRawJson = rawJson,
+                group = resolvedGroupPatch,
+            )
+            if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
+                return@enqueuePatch MutationDraft.Abort
+            }
+            val removeGroup = resolvedGroupPatch is OptionalPatch.Set && resolvedGroupPatch.value == null
+            MutationDraft.Apply(nextJson, removeGroup = removeGroup)
         }
-        return record?.toListItemOrNull()
+        if (updated != null) {
+            if (resolvedGroupPatch is OptionalPatch.Set) {
+                resolvedGroupPatch.value?.let { expandGroupIfCollapsedLocked(uid, it.id) }
+            }
+        }
+        return ListEdit(updated ?: unchangedRecord, updated != null)
+    }
+
+    fun moveSidebarItem(item: SidebarItem, target: SidebarTarget, expectedUid: String): Boolean {
+        val membershipChanged = synchronized(lock) {
+            if (activeUid != expectedUid) return false
+            val current = _snapshot.value
+            val layout = ListSidebar(current.lists, current.groupPreferences)
+            val order = layout.movedOrder(item, target) ?: return false
+            val changed = item is SidebarItem.ListItem && layout.parent(item) != target.groupId
+            val next = if (changed) {
+                val group = target.groupId?.let { layout.groupsById[it]?.group ?: return false }
+                val result = patchListLocked(expectedUid, item.id, null, OptionalPatch.Set(group))
+                if (result.record == null) return false
+                buildSnapshot(expectedUid)
+            } else {
+                current
+            }
+            // Publish membership and the new position together so a list never flashes at the end.
+            val prefs = next.groupPreferences.withSidebarOrder(order, target.groupId, next.lists)
+            localStore.putListGroupPrefsJson(expectedUid, prefs.toJson())
+            _snapshot.value = next.copy(groupPreferences = prefs)
+            changed
+        }
+        if (membershipChanged) notifyMutated()
+        return true
     }
 
     fun renameListGroup(groupId: String, newName: String): Int {
@@ -1325,11 +1361,6 @@ class TodoRepository(
                 }
             }
             if (count > 0) {
-                val currentPrefs = loadGroupPreferencesLocked(uid)
-                val updatedPrefs = currentPrefs.removing(groupId)
-                if (updatedPrefs != currentPrefs) {
-                    localStore.putListGroupPrefsJson(uid, updatedPrefs.toJson())
-                }
                 _snapshot.value = buildSnapshot(uid)
             }
             count

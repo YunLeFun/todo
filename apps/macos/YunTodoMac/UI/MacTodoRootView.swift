@@ -101,9 +101,6 @@ struct MacTodoRootView: View {
                         sessionId: container.authSnapshot.sessionId
                     )
                 },
-                onAssignListGroup: { list, group in
-                    _ = repo.setListGroup(listId: list.id, group: group)
-                },
                 onRequestNewGroupForList: { list in
                     assigningNewGroupList = list
                     newGroupNameText = ""

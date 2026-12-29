@@ -1039,9 +1039,7 @@ fun TodoHomeScreen(
                         onToggleGroupCollapsed = { groupId ->
                             repository.toggleListGroupCollapsed(groupId)
                         },
-                        onMoveGroup = { groupId, delta ->
-                            repository.moveListGroup(groupId, delta)
-                        },
+                        onMoveSidebarItem = repository::moveSidebarItem,
                         onReorderGroups = { orderedIds ->
                             repository.reorderListGroups(orderedIds)
                         },
@@ -1298,9 +1296,7 @@ fun TodoHomeScreen(
                         onToggleGroupCollapsed = { groupId ->
                             repository.toggleListGroupCollapsed(groupId)
                         },
-                        onMoveGroup = { groupId, delta ->
-                            repository.moveListGroup(groupId, delta)
-                        },
+                        onMoveSidebarItem = repository::moveSidebarItem,
                         onReorderGroups = { orderedIds ->
                             repository.reorderListGroups(orderedIds)
                         },

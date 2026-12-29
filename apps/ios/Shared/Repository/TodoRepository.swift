@@ -17,6 +17,10 @@ nonisolated struct TodoUiSnapshot: Equatable, Sendable {
     var deferredTaskErrors: [String: String] = [:]
     var lastSyncedAt: Int64?
 
+    var ungroupedLists: [TodoListItem] {
+        groupPreferences.orderedLists(lists.filter { $0.sidebarGroup == nil }, in: nil)
+    }
+
     func listTitle(byId listId: String?) -> String? {
         guard let listId = listId?.trimmingCharacters(in: .whitespacesAndNewlines), !listId.isEmpty else {
             return nil
@@ -1040,6 +1044,54 @@ final class TodoRepository {
         updateList(listId: listId, title: nil, group: .set(group))
     }
 
+    /// Group membership syncs. Ordering groups and individual lists is a local preference.
+    @discardableResult
+    func moveSidebarItem(
+        _ item: ListSidebarItemID,
+        toGroupId groupId: String? = nil,
+        before nextItem: ListSidebarItemID?,
+        expectedUid: String
+    ) -> Bool {
+        guard expectedUid == activeUid, item != nextItem else { return false }
+        // Resolve anchors and membership against the latest snapshot, even if sync ran mid-drag.
+        let buckets = ListGroupPreferencesStore.buildBuckets(lists: snapshot.lists, prefs: snapshot.groupPreferences)
+        let group: TodoListGroupRef?
+        let siblings: [ListSidebarItemID]
+        if let groupId {
+            guard case .list = item, let bucket = buckets.first(where: { $0.id == groupId }) else { return false }
+            group = bucket.group
+            siblings = bucket.lists.map { .list($0.id) }
+        } else {
+            group = nil
+            siblings = snapshot.groupPreferences.orderedRootItems(groups: buckets, ungrouped: snapshot.ungroupedLists)
+        }
+
+        var order = siblings.filter { $0 != item }
+        if let nextItem {
+            guard let index = order.firstIndex(of: nextItem) else { return false }
+            order.insert(item, at: index)
+        } else {
+            order.append(item)
+        }
+        guard order != siblings else { return false }
+        switch item {
+        case .group:
+            guard siblings.contains(item) else { return false }
+        case .list(let listId):
+            guard let source = snapshot.lists.first(where: { $0.id == listId }) else { return false }
+            if source.sidebarGroup?.id != groupId {
+                guard setListGroup(listId: listId, group: group) != nil else { return false }
+            }
+        }
+
+        // Moving the last child can remove its old folder from the snapshot.
+        var prefs = snapshot.groupPreferences
+        prefs.setSidebarOrder(order, in: groupId, currentLists: snapshot.lists)
+        groupPreferencesStore.save(prefs, uid: activeUid)
+        snapshot.groupPreferences = prefs
+        return true
+    }
+
     @discardableResult
     func updateList(
         listId: String,
@@ -1147,8 +1199,6 @@ final class TodoRepository {
             }
             lastActionError = nil
             if count > 0 {
-                let updatedPrefs = groupPreferencesStore.load(uid: activeUid).removing(groupId: groupId)
-                groupPreferencesStore.save(updatedPrefs, uid: activeUid)
                 snapshot = buildSnapshot(uid: activeUid)
                 notifyMutated()
             }

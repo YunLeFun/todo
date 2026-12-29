@@ -7,6 +7,10 @@ import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.local.SqliteTodoLocalStore
 import `fun`.yunle.todo.data.model.ListGroupPreferences
+import `fun`.yunle.todo.data.model.ListSidebar
+import `fun`.yunle.todo.data.model.SidebarDrop
+import `fun`.yunle.todo.data.model.SidebarItem
+import `fun`.yunle.todo.data.model.SidebarTarget
 import `fun`.yunle.todo.data.model.MutationSuccessResponse
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.QueuedMutation
@@ -737,6 +741,103 @@ class TodoRepositoryTest {
         assertTrue(reloaded.ungroupLists("grp-a") > 0)
         assertFalse(reloaded.snapshot.value.groupPreferences.collapsedGroupIds.contains("grp-a"))
         assertFalse(reloaded.snapshot.value.groupPreferences.groupOrder.contains("grp-a"))
+    }
+
+    @Test
+    fun sidebarMovesOutAboveFirstCollapsedGroupAndKeepsEachAccountOrder() {
+        var changes = 0
+        val repo = createRepository { changes++ }
+        val archive = TodoListGroupRef("archive", "归档")
+        val misc = TodoListGroupRef("misc", "琐事")
+        repo.createList("出行", archive)!!
+        val ai = SidebarItem.ListItem(repo.createList("AI 自动化", misc)!!.id)
+        val other = SidebarItem.ListItem(repo.createList("采购", misc)!!.id)
+        val reading = SidebarItem.ListItem(repo.createList("阅读")!!.id)
+        val first = SidebarItem.Group(archive.id)
+        val second = SidebarItem.Group(misc.id)
+        fun layout() = repo.snapshot.value.let { ListSidebar(it.lists, it.groupPreferences) }
+        repo.reorderListGroups(listOf(archive.id, misc.id))
+        repo.toggleListGroupCollapsed(archive.id)
+        val drop = layout().drop(ai, first, .12f)!!
+        assertEquals(SidebarDrop.Edge.BEFORE, drop.edge)
+        assertTrue(repo.moveSidebarItem(ai, drop.target, "local"))
+        assertEquals(listOf(ai, first, second, other, reading), layout().rows)
+        assertNull(layout().parent(ai))
+        assertTrue(layout().groups.first().isCollapsed)
+        val membershipChanges = changes
+        assertTrue(repo.moveSidebarItem(second, SidebarTarget(null, ai), "local"))
+        assertEquals(listOf(second, other, ai, first, reading), layout().rows)
+        assertEquals(membershipChanges, changes)
+        assertFalse(repo.moveSidebarItem(second, SidebarTarget(null, ai), "local"))
+        assertFalse(repo.moveSidebarItem(second, SidebarTarget(archive.id, null), "local"))
+        assertFalse(repo.moveSidebarItem(ai, SidebarTarget(null, SidebarItem.Group("gone")), "local"))
+        assertFalse(repo.moveSidebarItem(SidebarItem.ListItem("gone"), drop.target, "local"))
+
+        repo.setActiveSession("another", null)
+        assertFalse(repo.moveSidebarItem(ai, drop.target, "local"))
+        assertTrue(repo.snapshot.value.groupPreferences.rootOrder.isEmpty())
+        repo.setActiveSession("local", null)
+        repo.renameListGroup(archive.id, "存档")
+        assertTrue(layout().groupsById.getValue(archive.id).isCollapsed)
+        assertEquals(listOf(second, other, ai, first, reading), layout().rows)
+        repo.reorderListGroups(listOf(archive.id, misc.id))
+        assertEquals(listOf(first, ai, second, reading), layout().roots)
+    }
+
+    @Test
+    fun sidebarChildGapsAndFolderCentersChangeMembershipOnlyWhenCrossingGroups() {
+        val repo = createRepository()
+        val owner = "owner"
+        repo.setActiveSession(owner, "session")
+        val group = TodoListGroupRef("target", "工作")
+        val a = SidebarItem.ListItem(repo.createList("A", group)!!.id)
+        val b = SidebarItem.ListItem(repo.createList("B", group)!!.id)
+        val c = SidebarItem.ListItem(repo.createList("C", TodoListGroupRef("old", "临时"))!!.id)
+        val g = SidebarItem.Group(group.id)
+        fun layout() = repo.snapshot.value.let { ListSidebar(it.lists, it.groupPreferences) }
+        val original = repo.snapshot.value.pendingMutationCount
+        assertEquals(SidebarDrop.Edge.INSIDE, layout().drop(c, g, .50f)!!.edge)
+        assertEquals(b, layout().drop(c, g, .90f)!!.marker)
+        assertNull(layout().drop(g, b, .5f))
+        assertTrue(repo.moveSidebarItem(c, layout().drop(c, b, .1f)!!.target, owner))
+        assertEquals(listOf(g, a, c, b), layout().rows)
+        assertTrue(repo.moveSidebarItem(b, layout().drop(b, a, .2f)!!.target, owner))
+        assertEquals(listOf(g, b, a, c), layout().rows)
+        assertEquals(original + 1, repo.snapshot.value.pendingMutationCount)
+        assertEquals(group.id, layout().drop(a, c, .6f)!!.target.groupId)
+        assertTrue(repo.moveSidebarItem(c, layout().drop(c, c, .97f)!!.target, owner))
+        assertEquals(listOf(g, c), layout().roots)
+        assertEquals(original + 2, repo.snapshot.value.pendingMutationCount)
+        assertEquals(repo.snapshot.value.groupPreferences,
+            ListGroupPreferences.fromJson(repo.snapshot.value.groupPreferences.toJson()))
+    }
+
+    @Test
+    fun incompleteSidebarGroupMetadataStillDisplaysEachListOnce() {
+        val repo = createRepository()
+        val first = repo.createList("出行")!!
+        val second = repo.createList("AI 自动化")!!
+        val lists = listOf(
+            first.copy(value = first.value.copy(groupId = " archive ", groupName = "归档")),
+            second.copy(value = second.value.copy(groupId = "archive", groupName = " ")),
+        )
+        val folder = SidebarItem.Group("archive")
+        val child = SidebarItem.ListItem(first.id)
+        val loose = SidebarItem.ListItem(second.id)
+        val prefs = ListGroupPreferences().withSidebarOrder(listOf(loose, folder), null, lists)
+        val layout = ListSidebar(lists, prefs)
+        assertEquals(listOf(loose, folder, child), layout.rows)
+        assertNull(layout.parent(loose))
+        assertEquals(folder.id, layout.parent(child))
+        assertNull(layout.step(child, 0))
+    }
+
+    @Test
+    fun sidebarParsesOlderPreferencesAndSeparatesGroupAndListIds() {
+        val old = ListGroupPreferences.fromJson("""{"collapsedGroupIds":["b"],"groupOrder":["b","a"]}""")
+        assertEquals(ListGroupPreferences(setOf("b"), listOf("b", "a")), old)
+        val prefs = ListGroupPreferences.fromJson("""{"rootOrder":["list:x","group:x",null,"bad","group:x"]}""")
+        assertEquals(listOf(SidebarItem.ListItem("x"), SidebarItem.Group("x")), prefs.rootOrder)
     }
 
     @Test

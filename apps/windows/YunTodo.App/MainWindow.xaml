@@ -404,7 +404,7 @@
                     TextChanged="OnSidebarSearchTextChanged" />
 
                 <!-- Scrollable Navigation Lists -->
-                <ScrollViewer Grid.Row="2" Margin="0,0,-8,0" VerticalScrollBarVisibility="Auto">
+                <ScrollViewer x:Name="SidebarScroll" Grid.Row="2" Margin="0,0,-8,0" VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="0,0,8,0" Spacing="10">
                         <!-- Smart Views -->
                         <StackPanel Spacing="2">
@@ -484,7 +484,7 @@
                                     <FontIcon Glyph="&#xE710;" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 </Button>
                             </Grid>
-                            <StackPanel x:Name="PersonalListsContainer" Spacing="2" />
+                            <StackPanel x:Name="PersonalListsContainer" />
                         </StackPanel>
 
                         <!-- Tags -->

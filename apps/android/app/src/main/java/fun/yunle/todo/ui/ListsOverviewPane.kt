@@ -9,7 +9,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -56,6 +55,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -63,6 +63,10 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -77,6 +81,10 @@ import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.ListGroupBucket
 import `fun`.yunle.todo.data.model.ListGroupPreferences
+import `fun`.yunle.todo.data.model.ListSidebar
+import `fun`.yunle.todo.data.model.SidebarItem
+import `fun`.yunle.todo.data.model.SidebarTarget
+import `fun`.yunle.todo.data.model.SidebarDrop
 import `fun`.yunle.todo.data.model.MyDayDisplayMode
 import `fun`.yunle.todo.data.model.TodoListGroupRef
 import `fun`.yunle.todo.data.shared.SharedListRole
@@ -116,7 +124,7 @@ internal fun ListsOverviewPane(
     onUngroup: (groupId: String) -> Unit,
     groupPreferences: ListGroupPreferences = ListGroupPreferences(),
     onToggleGroupCollapsed: (groupId: String) -> Unit = {},
-    onMoveGroup: (groupId: String, delta: Int) -> Unit = { _, _ -> },
+    onMoveSidebarItem: (SidebarItem, SidebarTarget, String) -> Boolean,
     onReorderGroups: (orderedIds: List<String>) -> Unit = {},
     onOpenSyncSheet: () -> Unit,
     onToggleTaskComplete: (TodoTaskItem) -> Unit,
@@ -222,40 +230,15 @@ internal fun ListsOverviewPane(
         }
     }
 
-    val groupedBuckets = remember(lists, groupPreferences) {
-        ListGroupPreferences.buildBuckets(lists, groupPreferences)
-    }
-    val ungroupedLists = remember(lists) {
-        lists.filter { it.value.groupId.isNullOrBlank() || it.value.groupName.isNullOrBlank() }
-    }
-
-    var renamingGroup by remember { mutableStateOf<TodoListGroupRef?>(null) }
-    var showReorderGroupsDialog by remember { mutableStateOf(false) }
+    val layout = remember(lists, groupPreferences) { ListSidebar(lists, groupPreferences) }
+    val groupedBuckets = layout.groups
+    var renamingGroup by remember(activeUid) { mutableStateOf<TodoListGroupRef?>(null) }
+    var showReorderGroupsDialog by remember(activeUid) { mutableStateOf(false) }
     var isSharedSectionCollapsed by rememberSaveable { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
-    val haptic = LocalHapticFeedback.current
-    var draggingGroupId by remember { mutableStateOf<String?>(null) }
-    var dragOffsetY by remember { mutableFloatStateOf(0f) }
-    var liveGroupOrder by remember { mutableStateOf<List<String>?>(null) }
-
-    val displayedBuckets = remember(groupedBuckets, liveGroupOrder) {
-        val activeOrder = liveGroupOrder ?: return@remember groupedBuckets
-        val byId = groupedBuckets.associateBy { it.group.id }
-        val seen = HashSet<String>()
-        buildList {
-            for (gid in activeOrder) {
-                val matched = byId[gid] ?: continue
-                if (seen.add(gid)) add(matched)
-            }
-            for (bucket in groupedBuckets) {
-                if (seen.add(bucket.group.id)) add(bucket)
-            }
-        }
-    }
-    val latestBuckets by rememberUpdatedState(displayedBuckets)
-    val latestPersistedOrder by rememberUpdatedState(groupedBuckets.map { it.group.id })
-    val latestOnReorderGroups by rememberUpdatedState(onReorderGroups)
+    val horizontalInset = if (isSidebarMode) 12.dp else 16.dp
+    val drag = remember(layout, activeUid) { SidebarDragState(layout, listState) }
 
     Column(
         modifier = Modifier
@@ -320,12 +303,10 @@ internal fun ListsOverviewPane(
             state = listState,
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(
-                horizontal = if (isSidebarMode) 12.dp else 16.dp,
-                vertical = 8.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .fillMaxWidth()
+                .sidebarDrags(drag, horizontalInset, !isSearching, activeUid, onMoveSidebarItem),
+            contentPadding = PaddingValues(horizontal = horizontalInset, vertical = 8.dp),
+            verticalArrangement = if (isSearching) Arrangement.spacedBy(12.dp) else Arrangement.Top,
         ) {
             if (isSearching) {
                 if (searchResults.isEmpty()) {
@@ -463,7 +444,7 @@ internal fun ListsOverviewPane(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                            .padding(horizontal = 4.dp, vertical = 14.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -502,156 +483,62 @@ internal fun ListsOverviewPane(
                         }
                     }
                 } else {
-                    itemsIndexed(displayedBuckets, key = { _, bucket -> "group_${bucket.group.id}" }) { index, bucket ->
-                        val isExpanded = !bucket.isCollapsed
-                        val isDragging = draggingGroupId == bucket.group.id
-                        val openTaskCount = if (bucket.isCollapsed) {
-                            val listIds = bucket.lists.mapTo(HashSet()) { it.id }
-                            tasks.count { task ->
-                                !task.value.isCompleted && task.value.listId != null && listIds.contains(task.value.listId)
-                            }
-                        } else {
-                            0
+                    itemsIndexed(layout.rows, key = { _, item -> item.key }) { index, item ->
+                        val groupId = layout.parent(item)
+                        val canMoveUp = layout.step(item, -1)
+                        val canMoveDown = layout.step(item, 1)
+                        fun move(target: SidebarTarget) = onMoveSidebarItem(item, target, activeUid)
+                        val name = if (item is SidebarItem.Group) "分组" else "清单"
+                        val title = when (item) {
+                            is SidebarItem.Group -> layout.groupsById.getValue(item.id).group.name
+                            is SidebarItem.ListItem -> layout.listsById.getValue(item.id).value.title
                         }
-                        GroupListsCard(
-                            bucket = bucket,
-                            isExpanded = isExpanded,
-                            openTaskCount = openTaskCount,
-                            canMoveUp = index > 0,
-                            canMoveDown = index < displayedBuckets.lastIndex,
-                            canReorder = displayedBuckets.size > 1,
-                            isDragging = isDragging,
-                            dragOffsetY = if (isDragging) dragOffsetY else 0f,
-                            activeFilter = activeFilter,
-                            countsByListId = countsByListId,
-                            highlightSelected = isSidebarMode,
-                            headerDragModifier = Modifier.pointerInput(bucket.group.id) {
-                                detectDragGesturesAfterLongPress(
-                                    onDragStart = {
-                                        if (latestBuckets.size <= 1) return@detectDragGesturesAfterLongPress
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        draggingGroupId = bucket.group.id
-                                        dragOffsetY = 0f
-                                        liveGroupOrder = latestBuckets.map { it.group.id }
-                                    },
-                                    onDrag = { change, dragAmount ->
-                                        if (draggingGroupId != bucket.group.id) return@detectDragGesturesAfterLongPress
-                                        change.consume()
-                                        dragOffsetY += dragAmount.y
-                                        val currentOrder = liveGroupOrder ?: return@detectDragGesturesAfterLongPress
-                                        val currentIdx = currentOrder.indexOf(bucket.group.id)
-                                        if (currentIdx == -1) return@detectDragGesturesAfterLongPress
-
-                                        val visibleGroups = listState.layoutInfo.visibleItemsInfo
-                                            .filter { (it.key as? String)?.startsWith("group_") == true }
-                                        val draggedInfo = visibleGroups.firstOrNull { it.key == "group_${bucket.group.id}" }
-                                            ?: return@detectDragGesturesAfterLongPress
-                                        val draggedCenter = draggedInfo.offset + dragOffsetY + draggedInfo.size / 2f
-
-                                        val targetIdx = when {
-                                            dragOffsetY > 0f && currentIdx < currentOrder.lastIndex -> {
-                                                val nextKey = "group_${currentOrder[currentIdx + 1]}"
-                                                val nextInfo = visibleGroups.firstOrNull { it.key == nextKey }
-                                                if (nextInfo != null && draggedCenter > nextInfo.offset + nextInfo.size / 2f) {
-                                                    currentIdx + 1
-                                                } else {
-                                                    null
-                                                }
-                                            }
-                                            dragOffsetY < 0f && currentIdx > 0 -> {
-                                                val prevKey = "group_${currentOrder[currentIdx - 1]}"
-                                                val prevInfo = visibleGroups.firstOrNull { it.key == prevKey }
-                                                if (prevInfo != null && draggedCenter < prevInfo.offset + prevInfo.size / 2f) {
-                                                    currentIdx - 1
-                                                } else {
-                                                    null
-                                                }
-                                            }
-                                            else -> null
-                                        }
-
-                                        if (targetIdx != null) {
-                                            val targetInfo = visibleGroups.firstOrNull {
-                                                it.key == "group_${currentOrder[targetIdx]}"
-                                            }
-                                            val mutable = currentOrder.toMutableList()
-                                            val moved = mutable.removeAt(currentIdx)
-                                            mutable.add(targetIdx, moved)
-                                            liveGroupOrder = mutable
-                                            if (targetInfo != null) {
-                                                dragOffsetY -= (targetInfo.offset - draggedInfo.offset).toFloat()
-                                            }
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                    },
-                                    onDragEnd = {
-                                        val finalOrder = liveGroupOrder
-                                        draggingGroupId = null
-                                        dragOffsetY = 0f
-                                        liveGroupOrder = null
-                                        if (finalOrder != null && finalOrder != latestPersistedOrder) {
-                                            latestOnReorderGroups(finalOrder)
-                                        }
-                                    },
-                                    onDragCancel = {
-                                        draggingGroupId = null
-                                        dragOffsetY = 0f
-                                        liveGroupOrder = null
-                                    },
-                                )
-                            },
-                            onToggleExpand = { onToggleGroupCollapsed(bucket.group.id) },
-                            onSelectList = { listId -> onSelectFilter("list:$listId") },
-                            onManageList = onManageList,
-                            onMoveUp = { onMoveGroup(bucket.group.id, -1) },
-                            onMoveDown = { onMoveGroup(bucket.group.id, 1) },
-                            onOpenReorder = { showReorderGroupsDialog = true },
-                            onRenameGroup = { renamingGroup = bucket.group },
-                            onUngroup = { onUngroup(bucket.group.id) },
-                        )
-                    }
-
-                    if (ungroupedLists.isNotEmpty()) {
-                        if (groupedBuckets.isNotEmpty()) {
-                            item(key = "ungrouped_label") {
-                                Text(
-                                    text = "未分组",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
-                                )
+                        val actions = buildList {
+                            canMoveUp?.let { add(CustomAccessibilityAction("上移$name") { move(it) }) }
+                            canMoveDown?.let { add(CustomAccessibilityAction("下移$name") { move(it) }) }
+                            if (groupId != null) {
+                                add(CustomAccessibilityAction("移出分组") { move(layout.afterGroup(groupId)) })
                             }
                         }
-                        item(key = "ungrouped_card") {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surface,
-                                border = BorderStroke(
-                                    1.dp,
-                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
-                                ),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column {
-                                    ungroupedLists.forEachIndexed { index, list ->
-                                        if (index > 0) {
-                                            HorizontalDivider(
-                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                                modifier = Modifier.padding(start = 46.dp),
-                                            )
-                                        }
-                                        OverviewCustomListRow(
-                                            title = list.value.title,
-                                            count = countsByListId[list.id] ?: 0,
-                                            selected = isSidebarMode &&
-                                                activeFilter is TodoFilter.CustomList &&
-                                                activeFilter.listId == list.id,
-                                            indented = false,
-                                            onClick = { onSelectFilter("list:${list.id}") },
-                                            onManage = { onManageList(list.id) },
-                                        )
-                                    }
+                        val source = drag.source
+                        val moving = source == item || (source is SidebarItem.Group && source.id == groupId)
+                        val preview = drag.drop?.takeIf { it.marker == item }
+                        SidebarRow(
+                            item = item,
+                            dragLabel = "拖动$name「$title」排序",
+                            first = index == 0,
+                            last = index == layout.rows.lastIndex,
+                            moving = moving,
+                            preview = preview,
+                            actions = actions,
+                        ) {
+                            when (item) {
+                                is SidebarItem.Group -> {
+                                    val bucket = layout.groupsById.getValue(item.id)
+                                    GroupHeader(
+                                        bucket = bucket,
+                                        targeted = preview?.edge == SidebarDrop.Edge.INSIDE,
+                                        openTaskCount = bucket.lists.sumOf { countsByListId[it.id] ?: 0 },
+                                        canMoveUp = canMoveUp != null,
+                                        canMoveDown = canMoveDown != null,
+                                        canReorder = groupedBuckets.size > 1,
+                                        onToggleExpand = { onToggleGroupCollapsed(item.id) },
+                                        onMoveUp = { canMoveUp?.let(::move) },
+                                        onMoveDown = { canMoveDown?.let(::move) },
+                                        onOpenReorder = { showReorderGroupsDialog = true },
+                                        onRenameGroup = { renamingGroup = bucket.group },
+                                        onUngroup = { onUngroup(item.id) },
+                                    )
                                 }
+                                is SidebarItem.ListItem -> OverviewCustomListRow(
+                                    title = title,
+                                    count = countsByListId[item.id] ?: 0,
+                                    selected = isSidebarMode && activeFilter is TodoFilter.CustomList &&
+                                        activeFilter.listId == item.id,
+                                    indented = groupId != null,
+                                    onClick = { onSelectFilter("list:${item.id}") },
+                                    onManage = { onManageList(item.id) },
+                                )
                             }
                         }
                     }
@@ -932,6 +819,7 @@ private fun LazyListScope.sharedListsSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(top = 12.dp)
                 .padding(horizontal = 4.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
@@ -1027,7 +915,7 @@ private fun LazyListScope.sharedListsSection(
                 1.dp,
                 MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
             ),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
         ) {
             Column {
                 if (!isAuthenticated) {
@@ -1435,22 +1323,68 @@ private fun SidebarSmartRow(
 }
 
 @Composable
-private fun GroupListsCard(
+private fun SidebarRow(
+    item: SidebarItem,
+    dragLabel: String,
+    first: Boolean,
+    last: Boolean,
+    moving: Boolean,
+    preview: SidebarDrop?,
+    actions: List<CustomAccessibilityAction>,
+    content: @Composable () -> Unit,
+) {
+    val top = if (first) 14.dp else 0.dp
+    val bottom = if (last) 14.dp else 0.dp
+    val inside = preview?.edge == SidebarDrop.Edge.INSIDE
+    Box(
+        modifier = Modifier.fillMaxWidth()
+            .testTag("overview.${item.key}")
+            .clip(RoundedCornerShape(top, top, bottom, bottom))
+            .background(if (inside) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().alpha(if (moving) 0.48f else 1f),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_drag_handle),
+                contentDescription = dragLabel,
+                modifier = Modifier
+                    .testTag("overview.drag.${item.key}")
+                    .semantics { customActions = actions }
+                    .size(sidebarGripWidth, 48.dp)
+                    .padding(horizontal = 10.dp, vertical = 14.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+            )
+            content()
+        }
+        if (!last) {
+            HorizontalDivider(
+                modifier = Modifier.align(Alignment.BottomStart).padding(start = sidebarGripWidth),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+            )
+        }
+        if (preview != null && !inside) {
+            HorizontalDivider(
+                modifier = Modifier
+                    .align(if (preview.edge == SidebarDrop.Edge.BEFORE) Alignment.TopStart else Alignment.BottomStart)
+                    .padding(start = if (preview.target.groupId == null) 0.dp else 58.dp),
+                color = MaterialTheme.colorScheme.primary,
+                thickness = 2.dp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun GroupHeader(
     bucket: ListGroupBucket,
-    isExpanded: Boolean,
+    targeted: Boolean,
     openTaskCount: Int,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     canReorder: Boolean,
-    isDragging: Boolean,
-    dragOffsetY: Float,
-    activeFilter: TodoFilter,
-    countsByListId: Map<String, Int>,
-    highlightSelected: Boolean,
-    headerDragModifier: Modifier = Modifier,
     onToggleExpand: () -> Unit,
-    onSelectList: (String) -> Unit,
-    onManageList: (String) -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onOpenReorder: () -> Unit,
@@ -1458,150 +1392,111 @@ private fun GroupListsCard(
     onUngroup: () -> Unit,
 ) {
     var showGroupMenu by remember { mutableStateOf(false) }
-
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(
-            width = if (isDragging) 1.5.dp else 1.dp,
-            color = if (isDragging) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
-            },
-        ),
+    val isExpanded = !bucket.isCollapsed
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .zIndex(if (isDragging) 1f else 0f)
-            .graphicsLayer {
-                translationY = dragOffsetY
-                shadowElevation = if (isDragging) 12f else 0f
-                scaleX = if (isDragging) 1.02f else 1f
-                scaleY = if (isDragging) 1.02f else 1f
-            },
+            .clickable(onClick = onToggleExpand)
+            .padding(start = 0.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(headerDragModifier)
-                    .clickable(onClick = onToggleExpand)
-                    .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_folder),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = bucket.group.name,
+                modifier = Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = when {
+                    targeted -> "移入"
+                    !isExpanded && openTaskCount > 0 -> "${bucket.lists.size} · $openTaskCount 项待办"
+                    else -> "${bucket.lists.size}"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = if (targeted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                painter = painterResource(
+                    if (isExpanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
+                ),
+                contentDescription = if (isExpanded) "收起分组" else "展开分组",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+            Box {
+                IconButton(
+                    onClick = { showGroupMenu = true },
+                    modifier = Modifier.size(36.dp),
                 ) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_folder),
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        text = bucket.group.name,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = if (!isExpanded && openTaskCount > 0) "${bucket.lists.size} · $openTaskCount 项待办" else "${bucket.lists.size}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        painter = painterResource(
-                            if (isExpanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
-                        ),
-                        contentDescription = if (isExpanded) "收起分组" else "展开分组",
+                        painter = painterResource(R.drawable.ic_more_vert),
+                        contentDescription = "分组操作",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp),
                     )
-                    Box {
-                        IconButton(
-                            onClick = { showGroupMenu = true },
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_more_vert),
-                                contentDescription = "分组操作",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = showGroupMenu,
-                            onDismissRequest = { showGroupMenu = false },
-                        ) {
-                            if (canMoveUp) {
-                                DropdownMenuItem(
-                                    text = { Text("上移分组") },
-                                    onClick = {
-                                        showGroupMenu = false
-                                        onMoveUp()
-                                    },
-                                )
-                            }
-                            if (canMoveDown) {
-                                DropdownMenuItem(
-                                    text = { Text("下移分组") },
-                                    onClick = {
-                                        showGroupMenu = false
-                                        onMoveDown()
-                                    },
-                                )
-                            }
-                            if (canReorder) {
-                                DropdownMenuItem(
-                                    text = { Text("调整分组顺序") },
-                                    onClick = {
-                                        showGroupMenu = false
-                                        onOpenReorder()
-                                    },
-                                )
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                            }
-                            DropdownMenuItem(
-                                text = { Text("重命名分组") },
-                                onClick = {
-                                    showGroupMenu = false
-                                    onRenameGroup()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("解散分组") },
-                                onClick = {
-                                    showGroupMenu = false
-                                    onUngroup()
-                                },
-                            )
-                        }
-                    }
                 }
-            }
-
-            if (isExpanded) {
-                bucket.lists.forEach { list ->
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                        modifier = Modifier.padding(start = 46.dp),
+                DropdownMenu(
+                    expanded = showGroupMenu,
+                    onDismissRequest = { showGroupMenu = false },
+                ) {
+                    if (canMoveUp) {
+                        DropdownMenuItem(
+                            text = { Text("上移分组") },
+                            onClick = {
+                                showGroupMenu = false
+                                onMoveUp()
+                            },
+                        )
+                    }
+                    if (canMoveDown) {
+                        DropdownMenuItem(
+                            text = { Text("下移分组") },
+                            onClick = {
+                                showGroupMenu = false
+                                onMoveDown()
+                            },
+                        )
+                    }
+                    if (canReorder) {
+                        DropdownMenuItem(
+                            text = { Text("调整分组顺序") },
+                            onClick = {
+                                showGroupMenu = false
+                                onOpenReorder()
+                            },
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    }
+                    DropdownMenuItem(
+                        text = { Text("重命名分组") },
+                        onClick = {
+                            showGroupMenu = false
+                            onRenameGroup()
+                        },
                     )
-                    OverviewCustomListRow(
-                        title = list.value.title,
-                        count = countsByListId[list.id] ?: 0,
-                        selected = highlightSelected &&
-                            activeFilter is TodoFilter.CustomList &&
-                            activeFilter.listId == list.id,
-                        indented = true,
-                        onClick = { onSelectList(list.id) },
-                        onManage = { onManageList(list.id) },
+                    DropdownMenuItem(
+                        text = { Text("解散分组") },
+                        onClick = {
+                            showGroupMenu = false
+                            onUngroup()
+                        },
                     )
                 }
             }
@@ -1630,7 +1525,7 @@ private fun OverviewCustomListRow(
                 onLongClick = onManage,
             )
             .padding(
-                start = if (indented) 26.dp else 14.dp,
+                start = if (indented) 18.dp else 0.dp,
                 end = 4.dp,
                 top = 6.dp,
                 bottom = 6.dp,

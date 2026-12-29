@@ -11,6 +11,8 @@ interface Props {
   taskCount?: number
   shareActionLabel?: string
   dropTargetActive?: boolean
+  canMoveUp?: boolean
+  canMoveDown?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -19,6 +21,8 @@ const props = withDefaults(defineProps<Props>(), {
 })
 
 const emit = defineEmits<{
+  move: [direction: 'up' | 'down']
+  moveOut: [list: TodoListItem]
   select: [listId: string]
   edit: [list: TodoListItem]
   copyToShared: [list: TodoListItem]
@@ -32,6 +36,21 @@ const emit = defineEmits<{
 
 const parsedTitle = computed(() => parseListTitle(props.list.title))
 const overflowItems = computed<SidebarOverflowMenuItem[]>(() => [
+  ...(props.canMoveUp
+    ? [
+        { id: 'up', label: '上移清单', icon: 'i-lucide-arrow-up' },
+      ]
+    : []),
+  ...(props.canMoveDown
+    ? [
+        { id: 'down', label: '下移清单', icon: 'i-lucide-arrow-down' },
+      ]
+    : []),
+  ...(props.list.group
+    ? [
+        { id: 'out', label: '移出分组', icon: 'i-lucide-folder-output' },
+      ]
+    : []),
   { id: 'copyToShared', label: props.shareActionLabel, icon: 'i-lucide-users' },
   { id: 'edit', label: '编辑清单', icon: 'i-lucide-pencil' },
   {
@@ -43,7 +62,11 @@ const overflowItems = computed<SidebarOverflowMenuItem[]>(() => [
 ])
 
 function handleOverflowSelect(actionId: string) {
-  if (actionId === 'copyToShared')
+  if (actionId === 'up' || actionId === 'down')
+    emit('move', actionId)
+  else if (actionId === 'out')
+    emit('moveOut', props.list)
+  else if (actionId === 'copyToShared')
     emit('copyToShared', props.list)
   else if (actionId === 'edit')
     emit('edit', props.list)
@@ -64,12 +87,16 @@ function handleOverflowSelect(actionId: string) {
     @dragleave="emit('taskDragleave', list.id)"
     @drop="emit('taskDrop', $event, list.id)"
   >
+    <span data-reorder-handle aria-hidden="true" @click.stop>
+      <span class="i-lucide-grip-vertical size-4" />
+    </span>
     <button
       type="button"
       class="text-sm px-2.5 pr-10 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center [@media(hover:none)]:pr-14 group-has-[:focus-visible]:pr-16 max-md:min-h-11 [@media(hover:hover)]:group-hover:pr-16"
       :class="active
         ? 'bg-fg/7 text-fg font-medium dark:bg-white/9'
         : 'text-fg [@media(hover:hover)]:hover:bg-fg/[4.5%] dark:[@media(hover:hover)]:hover:bg-white/5'"
+      aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft"
       @click="emit('select', list.id)"
     >
       <span class="shrink-0 grid h-5 w-5 place-items-center">

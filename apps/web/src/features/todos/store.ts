@@ -1,6 +1,7 @@
 import type { PlannedHorizonBucket } from './date-utils'
 import type { GroupStorage } from './group-storage'
 import type { MyDayDisplayStrategy } from './myday-strategy'
+import type { SidebarItem, SidebarKey, SidebarOrder, SidebarTarget } from './sidebar-order'
 import type { StartupViewOption } from './startup-view'
 import type { AuthStatus } from '@/features/auth'
 import type {
@@ -60,6 +61,7 @@ import {
   loadMyDayDisplayStrategy,
   saveMyDayDisplayStrategy,
 } from './myday-strategy'
+import { groupKey, listKey, movedSiblings, orderedItems, sidebarSiblings } from './sidebar-order'
 import {
   loadLastNavTarget,
   loadStartupViewOption,
@@ -283,6 +285,7 @@ export const useTodoStore = defineStore('todo', () => {
   const activeUid = ref<string>(GUEST_PARTITION)
   const recordsMap = shallowRef<Map<string, TodoRecord>>(new Map())
   const localGroups = ref<LocalListGroup[]>([])
+  const sidebarOrder = shallowRef<SidebarOrder>({})
   const pendingCount = ref(0)
   const guestMigratableCount = ref(0)
   const guestMigratableListCount = ref(0)
@@ -509,7 +512,7 @@ export const useTodoStore = defineStore('todo', () => {
     return counts
   })
 
-  const listGroups = computed<TodoListGroupView[]>(() => {
+  const sidebarItems = computed<SidebarItem[]>(() => {
     const groupedLists = new Map<string, TodoListItem[]>()
     for (const list of lists.value) {
       if (!list.group)
@@ -521,7 +524,7 @@ export const useTodoStore = defineStore('todo', () => {
         groupedLists.set(list.group.id, [list])
     }
 
-    return [...localGroups.value]
+    const groups = [...localGroups.value]
       .sort((a, b) => a.order - b.order)
       .map((group) => {
         const members = groupedLists.get(group.id) ?? []
@@ -533,16 +536,32 @@ export const useTodoStore = defineStore('todo', () => {
           name: group.name,
           order: group.order,
           isExpanded: group.isExpanded,
-          lists: members,
+          lists: orderedItems(members, sidebarOrder.value[groupKey(group.id)], list => listKey(list.id)),
           openTaskCount,
         }
       })
+    const knownGroupIds = new Set(groups.map(group => group.id))
+    const roots: SidebarItem[] = groups.map(group => ({
+      key: groupKey(group.id),
+      group,
+    }))
+    for (const list of lists.value) {
+      if (!list.group || !knownGroupIds.has(list.group.id)) {
+        roots.push({
+          key: listKey(list.id),
+          list,
+        })
+      }
+    }
+    return orderedItems(roots, sidebarOrder.value.root, item => item.key)
   })
 
-  const ungroupedLists = computed<TodoListItem[]>(() => {
-    const knownGroupIds = new Set(localGroups.value.map(group => group.id))
-    return lists.value.filter(list => !list.group || !knownGroupIds.has(list.group.id))
-  })
+  const listGroups = computed<TodoListGroupView[]>(() => sidebarItems.value.flatMap(item => item.group
+    ? [item.group]
+    : []))
+  const ungroupedLists = computed<TodoListItem[]>(() => sidebarItems.value.flatMap(item => item.list
+    ? [item.list]
+    : []))
 
   const availableTags = computed(() => {
     return extractTagCounts(tasks.value.map(task => task.value)).map(entry => entry.label)
@@ -866,6 +885,7 @@ export const useTodoStore = defineStore('todo', () => {
       if (uid !== activeUid.value)
         return
       localGroups.value = groupStorage.loadGroups(uid)
+      sidebarOrder.value = groupStorage.loadOrder(uid)
       reconcileGroupsFromLists({ authoritative: false, uid, epoch: partitionEpoch })
     })
   }
@@ -981,6 +1001,7 @@ export const useTodoStore = defineStore('todo', () => {
     activeUid.value = nextUid
     recordsMap.value = new Map()
     localGroups.value = groupStorage.loadGroups(nextUid)
+    sidebarOrder.value = groupStorage.loadOrder(nextUid)
     pendingCount.value = 0
     guestMigratableListCount.value = 0
     guestMigratableTaskCount.value = 0
@@ -2581,61 +2602,87 @@ export const useTodoStore = defineStore('todo', () => {
       ))
   }
 
+  function saveSidebarOrder(siblings: SidebarKey[], groupId: string | null) {
+    const order: SidebarOrder = {}
+    if (groupId === null) {
+      order.root = siblings
+    }
+    else if (sidebarOrder.value.root) {
+      const live = new Set(sidebarItems.value.map(item => item.key))
+      order.root = sidebarOrder.value.root.filter(key => live.has(key))
+    }
+    for (const group of listGroups.value) {
+      const key = groupKey(group.id)
+      if (group.id === groupId) {
+        order[key] = siblings
+      }
+      else if (sidebarOrder.value[key]) {
+        const live = new Set(group.lists.map(list => listKey(list.id)))
+        order[key] = sidebarOrder.value[key].filter(id => live.has(id))
+      }
+    }
+    groupStorage.saveOrder(activeUid.value, order)
+    sidebarOrder.value = order
+  }
+
+  async function moveSidebarItem(key: SidebarKey, target: SidebarTarget, expectedUid: string): Promise<boolean> {
+    const epoch = partitionEpoch
+    if (expectedUid !== activeUid.value)
+      return false
+    const list = key.startsWith('list:')
+      ? getListById(key.slice(5))
+      : null
+    if (!list && !sidebarItems.value.some(item => item.key === key && item.group))
+      return false
+    const next = movedSiblings(sidebarItems.value, key, target)
+    if (!next)
+      return false
+
+    // Only a change of membership belongs in the offline mutation queue.
+    if (list && (list.group?.id ?? null) !== target.groupId) {
+      if (!await assignListToGroup(list.id, target.groupId))
+        return false
+      if (expectedUid !== activeUid.value || epoch !== partitionEpoch)
+        return false
+      const current = sidebarSiblings(sidebarItems.value, target.groupId)
+      if (!current?.includes(key) || (target.before && !current.includes(target.before)))
+        return false
+      saveSidebarOrder(movedSiblings(sidebarItems.value, key, target) ?? current, target.groupId)
+    }
+    else {
+      saveSidebarOrder(next, target.groupId)
+    }
+    return true
+  }
+
+  function nudgeSidebarItem(key: SidebarKey, groupId: string | null, direction: 'up' | 'down'): boolean {
+    const siblings = sidebarSiblings(sidebarItems.value, groupId)
+    const index = siblings?.indexOf(key) ?? -1
+    const other = direction === 'up'
+      ? index - 1
+      : index + 1
+    if (!siblings || index < 0 || !siblings[other])
+      return false
+    siblings.splice(index, 1)
+    siblings.splice(other, 0, key)
+    saveSidebarOrder(siblings, groupId)
+    return true
+  }
+
   function moveGroup(groupId: string, direction: 'up' | 'down'): boolean {
-    const targetUid = activeUid.value
-    let changed = false
-    localGroups.value = groupStorage.updateGroups(targetUid, (current) => {
-      const index = current.findIndex(group => group.id === groupId)
-      if (index === -1)
-        return current
-      const targetIndex = direction === 'up'
-        ? index - 1
-        : index + 1
-      if (targetIndex < 0 || targetIndex >= current.length)
-        return current
-      const next = [...current]
-      const [moved] = next.splice(index, 1)
-      next.splice(targetIndex, 0, moved)
-      changed = true
-      return next.map((group, idx) => ({
-        ...group,
-        order: idx,
-      }))
-    })
-    return changed
+    return nudgeSidebarItem(groupKey(groupId), null, direction)
   }
 
   function reorderGroups(orderedIds: string[]): boolean {
-    const targetUid = activeUid.value
-    let changed = false
-    localGroups.value = groupStorage.updateGroups(targetUid, (current) => {
-      if (current.length <= 1)
-        return current
-      const byId = new Map(current.map(group => [group.id, group]))
-      const seen = new Set<string>()
-      const next: LocalListGroup[] = []
-      for (const id of orderedIds) {
-        if (seen.has(id))
-          continue
-        const matched = byId.get(id)
-        if (!matched)
-          continue
-        seen.add(id)
-        next.push(matched)
-      }
-      for (const group of current) {
-        if (!seen.has(group.id))
-          next.push(group)
-      }
-      changed = next.some((group, idx) => group.id !== current[idx]?.id)
-      if (!changed)
-        return current
-      return next.map((group, idx) => ({
-        ...group,
-        order: idx,
-      }))
-    })
-    return changed
+    const current = listGroups.value
+    const groups = orderedItems(current, orderedIds.map(groupKey), group => groupKey(group.id))
+    if (groups.every((group, i) => group.id === current[i].id))
+      return false
+    let index = 0
+    saveSidebarOrder(sidebarItems.value.map(item => item.group
+      ? groupKey(groups[index++].id)
+      : item.key), null)
+    return true
   }
 
   async function deleteList(listId: string, options?: { moveTasksToInbox?: boolean, deleteTasks?: boolean, expectedUid?: string }) {
@@ -4162,6 +4209,7 @@ export const useTodoStore = defineStore('todo', () => {
     deferredTaskErrors,
     lists,
     listGroups,
+    sidebarItems,
     ungroupedLists,
     tasks,
     listTitleMap,
@@ -4215,6 +4263,8 @@ export const useTodoStore = defineStore('todo', () => {
     ungroupLists,
     toggleGroupExpanded,
     moveGroup,
+    moveSidebarItem,
+    nudgeSidebarItem,
     reorderGroups,
     deleteList,
     exportJson,
