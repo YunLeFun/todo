@@ -1,5 +1,6 @@
 package `fun`.yunle.todo.ui
 
+import `fun`.yunle.todo.CompletionSound
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -4543,6 +4544,20 @@ private fun SyncInfoSheet(
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            val sound = remember(context) { CompletionSound(context) }
+            var soundEnabled by remember(sound) { mutableStateOf(sound.enabled) }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("完成待办提示音", modifier = Modifier.weight(1f))
+                androidx.compose.material3.Switch(
+                    checked = soundEnabled,
+                    onCheckedChange = {
+                        sound.enabled = it
+                        soundEnabled = it
+                    },
+                    modifier = Modifier.testTag("settings_completion_sound"),
+                )
+            }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(

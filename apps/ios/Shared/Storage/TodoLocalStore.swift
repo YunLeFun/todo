@@ -13,6 +13,7 @@ nonisolated struct PulledApplyResult: Equatable, Sendable {
 nonisolated struct RecurringCompletionResult: Sendable {
     var updatedParent: TodoRecord
     var spawnedSuccessor: TodoRecord?
+    var newlyCompleted: Bool = false
 }
 
 nonisolated protocol TodoLocalStore: Sendable {

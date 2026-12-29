@@ -65,6 +65,8 @@ class TodoApplication : Application() {
         AppUpdateHost.create(this, appScope)
     }
 
+    internal val completionSound by lazy { CompletionSound(this) }
+
     val repository: TodoRepository by lazy {
         val localStore = SqliteTodoLocalStore(this)
         val apiClient = HttpTodoApiClient(
@@ -79,6 +81,7 @@ class TodoApplication : Application() {
         val syncEngine = TodoSyncEngine(localStore = localStore, apiClient = apiClient)
         lateinit var repoRef: TodoRepository
         val repo = TodoRepository(
+            onTaskCompleted = completionSound::onCompleted,
             localStore = localStore,
             syncEngine = syncEngine,
             onDataChanged = {
@@ -122,7 +125,7 @@ class TodoApplication : Application() {
                 )
             },
         )
-        val sharedRepo = SharedListsRepository(apiClient = sharedApiClient)
+        val sharedRepo = SharedListsRepository(apiClient = sharedApiClient, onTaskCompleted = completionSound::onCompleted)
         val initialAuth = authManager.snapshot.value
         if (initialAuth.status == AuthStatus.AUTHENTICATED && !initialAuth.uid.isNullOrBlank()) {
             sharedRepo.setSession(initialAuth.uid, initialAuth.sessionId, initialAuth.displayName, initialAuth.avatarUrl)

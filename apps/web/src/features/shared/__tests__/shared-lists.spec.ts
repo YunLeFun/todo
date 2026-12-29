@@ -375,6 +375,7 @@ describe('useSharedListsStore', () => {
     })
     expect(sharedStore.snapshotRevisionByListId.get(listId)).toBe('5')
 
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
     // 409 version_conflict on quick toggle retries ONCE cleanly
     mutateTask
       .mockRejectedValueOnce(new SharedApiError(409, 'version_conflict', 'conflict', {
@@ -400,6 +401,8 @@ describe('useSharedListsStore', () => {
     })
     expect(toggled?.value?.title).toBe('Renamed by peer')
     expect(toggled?.value?.status).toBe('completed')
+    expect(play).toHaveBeenCalledTimes(1)
+    play.mockRestore()
 
     // 409 version_conflict on deleted task sets isDeletedOnServer=true and disables overwrite
     mutateTask.mockRejectedValueOnce(new SharedApiError(409, 'version_conflict', 'conflict', {
@@ -552,11 +555,12 @@ describe('useSharedListsStore', () => {
     await sharedStore.refreshInventory()
     await sharedStore.selectSharedList(listId)
 
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
     // Fire mutation that will return delayed v2 (rev 5)
     const delayedMutPromise = sharedStore.mutateTask(listId, {
       taskId,
       expectedVersion: 1,
-      value: { title: 'Delayed V2', status: 'inProgress' },
+      value: { title: 'Delayed V2', status: 'completed' },
     })
     // Before delayed mutation settles, newer snapshot v3 (rev 9) arrives
     await sharedStore.refreshSnapshot(listId, { force: true })
@@ -568,11 +572,13 @@ describe('useSharedListsStore', () => {
       task: {
         ...snapV1.tasks[0]!,
         version: 2,
-        value: { title: 'Delayed V2', status: 'inProgress' },
+        value: { title: 'Delayed V2', status: 'completed' },
       },
       listRevision: '5',
     })
     await delayedMutPromise
+    expect(play).not.toHaveBeenCalled()
+    play.mockRestore()
     expect(sharedStore.snapshotsByListId.get(listId)?.tasks[0]?.version).toBe(3)
     expect(sharedStore.snapshotsByListId.get(listId)?.tasks[0]?.value?.title).toBe('Snapshot V3')
 

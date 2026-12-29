@@ -905,15 +905,10 @@ struct TodoRootView: View {
     private func toggleCompleteWithUndo(_ task: TodoTaskItem) -> TaskCompletionOutcome? {
         let uid = container.repository.activeUid
         let prevStatus = task.value.status
-        let willComplete = !task.value.isCompleted
-        if willComplete {
-            TodoFeedbackEngine.shared.playTaskCompleted()
-        } else {
-            TodoFeedbackEngine.shared.playTaskUncompleted()
-        }
         guard let outcome = container.repository.toggleTaskCompletedWithOutcome(taskId: task.id) else {
             return nil
         }
+        if !outcome.task.value.isCompleted { TodoFeedbackEngine.shared.playTaskUncompleted() }
         let msg = outcome.task.value.isCompleted ? "已完成「\(task.value.title)」" : "已恢复未完成"
         showUndo(
             UndoBannerPayload(

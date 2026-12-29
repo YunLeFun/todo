@@ -855,7 +855,6 @@ struct MacSharedListView: View {
             let insertAfterId: String? = if let idx, idx > 0 { displayedActiveSlice[idx - 1].id } else { nil }
             optimisticCompletedIds.insert(task.id)
             completionCoordinator.beginExternalLinger(taskId: task.id, insertAfterId: insertAfterId)
-            TodoFeedbackEngine.shared.playTaskCompleted()
             if triggerExternalCelebration {
                 externalCelebrationTriggers[task.id, default: 0] += 1
             }

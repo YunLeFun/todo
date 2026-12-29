@@ -277,7 +277,7 @@ nonisolated final class SharedListsTests: XCTestCase {
     }
 
     @MainActor
-    func testMutationDoesNotAdvanceETagAndPreventsStaleReplayResurrection() async throws {
+    private func loadedSharedList() async -> (MockSharedListApiClient, SharedListsStore, SharedTaskRecord) {
         let client = MockSharedListApiClient()
         let store = SharedListsStore(apiClient: client)
         store.setSession(uid: "uid-1", sessionId: "sess-1", displayName: "Alice")
@@ -334,6 +334,36 @@ nonisolated final class SharedListsTests: XCTestCase {
         await store.refreshSnapshot(listId: "list-1")
         XCTAssertEqual(store.snapshotsByListId["list-1"]?.list.listRevision, "10")
 
+        return (client, store, initialTask)
+    }
+
+    @MainActor
+    func testSharedChimeWaitsForSuccessfulMutationAndIgnoresReplays() async throws {
+        let (client, store, task) = await loadedSharedList()
+        var plays = 0
+        store.onTaskCompleted = { plays += 1 }
+        var completed = task
+        completed.value?.status = "completed"
+        completed.version += 1
+        client.mutateHandler = { _, _, _, _, _, _ in throw URLError(.notConnectedToInternet) }
+        do {
+            _ = try await store.mutateTask(listId: "list-1", taskId: task.id, expectedVersion: 1, value: completed.value)
+            XCTFail("Expected save failure")
+        } catch is URLError {}
+        XCTAssertEqual(plays, 0)
+
+        client.mutateHandler = { _, _, _, _, _, _ in
+            SharedMutationOutcome(task: completed, listRevision: "11")
+        }
+        for _ in 0..<2 {
+            _ = try await store.mutateTask(listId: "list-1", taskId: task.id, expectedVersion: 1, value: completed.value)
+        }
+        XCTAssertEqual(plays, 1)
+    }
+
+    @MainActor
+    func testMutationDoesNotAdvanceETagAndPreventsStaleReplayResurrection() async throws {
+        let (client, store, initialTask) = await loadedSharedList()
         // Mutate task-1 (listRevision -> 11). ETag sent on next snapshot refresh must still be "10"!
         let deletedTask = SharedTaskRecord(
             id: "task-1",

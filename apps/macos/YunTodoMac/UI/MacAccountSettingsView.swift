@@ -223,6 +223,7 @@ struct MacAccountSettingsView: View {
 
             Section {
                 Toggle("完成待办提示音", isOn: $completionSoundEnabled)
+                    .accessibilityIdentifier("completion_sound_toggle")
                 Toggle("完成待办触感反馈", isOn: $completionHapticsEnabled)
             } header: {
                 Text("交互反馈")

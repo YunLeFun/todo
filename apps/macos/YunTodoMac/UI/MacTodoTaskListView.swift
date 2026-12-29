@@ -454,7 +454,7 @@ struct MacTodoTaskListView: View {
                 Task {
                     let count = await repo.batchSetTasksCompletedAsync(taskIds: ids, completed: targetCompleted)
                     isBatchActionRunning = false
-                    if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                    if count > 0 && !targetCompleted { TodoFeedbackEngine.shared.playLightTap() }
                     exitMultiSelect()
                 }
             }
@@ -1243,7 +1243,6 @@ struct MacTodoTaskListView: View {
                 let outcome = container.repository.toggleTaskCompletedWithOutcome(taskId: target.id)
                 capturedOutcome = outcome
                 if !wasCompleted, outcome?.task.value.isCompleted == true {
-                    TodoFeedbackEngine.shared.playTaskCompleted()
                     externalCelebrationTriggers[target.id, default: 0] += 1
                 } else {
                     TodoFeedbackEngine.shared.playTaskUncompleted()

@@ -65,6 +65,7 @@ targets:
     platform: iOS
     sources:
       - path: YunTodoWidgets
+      - path: YunTodo/UI/Feedback/TodoFeedbackEngine.swift
       - path: Shared
       - path: YunTodo/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
@@ -74,6 +75,7 @@ targets:
       - sdk: libsqlite3.tbd
     settings:
       base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) TODO_WIDGET
         PRODUCT_NAME: YunTodoWidgets
         PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER).widgets
         TARGETED_DEVICE_FAMILY: '1,2'

@@ -15,6 +15,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { getDeploymentId, getTodoConfig } from '@/config/env'
 import { sharedTokenManager } from '@/features/auth'
+import { playCompletionSound } from '@/features/completion-sound'
 import { extractTagCounts, matchesTagSearch, normalizeGroupTags, readTaskValueTags, tagLookupKey } from '@/features/sync'
 import { useTodoStore } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
@@ -824,18 +825,18 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       expectedMembershipInstanceId?: string
       listRevision?: string
     },
-  ): void {
+  ): boolean {
     if (context?.expectedEpoch !== undefined && getListEpoch(listId) !== context.expectedEpoch)
-      return
+      return false
 
     const snap = snapshotsByListId.value.get(listId)
     if (!snap)
-      return
+      return false
     if (
       context?.expectedMembershipInstanceId
       && snap.list.membershipInstanceId !== context.expectedMembershipInstanceId
     ) {
-      return
+      return false
     }
     const minAllowedRevision = maxRevision(
       appliedMutationRevisionByListId.get(listId),
@@ -846,12 +847,12 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       && minAllowedRevision
       && parseRevisionBigInt(context.listRevision) < parseRevisionBigInt(minAllowedRevision)
     ) {
-      return
+      return false
     }
 
     const existing = snap.tasks.find(item => item.id === task.id)
     if (existing && task.version < existing.version)
-      return
+      return false
 
     if (context?.listRevision) {
       const nextMutRev = maxRevision(appliedMutationRevisionByListId.get(listId), context.listRevision)
@@ -891,6 +892,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
           updatedAt: task.updatedAt,
         }
       : item))
+    return existing?.value != null && existing.value.status !== 'completed' && task.value?.status === 'completed' && !task.deletedAt
   }
 
   async function mutateTask(
@@ -957,7 +959,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       if (currentSummary && currentSummary.membershipInstanceId !== membershipInstanceId)
         return null
 
-      applyLocalTaskIntoSnapshot(listId, result.task, {
+      const completed = applyLocalTaskIntoSnapshot(listId, result.task, {
         expectedEpoch: startEpoch,
         expectedMembershipInstanceId: membershipInstanceId,
         listRevision: result.listRevision,
@@ -970,6 +972,8 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
         conflictState.value = null
       }
 
+      if (completed && input.value?.status === 'completed')
+        playCompletionSound()
       return result.task
     }
     catch (error) {

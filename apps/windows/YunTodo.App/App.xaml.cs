@@ -58,7 +58,7 @@ public partial class App : Application
         _sharedApiClient = new HttpSharedListApiClient(_deployment, _coordinator.AuthClient);
         _attachmentClient = new HttpTodoAttachmentApiClient(_deployment, _coordinator.AuthClient);
         _syncEngine = new TodoSyncEngine(_apiClient);
-        _viewModel = new TodoWorkspaceViewModel(_repository, () => _syncEngine);
+        _viewModel = new TodoWorkspaceViewModel(_repository, () => _syncEngine, playCompletionSound: CompletionSound.Play);
         _viewModel.SnapshotReloaded += OnViewModelSnapshotReloaded;
     }
 

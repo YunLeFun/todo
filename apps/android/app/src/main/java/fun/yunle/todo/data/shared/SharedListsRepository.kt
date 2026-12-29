@@ -26,6 +26,7 @@ data class SharedListsUiState(
 
 class SharedListsRepository(
     private val apiClient: SharedListApiClient,
+    private val onTaskCompleted: () -> Unit = {},
 ) {
     private val lock = Any()
     private val _state = MutableStateFlow(SharedListsUiState())
@@ -449,6 +450,7 @@ class SharedListsRepository(
                     listId = listId,
                     taskId = taskId,
                     outcome = outcome,
+                    requestedCompletion = value?.isCompleted == true,
                     uid = uid,
                     sessionId = sessionId,
                     startEpoch = startEpoch,
@@ -516,6 +518,7 @@ class SharedListsRepository(
                                 listId = listId,
                                 taskId = taskId,
                                 outcome = retryOutcome,
+                                requestedCompletion = retryValue.isCompleted,
                                 uid = uid,
                                 sessionId = sessionId,
                                 startEpoch = startEpoch,
@@ -787,6 +790,7 @@ class SharedListsRepository(
         listId: String,
         taskId: String,
         outcome: SharedMutationOutcome,
+        requestedCompletion: Boolean,
         uid: String,
         sessionId: String?,
         startEpoch: Int,
@@ -816,6 +820,7 @@ class SharedListsRepository(
         }
 
         val nextTasks = snap.tasks.toMutableList()
+        var newlyCompleted = false
         val task = outcome.task
         if (task != null) {
             val idx = nextTasks.indexOfFirst { it.id == task.id }
@@ -826,6 +831,7 @@ class SharedListsRepository(
                 if (task.deletedAt != null || task.value == null) {
                     nextTasks.removeAt(idx)
                 } else {
+                    newlyCompleted = nextTasks[idx].value?.isCompleted == false && task.value.isCompleted
                     nextTasks[idx] = task
                 }
             } else if (task.deletedAt == null && task.value != null) {
@@ -845,6 +851,7 @@ class SharedListsRepository(
             lists = nextLists,
             snapshotsByListId = s.snapshotsByListId + (listId to nextSnap),
         )
+        if (requestedCompletion && newlyCompleted) onTaskCompleted()
     }
 
     private fun applyConflictServerTaskLocked(

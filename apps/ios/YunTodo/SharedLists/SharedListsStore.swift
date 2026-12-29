@@ -37,6 +37,7 @@ final class SharedListsStore {
     /// Incremented whenever the active session resets or a list is removed/membership changes.
     private(set) var removedListNotice: String?
 
+    @ObservationIgnored var onTaskCompleted: () -> Void = {}
     private let apiClient: SharedListApiClientProtocol
 
     /// Separate `snapshotRevisionByListId` (ETag for `If-None-Match`) from `appliedMutationRevisionByListId`
@@ -547,6 +548,7 @@ final class SharedListsStore {
                 listId: listId,
                 taskId: taskId,
                 outcome: outcome,
+                requestedCompletion: value?.isCompleted == true,
                 uid: uid,
                 sessionId: sessionId,
                 startEpoch: startEpoch,
@@ -609,6 +611,7 @@ final class SharedListsStore {
                         listId: listId,
                         taskId: taskId,
                         outcome: retryOutcome,
+                        requestedCompletion: nextValue.isCompleted,
                         uid: uid,
                         sessionId: sessionId,
                         startEpoch: startEpoch,
@@ -856,6 +859,7 @@ final class SharedListsStore {
         listId: String,
         taskId: String,
         outcome: SharedMutationOutcome,
+        requestedCompletion: Bool,
         uid: String,
         sessionId: String?,
         startEpoch: Int,
@@ -886,6 +890,7 @@ final class SharedListsStore {
             return
         }
 
+        var completed = false
         if let task = outcome.task {
             if let existingIdx = snap.tasks.firstIndex(where: { $0.id == task.id }) {
                 if task.version < snap.tasks[existingIdx].version {
@@ -894,6 +899,7 @@ final class SharedListsStore {
                 if task.deletedAt != nil || task.value == nil {
                     snap.tasks.remove(at: existingIdx)
                 } else {
+                    completed = snap.tasks[existingIdx].value?.isCompleted == false && task.value?.isCompleted == true
                     snap.tasks[existingIdx] = task
                 }
             } else if task.deletedAt == nil && task.value != nil {
@@ -910,6 +916,7 @@ final class SharedListsStore {
         }
         snapshotsByListId[listId] = snap
         reconcileSummaryWithSnapshot(snap)
+        if requestedCompletion && completed { onTaskCompleted() }
     }
 
     private func applyConflictServerTask(

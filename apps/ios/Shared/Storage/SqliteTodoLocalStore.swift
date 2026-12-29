@@ -634,10 +634,11 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             try upsertRecord(uid: uid, record: updatedParent)
 
             var spawnedSuccessor: TodoRecord?
-            if !wasCompleted,
+            let updatedValue = valueJson.flatMap { TodoJson.parseTaskValue($0) }
+            let newlyCompleted = !wasCompleted && updatedValue?.isCompleted == true
+            if newlyCompleted,
                let valueJson,
-               let parsed = TodoJson.parseTaskValue(valueJson),
-               parsed.isCompleted,
+               let parsed = updatedValue,
                let recurrence = parsed.recurrence,
                let nextOcc = TodoRecurrenceEngine.nextOccurrence(
                    from: parsed.dueDateKey,
@@ -735,7 +736,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
 
             return RecurringCompletionResult(
                 updatedParent: updatedParent,
-                spawnedSuccessor: spawnedSuccessor
+                spawnedSuccessor: spawnedSuccessor,
+                newlyCompleted: newlyCompleted
             )
         }
     }

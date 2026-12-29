@@ -118,7 +118,21 @@ enum TodoFeedbackPreferences {
     static let soundEnabledKey = "fun.yunle.todo.completionSoundEnabled"
     static let hapticsEnabledKey = "fun.yunle.todo.completionHapticsEnabled"
 
-    static func isSoundEnabled(defaults: UserDefaults = .standard) -> Bool {
+    static let soundDefaults: UserDefaults = {
+        #if os(iOS)
+        let shared = TodoConfig.sharedDefaults
+        // Retain the original app preference when moving it into the widget's app group.
+        if shared.object(forKey: soundEnabledKey) == nil,
+           let previous = UserDefaults.standard.object(forKey: soundEnabledKey) as? Bool {
+            shared.set(previous, forKey: soundEnabledKey)
+        }
+        return shared
+        #else
+        return .standard
+        #endif
+    }()
+
+    static func isSoundEnabled(defaults: UserDefaults = soundDefaults) -> Bool {
         guard defaults.object(forKey: soundEnabledKey) != nil else {
             return true
         }
@@ -231,7 +245,17 @@ final class TodoFeedbackEngine {
     #endif
     private let chimeAudioPlayer = ChimeAudioPlayer()
 
-    private init() {}
+    private let soundDefaults: UserDefaults
+    private let playSound: () -> Void
+
+    init(defaults: UserDefaults = TodoFeedbackPreferences.soundDefaults, playSound: (() -> Void)? = nil) {
+        self.soundDefaults = defaults
+        let player = chimeAudioPlayer
+        self.playSound = playSound ?? {
+            guard !TodoConfig.isRunningUnderXCTest else { return }
+            player.playAsync()
+        }
+    }
 
     func prepare() {
         #if os(iOS)
@@ -253,8 +277,12 @@ final class TodoFeedbackEngine {
             NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
             #endif
         }
-        if TodoFeedbackPreferences.isSoundEnabled() {
-            playChime()
+        playCompletionSound()
+    }
+
+    func playCompletionSound() {
+        if TodoFeedbackPreferences.isSoundEnabled(defaults: soundDefaults) {
+            playSound()
         }
     }
 
@@ -308,11 +336,6 @@ final class TodoFeedbackEngine {
         #endif
     }
 
-    func playCompletionSoundPreview() {
-        guard !TodoConfig.isRunningUnderXCTest else { return }
-        playChime()
-    }
-
     func playHapticPreview() {
         #if os(iOS)
         notificationGenerator.notificationOccurred(.success)
@@ -320,10 +343,5 @@ final class TodoFeedbackEngine {
         #elseif os(macOS)
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
         #endif
-    }
-
-    private func playChime() {
-        guard !TodoConfig.isRunningUnderXCTest else { return }
-        chimeAudioPlayer.playAsync()
     }
 }

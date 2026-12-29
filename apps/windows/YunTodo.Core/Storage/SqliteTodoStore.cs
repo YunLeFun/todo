@@ -53,7 +53,10 @@ public sealed record MutationDraft(
 public sealed record RecurringCompletionOutcome(
     StoredTodoRecord UpdatedTask,
     StoredTodoRecord? SpawnedSuccessor
-);
+)
+{
+    public bool NewlyCompleted { get; init; }
+}
 
 public sealed record SnapshotInputs(
     IReadOnlyList<StoredTodoRecord> Records,
@@ -368,7 +371,10 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             }
         }
 
-        return new RecurringCompletionOutcome(updatedParent ?? existing, spawnedRecord);
+        return new RecurringCompletionOutcome(updatedParent ?? existing, spawnedRecord)
+        {
+            NewlyCompleted = updatedParent is not null && !wasCompleted && targetStatus == TodoStatus.Completed,
+        };
     }
 
     public Task<bool> DeleteListAndMoveTasksToInboxAsync(
