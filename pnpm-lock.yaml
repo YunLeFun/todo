@@ -19,6 +19,9 @@ importers:
       '@unocss/eslint-plugin':
         specifier: ^66.14.0
         version: 66.14.0(eslint@10.17.0(jiti@2.7.0))(typescript@6.0.3)
+      '@yunlefun/deploy-dokploy':
+        specifier: 0.2.0
+        version: 0.2.0
       eslint:
         specifier: ^10.17.0
         version: 10.17.0(jiti@2.7.0)
@@ -2174,6 +2177,11 @@ packages:
 
   '@yunlefun/auth@0.7.1':
     resolution: {integrity: sha512-MXhFCOl82INhCxTSxuK3ewy2e29A4vzZfpJnyQc0iBCjHNbX7bjH3IPO/y1z3KCt6Zt7gbHyvA5nXq3L4e1Oow==}
+
+  '@yunlefun/deploy-dokploy@0.2.0':
+    resolution: {integrity: sha512-3q7WchzOk3Ef/sDwRyIYTX4WljfqdvOtMFR6+ne9XebDb3TFYAL+1kd5HNs5BW5V7MZ23hP9ACAeU0yF+AUe4A==}
+    engines: {node: '>=22.18.0'}
+    hasBin: true
 
   '@yunlefun/types@0.2.1':
     resolution: {integrity: sha512-KwfJo4efOA4yb5652Q6MHwSDd/wr4BsuFm4CPDQCLRQ6xpVmBMamgVmp+y1Ouh4CMhOHOcgGee1etflREG8ECg==}
@@ -6622,6 +6630,8 @@ snapshots:
     dependencies:
       '@yunlefun/types': 0.2.1
       jose: 6.3.1
+
+  '@yunlefun/deploy-dokploy@0.2.0': {}
 
   '@yunlefun/types@0.2.1': {}
 

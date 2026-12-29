@@ -9,6 +9,7 @@
     "node": ">=24.15.0"
   },
   "scripts": {
+    "dokploy": "deploy-dokploy",
     "dev": "pnpm -C apps/web dev",
     "build": "pnpm -C apps/web build",
     "preview": "pnpm -C apps/web preview",
@@ -48,6 +49,7 @@
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",
     "@unocss/eslint-plugin": "^66.14.0",
+    "@yunlefun/deploy-dokploy": "0.2.0",
     "eslint": "^10.17.0",
     "typescript": "^6.0.3",
     "unocss": "^66.14.0"
