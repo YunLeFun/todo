@@ -282,7 +282,9 @@ object TodoWidgetUpdater {
                 fullJob.join()
                 continue
             }
-            val directJobs = activeDirectJobs.toList()
+            // Kotlin's toList() assumes a one-element collection still has a first
+            // element. A job can finish between the size check and iteration.
+            val directJobs = activeDirectJobs.toCollection(ArrayList())
             if (directJobs.isNotEmpty()) {
                 for (job in directJobs) {
                     job.join()
