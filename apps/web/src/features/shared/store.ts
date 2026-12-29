@@ -18,6 +18,7 @@ import { sharedTokenManager } from '@/features/auth'
 import { extractTagCounts, matchesTagSearch, normalizeGroupTags, readTaskValueTags, tagLookupKey } from '@/features/sync'
 import { useTodoStore } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
+import { sortActiveTasks, useTaskViewPreferences } from '../todos/task-view'
 import { createSharedApiClient, SharedApiError } from './api-client'
 
 export interface SharedStoreDeps {
@@ -81,7 +82,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       : sharedTokenManager.getSnapshot()
   }
 
-  function currentScope(): { key: string, uid: string, sessionId: string } | null {
+  function currentScope(): { key: string, uid: string, sessionId: string, viewScope: string } | null {
     const auth = getAuth()
     if (auth.status !== 'authenticated' || !auth.uid || !auth.sessionId)
       return null
@@ -91,7 +92,12 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     const key = buildScopeKey(deploymentId, auth.uid, auth.sessionId)
     if (!key)
       return null
-    return { key, uid: auth.uid, sessionId: auth.sessionId }
+    return {
+      key,
+      uid: auth.uid,
+      sessionId: auth.sessionId,
+      viewScope: JSON.stringify([deploymentId, auth.uid]),
+    }
   }
 
   function checkOnline(): boolean {
@@ -101,6 +107,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
   }
 
   const boundScopeKey = ref<string | null>(null)
+  const boundViewScope = ref<string | null>(null)
   const lists = shallowRef<SharedListSummary[]>([])
   const snapshotsByListId = shallowRef<Map<string, SharedListSnapshot>>(new Map())
   const snapshotRevisionByListId = shallowRef<Map<string, string>>(new Map())
@@ -123,40 +130,6 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
         : { kind: 'all' }
     },
   })
-  const SHARED_VIEW_MODE_STORAGE_KEY = 'yunle:todo:shared-view-mode'
-
-  function loadViewModeMap(): Record<string, TaskViewMode> {
-    if (typeof window === 'undefined')
-      return {}
-    try {
-      const raw = window.localStorage.getItem(SHARED_VIEW_MODE_STORAGE_KEY)
-      if (!raw)
-        return {}
-      const parsed = JSON.parse(raw) as Record<string, unknown>
-      const out: Record<string, TaskViewMode> = {}
-      for (const [k, v] of Object.entries(parsed)) {
-        if (v === 'flat' || v === 'byTag')
-          out[k] = v
-      }
-      return out
-    }
-    catch {
-      return {}
-    }
-  }
-
-  const viewModeByListId = ref<Record<string, TaskViewMode>>(loadViewModeMap())
-
-  function persistViewModeMap(next: Record<string, TaskViewMode>) {
-    if (typeof window === 'undefined')
-      return
-    try {
-      window.localStorage.setItem(SHARED_VIEW_MODE_STORAGE_KEY, JSON.stringify(next))
-    }
-    catch {
-      // Ignore storage quota / private mode failures
-    }
-  }
   let syncedProfileKey: string | null = null
   let inventoryMutationEpoch = 0
   let inventoryRequestSeq = 0
@@ -194,6 +167,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
 
   function clearAll(options: { clearPendingSelect?: boolean } = {}) {
     boundScopeKey.value = null
+    boundViewScope.value = null
     lists.value = []
     snapshotsByListId.value = new Map()
     snapshotRevisionByListId.value = new Map()
@@ -226,6 +200,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     if (boundScopeKey.value && boundScopeKey.value !== scope.key)
       clearAll({ clearPendingSelect: true })
     boundScopeKey.value = scope.key
+    boundViewScope.value = scope.viewScope
     return scope
   }
 
@@ -312,28 +287,14 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     return normalizeGroupTags(raw)
   })
 
-  const currentViewMode = computed<TaskViewMode>(() => {
-    const id = activeSharedListId.value
-    if (!id)
-      return 'flat'
-    return viewModeByListId.value[id] ?? 'flat'
-  })
-
-  function getListViewMode(listId: string): TaskViewMode {
-    return viewModeByListId.value[listId] ?? 'flat'
-  }
+  const { sortMode, ignoreOrganizing, currentViewMode, getViewMode: getListViewMode, setViewMode: setCurrentViewMode } = useTaskViewPreferences(
+    () => boundViewScope.value ?? currentScope()?.viewScope ?? '',
+    () => activeSharedListId.value ?? '',
+    true,
+  )
 
   function setListViewMode(listId: string, mode: TaskViewMode) {
-    const next = { ...viewModeByListId.value, [listId]: mode }
-    viewModeByListId.value = next
-    persistViewModeMap(next)
-  }
-
-  function setCurrentViewMode(mode: TaskViewMode) {
-    const id = activeSharedListId.value
-    if (!id)
-      return
-    setListViewMode(id, mode)
+    setCurrentViewMode(mode, listId)
   }
 
   const activeTasks = computed(() => {
@@ -341,11 +302,12 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     if (!snap)
       return []
     const q = searchQuery.value.trim().toLowerCase()
-    return snap.tasks.filter((task) => {
+    const active = snap.tasks.filter((task) => {
       if (task.deletedAt || !task.value || task.value.status === 'completed')
         return false
       return matchesSharedTaskSearch(task, q) && matchesSelectedSharedTag(task)
     })
+    return sortActiveTasks(active, sortMode.value, ignoreOrganizing.value)
   })
 
   const completedTasks = computed(() => {
@@ -1211,6 +1173,8 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     uncategorizedCount,
     currentGroupTags,
     currentViewMode,
+    sortMode,
+    ignoreOrganizing,
     getListViewMode,
     setListViewMode,
     setCurrentViewMode,

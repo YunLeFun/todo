@@ -20,7 +20,8 @@ public sealed record StoredTodoRecord(
     string? ValueJson,
     string UpdatedAt,
     string? DeletedAt,
-    string? CreatedAt = null
+    string? CreatedAt = null,
+    string? LastActivityAt = null
 );
 
 public sealed record OutboxMutation(
@@ -1029,7 +1030,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             await UpsertRecordAsync(
                 conn,
                 tx,
-                new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt, serverRecord.CreatedAt),
+                new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt, serverRecord.CreatedAt, serverRecord.LastActivityAt),
                 cancellationToken).ConfigureAwait(false);
 
             await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -1072,7 +1073,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                 await UpsertRecordAsync(
                     conn,
                     tx,
-                    new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt, serverRecord.CreatedAt),
+                    new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt, serverRecord.CreatedAt, serverRecord.LastActivityAt),
                     cancellationToken).ConfigureAwait(false);
             }
             else
@@ -1113,7 +1114,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                     await UpsertRecordAsync(
                         conn,
                         tx,
-                        new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt, serverRecord.CreatedAt ?? local.CreatedAt),
+                        new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt, serverRecord.CreatedAt ?? local.CreatedAt, serverRecord.LastActivityAt),
                         cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -1392,7 +1393,8 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                         valueJson,
                         conflictRecord.UpdatedAt,
                         conflictRecord.DeletedAt,
-                        conflictRecord.CreatedAt),
+                        conflictRecord.CreatedAt,
+                        conflictRecord.LastActivityAt),
                     cancellationToken).ConfigureAwait(false);
             }
             else if (!string.IsNullOrWhiteSpace(deleteRecordId))
@@ -1733,7 +1735,12 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             return tombstone;
         }
 
-        var nextRecord = new StoredTodoRecord(normalizedId, kind, baseVersion, draft.ValueJson, nowIso, null, existing is null ? nowIso : existing.CreatedAt);
+        var activityAt = kind == TodoRecordKind.Task && existing?.ValueJson is { } prior
+            && draft.ValueJson is { } next && TodoJson.HasSameActivity(prior, next)
+                ? existing.LastActivityAt ?? existing.UpdatedAt
+                : null;
+        var nextRecord = new StoredTodoRecord(normalizedId, kind, baseVersion, draft.ValueJson, nowIso, null,
+            existing is null ? nowIso : existing.CreatedAt, activityAt);
         await UpsertRecordAsync(conn, tx, nextRecord, cancellationToken).ConfigureAwait(false);
 
         if (!localOnly)
@@ -1794,6 +1801,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                     value_json TEXT,
                     created_at TEXT,
                     updated_at TEXT NOT NULL,
+                    last_activity_at TEXT,
                     deleted_at TEXT
                 );
 
@@ -1841,6 +1849,8 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 existingCols.Add(reader.GetString(1));
         }
+        if (!existingCols.Contains("last_activity_at"))
+            await ExecuteSimpleSqlAsync(conn, tx, "ALTER TABLE records ADD COLUMN last_activity_at TEXT;", cancellationToken).ConfigureAwait(false);
         if (!existingCols.Contains("created_at"))
             await ExecuteSimpleSqlAsync(conn, tx, "ALTER TABLE records ADD COLUMN created_at TEXT;", cancellationToken).ConfigureAwait(false);
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -1913,7 +1923,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                         await UpsertRecordAsync(
                             conn,
                             tx,
-                            new StoredTodoRecord(normalizedId, remote.Kind, remote.Version, null, remote.UpdatedAt, remote.DeletedAt, remote.CreatedAt),
+                            new StoredTodoRecord(normalizedId, remote.Kind, remote.Version, null, remote.UpdatedAt, remote.DeletedAt, remote.CreatedAt, remote.LastActivityAt),
                             cancellationToken).ConfigureAwait(false);
                         applied++;
                         continue;
@@ -1934,7 +1944,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             await UpsertRecordAsync(
                 conn,
                 tx,
-                new StoredTodoRecord(normalizedId, remote.Kind, remote.Version, valueJson, remote.UpdatedAt, remote.DeletedAt, remote.CreatedAt),
+                new StoredTodoRecord(normalizedId, remote.Kind, remote.Version, valueJson, remote.UpdatedAt, remote.DeletedAt, remote.CreatedAt, remote.LastActivityAt),
                 cancellationToken).ConfigureAwait(false);
             applied++;
         }
@@ -1950,7 +1960,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
     {
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "SELECT id, kind, version, value_json, updated_at, deleted_at, created_at FROM records WHERE id = $id LIMIT 1;";
+        cmd.CommandText = "SELECT id, kind, version, value_json, updated_at, deleted_at, created_at, last_activity_at FROM records WHERE id = $id LIMIT 1;";
         cmd.Parameters.AddWithValue("$id", normalizedId);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -1979,7 +1989,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         }
 
         var whereSql = whereClauses.Count > 0 ? $"WHERE {string.Join(" AND ", whereClauses)}" : "";
-        cmd.CommandText = $"SELECT id, kind, version, value_json, updated_at, deleted_at, created_at FROM records {whereSql} ORDER BY updated_at ASC;";
+        cmd.CommandText = $"SELECT id, kind, version, value_json, updated_at, deleted_at, created_at, last_activity_at FROM records {whereSql} ORDER BY updated_at ASC;";
 
         var results = new List<StoredTodoRecord>();
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -2003,7 +2013,8 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             ValueJson: reader.IsDBNull(3) ? null : reader.GetString(3),
             UpdatedAt: reader.GetString(4),
             DeletedAt: reader.IsDBNull(5) ? null : reader.GetString(5),
-            CreatedAt: reader.IsDBNull(6) ? null : reader.GetString(6));
+            CreatedAt: reader.IsDBNull(6) ? null : reader.GetString(6),
+            LastActivityAt: reader.IsDBNull(7) ? null : reader.GetString(7));
     }
 
     private static async Task<OutboxMutation?> LoadOutboxForRecordLockedAsync(
@@ -2299,14 +2310,15 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
-            INSERT INTO records (id, kind, version, value_json, created_at, updated_at, deleted_at)
-            VALUES ($id, $kind, $version, $valueJson, $createdAt, $updatedAt, $deletedAt)
+            INSERT INTO records (id, kind, version, value_json, created_at, updated_at, deleted_at, last_activity_at)
+            VALUES ($id, $kind, $version, $valueJson, $createdAt, $updatedAt, $deletedAt, $lastActivityAt)
             ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 version = excluded.version,
                 value_json = excluded.value_json,
                 created_at = excluded.created_at,
                 updated_at = excluded.updated_at,
+                last_activity_at = excluded.last_activity_at,
                 deleted_at = excluded.deleted_at;
             """;
         cmd.Parameters.AddWithValue("$id", record.Id.ToLowerInvariant());
@@ -2315,6 +2327,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         cmd.Parameters.AddWithValue("$valueJson", (object?)record.ValueJson ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$createdAt", (object?)record.CreatedAt ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$updatedAt", record.UpdatedAt);
+        cmd.Parameters.AddWithValue("$lastActivityAt", (object?)record.LastActivityAt ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$deletedAt", (object?)record.DeletedAt ?? DBNull.Value);
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }

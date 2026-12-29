@@ -1,4 +1,5 @@
 import type { PartitionMeta, QueuedMutation, TodoRecord, TodoTaskValue } from './types'
+import { optimisticActivity } from './task-activity'
 
 const DB_NAME = 'yunlefun-todo-v1'
 const DB_VERSION = 2
@@ -432,6 +433,7 @@ export function createIndexedDbStorage(dbName: string = DB_NAME): TodoStorage {
               ? effectiveVersion + 1
               : effectiveVersion,
             value: nextMutation.value,
+            ...optimisticActivity(persisted, nextMutation.value, item.optimisticRecord.updatedAt),
             createdAt: effectiveVersion === 0
               ? (item.optimisticRecord.createdAt ?? item.optimisticRecord.updatedAt)
               : (persisted?.createdAt ?? null),
@@ -788,6 +790,7 @@ export function createMemoryStorage(): TodoStorage {
             ? effectiveVersion + 1
             : effectiveVersion,
           value: nextMutation.value,
+          ...optimisticActivity(persisted, nextMutation.value, item.optimisticRecord.updatedAt),
           createdAt: effectiveVersion === 0
             ? (item.optimisticRecord.createdAt ?? item.optimisticRecord.updatedAt)
             : (persisted?.createdAt ?? null),

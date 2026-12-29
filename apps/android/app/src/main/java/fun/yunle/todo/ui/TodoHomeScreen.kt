@@ -285,19 +285,12 @@ fun TodoHomeScreen(
     var lastAppliedPartitionUid by rememberSaveable { mutableStateOf(snapshot.activeUid) }
     var isSearchOpen by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    var sortModeKey by rememberSaveable { mutableStateOf(TodoSortMode.DEFAULT.key) }
-    val sortMode = remember(sortModeKey) { TodoSortMode.fromKey(sortModeKey) }
-
     var showCompleted by rememberSaveable { mutableStateOf(false) }
     var tagFilter by remember { mutableStateOf<TodoTagHelper.TagFilter>(TodoTagHelper.TagFilter.All) }
     val selectedTag = tagFilter.selectedTagString
-    val viewModePrefs = remember(context) {
-        context.getSharedPreferences("yunle_todo_view_modes", Context.MODE_PRIVATE)
-    }
-    val viewModeStorageKey = "personal:$filterKey"
-    var viewMode by remember(viewModeStorageKey) {
-        mutableStateOf(TodoTagHelper.TaskViewMode.fromWire(viewModePrefs.getString(viewModeStorageKey, null)))
-    }
+    val taskView = rememberTaskViewState(snapshot.activeUid, "personal:$filterKey")
+    val sortMode = taskView.sort
+    val viewMode = taskView.group
     var detailEntry by rememberSaveable { mutableStateOf<TaskDetailEntry?>(null) }
     fun switchFilter(key: String) {
         if (key != filterKey) {
@@ -582,10 +575,11 @@ fun TodoHomeScreen(
         }
     }
 
-    val activeTasks = remember(filteredTasks, sortMode, today, myDayDisplayMode) {
+    val activeTasks = remember(filteredTasks, sortMode, taskView.ignoreOrganizing, today, myDayDisplayMode) {
         sortActiveTasks(
             tasks = filteredTasks.filter { !it.value.isCompleted },
             sortMode = sortMode,
+            ignoreOrganizing = taskView.ignoreOrganizing,
             today = today,
             myDayDisplayMode = myDayDisplayMode,
         )
@@ -938,17 +932,12 @@ fun TodoHomeScreen(
                         isSearching = isSearching,
                         isSearchOpen = isSearchOpen,
                         searchQuery = searchQuery,
-                        sortMode = sortMode,
+                        taskView = taskView,
                         availableTags = currentViewTags,
                         allWorkspaceTags = availableTags,
                         uncategorizedCount = uncategorizedCount,
                         tagFilter = tagFilter,
                         onChangeTagFilter = { tagFilter = it },
-                        viewMode = viewMode,
-                        onChangeViewMode = { next ->
-                            viewMode = next
-                            viewModePrefs.edit().putString(viewModeStorageKey, next.wireValue).apply()
-                        },
                         showCompleted = showCompleted,
                         reauthRequired = authSnapshot.status == AuthStatus.REAUTH_REQUIRED,
                         today = today,
@@ -969,7 +958,6 @@ fun TodoHomeScreen(
                             }
                         },
                         onSearchQueryChange = { searchQuery = it },
-                        onSortModeChange = { sortModeKey = it.key },
                         onManageActiveList = { listId -> managingListId = listId },
                         onOpenAddExisting = { listId -> addExistingTargetListId = listId },
                         isMultiSelectMode = isMultiSelectMode,
@@ -1196,17 +1184,12 @@ fun TodoHomeScreen(
                         isSearching = isSearching,
                         isSearchOpen = isSearchOpen,
                         searchQuery = searchQuery,
-                        sortMode = sortMode,
+                        taskView = taskView,
                         availableTags = currentViewTags,
                         allWorkspaceTags = availableTags,
                         uncategorizedCount = uncategorizedCount,
                         tagFilter = tagFilter,
                         onChangeTagFilter = { tagFilter = it },
-                        viewMode = viewMode,
-                        onChangeViewMode = { next ->
-                            viewMode = next
-                            viewModePrefs.edit().putString(viewModeStorageKey, next.wireValue).apply()
-                        },
                         showCompleted = showCompleted,
                         reauthRequired = authSnapshot.status == AuthStatus.REAUTH_REQUIRED,
                         today = today,
@@ -1227,7 +1210,6 @@ fun TodoHomeScreen(
                             }
                         },
                         onSearchQueryChange = { searchQuery = it },
-                        onSortModeChange = { sortModeKey = it.key },
                         onManageActiveList = { listId -> managingListId = listId },
                         onOpenAddExisting = { listId -> addExistingTargetListId = listId },
                         isMultiSelectMode = isMultiSelectMode,
@@ -2025,14 +2007,12 @@ private fun TaskListPane(
     isSearching: Boolean,
     isSearchOpen: Boolean,
     searchQuery: String,
-    sortMode: TodoSortMode,
+    taskView: TaskViewState,
     availableTags: List<Pair<String, Int>> = emptyList(),
     allWorkspaceTags: List<String> = emptyList(),
     uncategorizedCount: Int = 0,
     tagFilter: TodoTagHelper.TagFilter = TodoTagHelper.TagFilter.All,
     onChangeTagFilter: (TodoTagHelper.TagFilter) -> Unit = {},
-    viewMode: TodoTagHelper.TaskViewMode = TodoTagHelper.TaskViewMode.FLAT,
-    onChangeViewMode: (TodoTagHelper.TaskViewMode) -> Unit = {},
     showCompleted: Boolean,
     reauthRequired: Boolean,
     today: LocalDate,
@@ -2046,7 +2026,6 @@ private fun TaskListPane(
     onNavigateBack: () -> Unit,
     onToggleSearch: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
-    onSortModeChange: (TodoSortMode) -> Unit,
     onManageActiveList: (String) -> Unit,
     onOpenAddExisting: (String) -> Unit = {},
     isMultiSelectMode: Boolean = false,
@@ -2076,7 +2055,8 @@ private fun TaskListPane(
     onOpenSmartAdd: (String, () -> Unit, String?) -> Unit = { _, _, _ -> },
 ) {
     val selectedTag = tagFilter.selectedTagString
-    var showSortMenu by remember { mutableStateOf(false) }
+    val sortMode = taskView.sort
+    val viewMode = taskView.group
     var showMyDayModeMenu by remember { mutableStateOf(false) }
     var showOverdueBatchMenu by remember { mutableStateOf(false) }
     var showTodayOverdueBatchMenu by remember { mutableStateOf(false) }
@@ -2296,19 +2276,6 @@ private fun TaskListPane(
                             }
                         }
                     }
-                    if (activeFilter !is TodoFilter.Planned) {
-                        TextButton(onClick = {
-                            onChangeViewMode(
-                                if (viewMode == TodoTagHelper.TaskViewMode.BY_TAG) {
-                                    TodoTagHelper.TaskViewMode.FLAT
-                                } else {
-                                    TodoTagHelper.TaskViewMode.BY_TAG
-                                },
-                            )
-                        }) {
-                            Text(if (viewMode == TodoTagHelper.TaskViewMode.BY_TAG) "平铺" else "分组")
-                        }
-                    }
                     if (reauthRequired) {
                         IconButton(onClick = onOpenSyncSheet) {
                             Icon(
@@ -2332,56 +2299,7 @@ private fun TaskListPane(
                         )
                     }
                     if (!isMultiSelectMode) {
-                        Box {
-                            IconButton(onClick = { showSortMenu = true }) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_sort),
-                                    contentDescription = "排序方式",
-                                    tint = if (sortMode != TodoSortMode.DEFAULT) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = showSortMenu,
-                                onDismissRequest = { showSortMenu = false },
-                            ) {
-                                TodoSortMode.entries.forEach { mode ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = mode.label,
-                                                fontWeight = if (mode == sortMode) FontWeight.SemiBold else FontWeight.Normal,
-                                                color = if (mode == sortMode) {
-                                                    MaterialTheme.colorScheme.primary
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurface
-                                                },
-                                            )
-                                        },
-                                        trailingIcon = if (mode == sortMode) {
-                                            {
-                                                Icon(
-                                                    painter = painterResource(R.drawable.ic_check),
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(16.dp),
-                                                )
-                                            }
-                                        } else {
-                                            null
-                                        },
-                                        onClick = {
-                                            onSortModeChange(mode)
-                                            showSortMenu = false
-                                        },
-                                    )
-                                }
-                            }
-                        }
+                        TaskViewMenu(taskView, planned = activeFilter is TodoFilter.Planned)
                     }
                     if (activeTasks.isNotEmpty() || (showCompleted && completedTasks.isNotEmpty())) {
                         IconButton(

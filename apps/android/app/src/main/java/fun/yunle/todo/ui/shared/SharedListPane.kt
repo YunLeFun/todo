@@ -1,7 +1,9 @@
 package `fun`.yunle.todo.ui.shared
 
 import `fun`.yunle.todo.ui.tagAccent
-import android.content.Context
+import `fun`.yunle.todo.ui.TaskViewMenu
+import `fun`.yunle.todo.ui.rememberTaskViewState
+import `fun`.yunle.todo.data.model.sortSharedTasks
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -63,7 +65,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -119,10 +120,8 @@ fun SharedListPane(
 ) {
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
-    val context = LocalContext.current
-    val viewModePrefs = remember(context) {
-        context.getSharedPreferences("yunle_todo_view_modes", Context.MODE_PRIVATE)
-    }
+    val taskView = rememberTaskViewState(sharedState.activeUid, "shared:$listId")
+    val viewMode = taskView.group
 
     val summary = sharedState.lists.firstOrNull { it.id == listId }
     val snapshot = sharedState.snapshotsByListId[listId]
@@ -134,9 +133,6 @@ fun SharedListPane(
     var pendingQuickAdd by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<PendingSharedQuickAdd?>(null) }
     var showCompleted by remember(listId) { mutableStateOf(true) }
     var tagFilter by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<TodoTagHelper.TagFilter>(TodoTagHelper.TagFilter.All) }
-    var viewMode by remember(listId) {
-        mutableStateOf(TodoTagHelper.TaskViewMode.fromWire(viewModePrefs.getString("shared:$listId", null)))
-    }
     var activeGroupQuickAddId by remember(listId) { mutableStateOf<String?>(null) }
     var groupQuickAddTitle by remember(listId) { mutableStateOf("") }
     var editingTaskId by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<String?>(null) }
@@ -205,11 +201,12 @@ fun SharedListPane(
             }
         }
     }
-    val activeTasks = remember(filteredTasks, optimisticCompletedIds, lingeringCompletedIds) {
-        filteredTasks.filter { task ->
+    val activeTasks = remember(filteredTasks, optimisticCompletedIds, lingeringCompletedIds, taskView.sort, taskView.ignoreOrganizing) {
+        val active = filteredTasks.filter { task ->
             val completed = task.value?.isCompleted == true || task.id in optimisticCompletedIds
             !completed || task.id in lingeringCompletedIds
         }
+        sortSharedTasks(active, taskView.sort, taskView.ignoreOrganizing)
     }
     val completedTasks = remember(filteredTasks, optimisticCompletedIds, lingeringCompletedIds) {
         filteredTasks.filter { task ->
@@ -335,17 +332,7 @@ fun SharedListPane(
                     }
                 },
                 actions = {
-                    TextButton(onClick = {
-                        val next = if (viewMode == TodoTagHelper.TaskViewMode.BY_TAG) {
-                            TodoTagHelper.TaskViewMode.FLAT
-                        } else {
-                            TodoTagHelper.TaskViewMode.BY_TAG
-                        }
-                        viewMode = next
-                        viewModePrefs.edit().putString("shared:$listId", next.wireValue).apply()
-                    }) {
-                        Text(if (viewMode == TodoTagHelper.TaskViewMode.BY_TAG) "平铺" else "分组")
-                    }
+                    TaskViewMenu(taskView)
                     if (snapshot != null) {
                         TextButton(onClick = { showGroupTagsDialog = true }) {
                             Text("分组标签")

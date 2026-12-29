@@ -13,7 +13,6 @@ import type {
   SyncNotice,
   TagFilter,
   TaskUpdatePatch,
-  TaskViewMode,
   TodoChecklistItem,
   TodoDateTime,
   TodoExportSnapshot,
@@ -53,6 +52,7 @@ import {
   tagLookupKey,
   TodoApiError,
 } from '@/features/sync'
+import { importedActivity } from '@/features/sync/task-activity'
 import { formatDueDateMeta } from './date-utils'
 import { createDefaultGroupStorage } from './group-storage'
 import {
@@ -66,10 +66,11 @@ import {
   saveLastNavTarget,
   saveStartupViewOption,
 } from './startup-view'
+import { compareAsc, compareTaskByTimestampDesc, parseTimestampMs, sortActiveTasks, useTaskViewPreferences } from './task-view'
 import { useToast } from './use-toast'
 
 export type SmartViewKey = 'today' | 'important' | 'planned' | 'inbox' | 'all' | 'completed'
-export type TodoSortMode = 'updated' | 'created' | 'dueDate' | 'importance' | 'manual'
+export type { TodoSortMode } from './task-view'
 export type SyncOutcome = 'synced' | 'pending' | 'offline' | 'unauthenticated' | 'reauth_required' | 'conflict' | 'error' | 'aborted'
 export type ChecklistItemSelector = number | { id?: string, displayName: string, occurrence?: number }
 
@@ -115,6 +116,7 @@ export interface TodoTaskItem {
   value: TodoTaskValue
   createdAt: string | null
   updatedAt: string
+  lastActivityAt?: string
 }
 
 export interface PlannedTaskGroup {
@@ -132,7 +134,7 @@ export interface ViewProgress {
 
 export type ImportRecordInput
   = | { id: string, kind: 'list', value: TodoListValue, createdAt?: string | null, updatedAt?: string | null }
-    | { id: string, kind: 'task', value: TodoTaskValue, createdAt?: string | null, updatedAt?: string | null }
+    | { id: string, kind: 'task', value: TodoTaskValue, createdAt?: string | null, updatedAt?: string | null, lastActivityAt?: string | null }
 
 export interface ImportCommitResult {
   importedLists: number
@@ -191,36 +193,6 @@ export function normalizeListGroup(raw: unknown): TodoListGroupRef | null {
   if (idLen < 1 || idLen > 128 || nameLen < 1 || nameLen > 512)
     return null
   return { id, name }
-}
-
-function compareAsc(a: string, b: string): number {
-  return a < b
-    ? -1
-    : a > b
-      ? 1
-      : 0
-}
-
-function parseTimestampMs(raw: string | null | undefined): number {
-  if (!raw)
-    return 0
-  const parsed = Date.parse(raw)
-  return Number.isFinite(parsed)
-    ? parsed
-    : 0
-}
-
-function compareTaskByTimestampDesc(
-  a: { id: string, updatedAt: string },
-  b: { id: string, updatedAt: string },
-  ta: string | null | undefined,
-  tb: string | null | undefined,
-): number {
-  const ma = parseTimestampMs(ta ?? a.updatedAt)
-  const mb = parseTimestampMs(tb ?? b.updatedAt)
-  if (ma !== mb)
-    return mb - ma
-  return a.id.localeCompare(b.id)
 }
 
 function formatLocalDateKey(date: Date = new Date()): string {
@@ -349,7 +321,6 @@ export const useTodoStore = defineStore('todo', () => {
       ? { type: 'smart', key: 'today' }
       : { type: 'smart', key: startupView.value },
   )
-  const sortMode = ref<TodoSortMode>('updated')
   const todayKey = ref(formatLocalDateKey())
   const nowMs = ref(Date.now())
   const selectedTaskId = ref<string | null>(null)
@@ -366,41 +337,6 @@ export const useTodoStore = defineStore('todo', () => {
         : { kind: 'all' }
     },
   })
-  const PERSONAL_VIEW_MODE_STORAGE_KEY = 'yunle:todo:view-mode'
-
-  function loadPersonalViewModeMap(): Record<string, TaskViewMode> {
-    if (typeof window === 'undefined')
-      return {}
-    try {
-      const raw = window.localStorage.getItem(PERSONAL_VIEW_MODE_STORAGE_KEY)
-      if (!raw)
-        return {}
-      const parsed = JSON.parse(raw) as Record<string, unknown>
-      const out: Record<string, TaskViewMode> = {}
-      for (const [k, v] of Object.entries(parsed)) {
-        if (v === 'flat' || v === 'byTag')
-          out[k] = v
-      }
-      return out
-    }
-    catch {
-      return {}
-    }
-  }
-
-  const viewModeByNavKey = ref<Record<string, TaskViewMode>>(loadPersonalViewModeMap())
-
-  function persistPersonalViewModeMap(next: Record<string, TaskViewMode>) {
-    if (typeof window === 'undefined')
-      return
-    try {
-      window.localStorage.setItem(PERSONAL_VIEW_MODE_STORAGE_KEY, JSON.stringify(next))
-    }
-    catch {
-      // Ignore quota / restricted storage errors
-    }
-  }
-
   watch(
     [
       () => JSON.stringify(activeNav.value),
@@ -467,6 +403,7 @@ export const useTodoStore = defineStore('todo', () => {
       id: record.id,
       version: record.version,
       value: record.value as TodoTaskValue,
+      lastActivityAt: record.lastActivityAt,
       createdAt: record.createdAt ?? null,
       updatedAt: record.updatedAt,
     }
@@ -515,6 +452,7 @@ export const useTodoStore = defineStore('todo', () => {
           id: record.id,
           version: record.version,
           value: record.value as TodoTaskValue,
+          lastActivityAt: record.lastActivityAt,
           createdAt: record.createdAt ?? null,
           updatedAt: record.updatedAt,
         })
@@ -677,15 +615,11 @@ export const useTodoStore = defineStore('todo', () => {
     selectedTaskId.value = null
   }, { flush: 'sync' })
 
-  const currentViewMode = computed<TaskViewMode>(() => {
-    return viewModeByNavKey.value[currentNavViewKey.value] ?? 'flat'
-  })
-
-  function setViewMode(mode: TaskViewMode, navKey = currentNavViewKey.value) {
-    const next = { ...viewModeByNavKey.value, [navKey]: mode }
-    viewModeByNavKey.value = next
-    persistPersonalViewModeMap(next)
-  }
+  const { sortMode, ignoreOrganizing, currentViewMode, setViewMode } = useTaskViewPreferences(
+    () => lastViewScopeKey(activeUid.value),
+    () => currentNavViewKey.value,
+    false,
+  )
 
   const filteredTasks = computed(() => {
     const filter = tagFilter.value
@@ -707,47 +641,9 @@ export const useTodoStore = defineStore('todo', () => {
     if (activeNav.value.type === 'smart' && activeNav.value.key === 'completed')
       return []
     const active = filteredTasks.value.filter(task => task.value.status !== 'completed')
-    if (sortMode.value === 'created') {
-      return [...active].sort((a, b) => compareTaskByTimestampDesc(a, b, a.createdAt, b.createdAt))
-    }
-    if (sortMode.value === 'dueDate') {
-      return [...active].sort((a, b) => {
-        const da = extractDueDateInput(a.value)
-        const db = extractDueDateInput(b.value)
-        if (da && db)
-          return compareAsc(da, db) || compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
-        if (da)
-          return -1
-        if (db)
-          return 1
-        return compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
-      })
-    }
-    if (sortMode.value === 'importance') {
-      return [...active].sort((a, b) => {
-        const ia = a.value.importance === 'high'
-          ? 1
-          : 0
-        const ib = b.value.importance === 'high'
-          ? 1
-          : 0
-        return ib - ia || compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
-      })
-    }
-    if (sortMode.value === 'manual') {
-      return [...active].sort((a, b) => {
-        const sa = typeof a.value.sortOrder === 'number' && Number.isFinite(a.value.sortOrder)
-          ? a.value.sortOrder
-          : Number.POSITIVE_INFINITY
-        const sb = typeof b.value.sortOrder === 'number' && Number.isFinite(b.value.sortOrder)
-          ? b.value.sortOrder
-          : Number.POSITIVE_INFINITY
-        if (sa !== sb)
-          return sa - sb
-        return compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
-      })
-    }
-    return active
+    if (sortMode.value === 'updated' && !ignoreOrganizing.value)
+      return active
+    return sortActiveTasks(active, sortMode.value, ignoreOrganizing.value)
   })
 
   const completedTasks = computed(() => {
@@ -3509,6 +3405,11 @@ export const useTodoStore = defineStore('todo', () => {
           id: normalizedId,
           kind: 'task',
           value: cloned,
+          ...(typeof rec.lastActivityAt === 'string' && rec.lastActivityAt.trim()
+            ? {
+                lastActivityAt: rec.lastActivityAt.trim(),
+              }
+            : {}),
           ...(typeof rec.createdAt === 'string' && rec.createdAt.trim()
             ? {
                 createdAt: rec.createdAt.trim(),
@@ -3647,6 +3548,7 @@ export const useTodoStore = defineStore('todo', () => {
           itemById.set(normalizedId, item)
           let createdAt = normalizeTs(item.createdAt)
           const updatedAt = normalizeTs(item.updatedAt)
+          const lastActivityAt = item.kind === 'task' && normalizeTs(item.lastActivityAt)
           if (createdAt && updatedAt && Date.parse(createdAt) > Date.parse(updatedAt))
             createdAt = updatedAt
           const mutationId = await deterministicMigrationId(targetUid, `backup-import:${normalizedId}`)
@@ -3658,6 +3560,9 @@ export const useTodoStore = defineStore('todo', () => {
             value: item.value,
             ...(createdAt
               ? { createdAt }
+              : {}),
+            ...(lastActivityAt
+              ? { lastActivityAt }
               : {}),
             ...(updatedAt
               ? { updatedAt }
@@ -3886,6 +3791,13 @@ export const useTodoStore = defineStore('todo', () => {
               ...(item.updatedAt !== undefined && item.updatedAt !== null
                 ? { updatedAt: item.updatedAt }
                 : {}),
+            }
+            if (item.kind === 'task' && item.lastActivityAt) {
+              patchedRecord.lastActivityAt = importedActivity(
+                item.lastActivityAt,
+                patchedRecord.createdAt,
+                patchedRecord.updatedAt,
+              )
             }
             await storage.putRecords(targetUid, [patchedRecord])
             finalRecord = patchedRecord
@@ -4193,6 +4105,7 @@ export const useTodoStore = defineStore('todo', () => {
     clearPendingStartupSharedList,
     activeNav,
     sortMode,
+    ignoreOrganizing,
     todayKey,
     nowMs,
     selectedTaskId,

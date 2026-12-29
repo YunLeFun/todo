@@ -356,6 +356,14 @@ nonisolated struct SharedTaskRecord: Codable, Equatable, Hashable, Sendable, Ide
     var createdAt: String
     var updatedAt: String
     var deletedAt: String?
+    var lastActivityAt: String? = nil
+}
+
+nonisolated extension SharedTaskRecord: TodoSortableTask {
+    var taskImportant: Bool { value?.isImportant == true }
+    var taskDue: String? { value?.dueDateKey }
+    var taskOrder: Double? { nil }
+    var sortCreatedAt: String? { createdAt }
 }
 
 nonisolated struct SharedListSnapshot: Codable, Equatable, Sendable {

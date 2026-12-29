@@ -126,6 +126,7 @@ export interface TodoRecord {
   value: TodoListValue | TodoTaskValue | null
   createdAt?: string | null
   updatedAt: string
+  lastActivityAt?: string
   deletedAt: string | null
 }
 
@@ -139,6 +140,7 @@ export interface ImportMutationItem {
   value: TodoListValue | TodoTaskValue
   createdAt?: string | null
   updatedAt?: string | null
+  lastActivityAt?: string | null
 }
 
 export interface ImportResponse {

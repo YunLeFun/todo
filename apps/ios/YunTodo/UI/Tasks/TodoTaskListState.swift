@@ -36,6 +36,7 @@ struct TodoTaskListState {
         var snapshot: TodoUiSnapshot
         var filter: TodoFilter
         var sortMode: TodoSortMode
+        var ignoreOrganizing: Bool = false
         var searchText: String
         var tagFilter: TodoTagFilter
         var viewMode: TodoTaskViewMode
@@ -89,7 +90,7 @@ private extension TodoTaskListState.Input {
                 }
             }
         }()
-        let activeTasks = sortMode.sortTasks(filtered.filter { !$0.value.isCompleted })
+        let activeTasks = sortMode.sortTasks(filtered.filter { !$0.value.isCompleted }, ignoreOrganizing: ignoreOrganizing)
         let completedTasks = filtered.filter(\.value.isCompleted)
         let allTasksById = lingering.isEmpty ? [:] : Dictionary(
             snapshot.tasks.lazy.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest }

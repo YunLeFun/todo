@@ -1,6 +1,13 @@
 package `fun`.yunle.todo
 
 import `fun`.yunle.todo.data.local.SqliteTodoLocalStore
+import `fun`.yunle.todo.data.local.MutationDraft
+import `fun`.yunle.todo.data.model.TodoSortMode
+import `fun`.yunle.todo.data.model.TodoTagHelper
+import `fun`.yunle.todo.data.model.TodoTaskItem
+import `fun`.yunle.todo.data.model.sortActiveTasks
+import `fun`.yunle.todo.ui.TaskViewState
+import java.time.LocalDate
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.PartitionMeta
 import `fun`.yunle.todo.data.model.QueuedMutation
@@ -22,6 +29,63 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class TodoLocalStoreTest {
+
+    @Test
+    fun listOrganizationPreservesActivityLocallyAndAfterReopen() {
+        val context = RuntimeEnvironment.getApplication()
+        val store = SqliteTodoLocalStore(context)
+        val old = "2022-11-22T06:00:00Z"
+        val moved = "2025-02-01T06:00:00Z"
+        val edited = "2025-03-01T06:00:00Z"
+        val raw = """{"title":"旧任务","status":"notStarted","checklistItems":[{"displayName":"确认","isChecked":false}]}"""
+        val organized = """{"status":"notStarted","title":"旧任务","tags":["蓝色"],"importance":"normal","checklistItems":[{"isChecked":false,"displayName":"确认"}]}"""
+        val legacy = TodoRecord("old", TodoRecordKind.TASK, 1, raw, old)
+        store.putRecords("a", listOf(legacy))
+        val result = store.mutateRecordAndEnqueue("a", "old", legacy.kind, true, 1L, moved) {
+            MutationDraft.Apply(organized)
+        }
+        assertEquals(moved, result?.updatedAt)
+        val reopened = SqliteTodoLocalStore(context)
+        val stored = reopened.getRecord("a", "old")!!
+        assertEquals(old, stored.lastActivityAt)
+        assertEquals(old, TodoJson.parseRecord(TodoJson.recordToJson(stored)).lastActivityAt)
+        val next = reopened.mutateRecordAndEnqueue("a", "old", legacy.kind, false, 2L, edited) {
+            MutationDraft.Apply(organized.replace("false", "true"))
+        }
+        assertEquals(edited, next?.lastActivityAt)
+
+        assertEquals("2025-02-01T06:00:00.500Z", TodoJson.laterTimestamp("2025-02-01T06:00:00.500Z", moved))
+        assertEquals(edited, TodoJson.nextActivityAt(stored.copy(valueJson = "{"), organized, edited))
+        val value = TodoJson.parseTaskValue(organized)
+        val tasks = listOf(
+            TodoTaskItem("old", 1, value, moved, lastActivityAt = stored.lastActivityAt),
+            TodoTaskItem("recent", 1, value, "2024-01-01T00:00:00Z"),
+        )
+        val today = LocalDate.of(2025, 3, 1)
+        assertEquals("old", sortActiveTasks(tasks, TodoSortMode.UPDATED, today).first().id)
+        assertEquals("recent", sortActiveTasks(tasks, TodoSortMode.UPDATED, today, ignoreOrganizing = true).first().id)
+        assertEquals("old", sortActiveTasks(tasks, TodoSortMode.CREATED, today, ignoreOrganizing = true).first().id)
+    }
+
+    @Test
+    fun taskViewIsScopedPerUserAndRoute() {
+        val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("test.views", 0)
+        prefs.edit().putString("personal:one", "byTag").apply()
+        val settings = TaskViewState(prefs, "a", "personal:one")
+        assertEquals(TodoTagHelper.TaskViewMode.BY_TAG, settings.group)
+        assertEquals(false, settings.ignoreOrganizing)
+        settings.selectGroup(TodoTagHelper.TaskViewMode.BY_TAG)
+        settings.selectSort(TodoSortMode.UPDATED)
+        settings.toggleIgnoreOrganizing()
+        val reloaded = TaskViewState(prefs, "a", "personal:one")
+        assertEquals(TodoTagHelper.TaskViewMode.BY_TAG, reloaded.group)
+        assertEquals(TodoSortMode.UPDATED, reloaded.sort)
+        assertTrue(reloaded.ignoreOrganizing)
+        assertEquals(false, TaskViewState(prefs, "b", "personal:one").ignoreOrganizing)
+        assertEquals(TodoTagHelper.TaskViewMode.FLAT, TaskViewState(prefs, "b", "personal:one").group)
+        assertEquals(false, TaskViewState(prefs, "a", "personal:two").ignoreOrganizing)
+        assertEquals(false, TaskViewState(prefs, "a", "shared:one").ignoreOrganizing)
+    }
 
     @Test
     fun persistsRecordsAcrossReopenAndIsolatesPartitionsByUid() {

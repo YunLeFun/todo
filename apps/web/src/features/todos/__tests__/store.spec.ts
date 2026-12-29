@@ -6,10 +6,146 @@ import { createMemoryStorage, createSyncEngine, createTodoApiClient, determinist
 import { addDaysToKey } from '../date-utils'
 import { createLocalGroupStorage, createMemoryGroupStorage } from '../group-storage'
 import { GUEST_PARTITION, useTodoStore } from '../store'
+import { sortActiveTasks } from '../task-view'
 
 describe('useTodoStore', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+  })
+
+  it('uses the update time for malformed activity and keeps manual sorting stable without mutating inputs', () => {
+    const tasks = [
+      {
+        id: 'a',
+        createdAt: null,
+        updatedAt: '2023-01-01T00:00:00Z',
+        value: { sortOrder: Number.NaN },
+      },
+      {
+        id: 'b',
+        createdAt: null,
+        updatedAt: '2024-01-01T00:00:00Z',
+        lastActivityAt: 'invalid',
+        value: { sortOrder: 1 },
+      },
+    ]
+    expect(sortActiveTasks(tasks, 'updated', true)[0].id).toBe('b')
+    expect(sortActiveTasks(tasks, 'manual', false)[0].id).toBe('b')
+    expect(tasks[0].id).toBe('a')
+  })
+
+  it('clamps activity to the local backup timeline, including different timestamp precisions', async () => {
+    const store = useTodoStore()
+    store.configureDeps({
+      storage: createMemoryStorage(),
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+    const createdAt = '2022-01-01T00:00:00Z'
+    const updatedAt = '2023-01-01T00:00:00Z'
+    const within = '2022-01-01T00:00:00.123Z'
+    const records = [
+      '2020-01-01T00:00:00Z',
+      within,
+      '2025-01-01T00:00:00Z',
+      'invalid',
+    ].map(lastActivityAt => ({
+      id: crypto.randomUUID(),
+      kind: 'task',
+      value: { title: '导入待办', status: 'notStarted' },
+      createdAt,
+      updatedAt,
+      lastActivityAt,
+      version: 1,
+      deletedAt: null,
+    }))
+    await store.importBackupJson(JSON.stringify({ format: 'yunlefun/todo-backup', records }))
+    expect(records.map(r => store.tasks.find(t => t.id === r.id)?.lastActivityAt)).toEqual([
+      createdAt,
+      within,
+      updatedAt,
+      updatedAt,
+    ])
+  })
+
+  it('keeps organization separate from activity for old records and scopes view choices to each account and list', async () => {
+    const storage = createMemoryStorage()
+    const old = '2022-11-22T00:00:00.000Z'
+    const recent = '2024-01-01T00:00:00.000Z'
+    const listId = crypto.randomUUID()
+    const taskId = crypto.randomUUID()
+    const otherId = crypto.randomUUID()
+    await storage.putRecords(GUEST_PARTITION, [
+      {
+        id: listId,
+        kind: 'list',
+        value: { title: '清单' },
+        version: 1,
+        updatedAt: recent,
+        deletedAt: null,
+      },
+      {
+        id: taskId,
+        kind: 'task',
+        value: { title: '旧任务', status: 'notStarted' },
+        version: 1,
+        updatedAt: old,
+        deletedAt: null,
+      },
+      {
+        id: otherId,
+        kind: 'task',
+        value: { title: '新任务', status: 'notStarted', listId },
+        version: 1,
+        updatedAt: recent,
+        deletedAt: null,
+      },
+    ])
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+    const nav = { type: 'list' as const, listId }
+    localStorage.setItem('yunle:todo:view-mode', JSON.stringify({ [`list:${listId}`]: 'byTag' }))
+    store.activeNav = nav
+    expect(store.currentViewMode).toBe('byTag')
+    expect(store.ignoreOrganizing).toBe(false)
+    await store.moveTaskToList(taskId, listId)
+    await store.updateTask(taskId, {
+      tags: ['蓝色'],
+      dueDate: '2027-01-01',
+      sortOrder: 5,
+    })
+    expect(store.activeTasks.map(t => t.id)).toEqual([taskId, otherId])
+    expect(store.activeTasks[0].lastActivityAt).toBe(old)
+    store.ignoreOrganizing = true
+    expect(store.activeTasks.map(t => t.id)).toEqual([otherId, taskId])
+    store.sortMode = 'dueDate'
+    expect(store.activeTasks[0].id).toBe(taskId)
+    store.activeNav = {
+      type: 'list',
+      listId: crypto.randomUUID(),
+    }
+    expect(store.ignoreOrganizing).toBe(false)
+    expect(store.sortMode).toBe('updated')
+    store.activeNav = nav
+    expect(store.sortMode).toBe('dueDate')
+    store.sortMode = 'updated'
+    expect(store.activeTasks[0].id).toBe(otherId)
+    await store.updateTask(taskId, { importance: 'high', tags: [] })
+    expect(store.activeTasks[0].id).toBe(taskId)
+    expect(store.activeTasks[0].lastActivityAt).toBe(store.activeTasks[0].updatedAt)
+    await store.switchPartition('other-user')
+    store.activeNav = nav
+    expect(store.currentViewMode).toBe('flat')
+    expect(store.ignoreOrganizing).toBe(false)
+    setActivePinia(createPinia())
+    const reloaded = useTodoStore()
+    reloaded.activeNav = nav
+    expect(reloaded.ignoreOrganizing).toBe(true)
+    expect(reloaded.currentViewMode).toBe('byTag')
   })
 
   it('supports full local CRUD, checklist management, list constraints, and partition switching', async () => {

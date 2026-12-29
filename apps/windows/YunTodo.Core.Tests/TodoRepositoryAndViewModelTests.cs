@@ -427,6 +427,7 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
                         Value = JsonDocument.Parse("""{"title":"Null Created","status":"notStarted"}""").RootElement.Clone(),
                         CreatedAt = null,
                         UpdatedAt = "2026-12-01T00:00:00.000Z",
+                        LastActivityAt = "2023-01-01T00:00:00.000Z",
                     },
                 ]);
         }
@@ -440,10 +441,70 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
             new[] { "d-null-created-newest-updated", "a-tie", "b-tie", "c-newest-created-oldest-updated" },
             vm.ActiveTasks.Select(t => t.Id));
 
+        Assert.False(vm.IgnoreOrganizing);
+        vm.IgnoreOrganizing = true;
+        Assert.Equal(
+            new[] { "a-tie", "b-tie", "c-newest-created-oldest-updated", "d-null-created-newest-updated" },
+            vm.ActiveTasks.Select(t => t.Id));
+        vm.SelectSmartFilter(TodoSmartFilter.Inbox);
+        Assert.False(vm.IgnoreOrganizing);
+        Assert.Equal(TodoSortMode.Default, vm.SortMode);
+        vm.SelectSmartFilter(TodoSmartFilter.All);
+        Assert.True(vm.IgnoreOrganizing);
+        Assert.Equal(TodoSortMode.Updated, vm.SortMode);
+
         vm.SortMode = TodoSortMode.Created;
         Assert.Equal(
             new[] { "d-null-created-newest-updated", "c-newest-created-oldest-updated", "a-tie", "b-tie" },
             vm.ActiveTasks.Select(t => t.Id));
+    }
+
+    [Fact]
+    public async Task OrganizationFreezesActivityAndScopesSortToListAndPartition()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync();
+        var listId = await repo.CreateListAsync("清单");
+        var taskId = await repo.CreateTaskAsync("整理前");
+        var prior = (await repo.GetTaskAsync(taskId))!;
+        await repo.UpdateTaskDetailsAsync(taskId, tags: ["蓝色"], moveToListId: listId, dueDate: new DateOnly(2027, 2, 1));
+        var organized = (await repo.GetTaskAsync(taskId))!;
+        Assert.Equal(prior.UpdatedAt, organized.LastActivityAt);
+        Assert.NotEqual(prior.UpdatedAt, organized.UpdatedAt);
+        await repo.UpdateTaskDetailsAsync(taskId, note: "补充内容", tags: ["红色"]);
+        var edited = (await repo.GetTaskAsync(taskId))!;
+        Assert.Equal(edited.UpdatedAt, edited.LastActivityAt ?? edited.UpdatedAt);
+        Assert.NotEqual(prior.UpdatedAt, edited.LastActivityAt ?? edited.UpdatedAt);
+        var vm = new TodoWorkspaceViewModel(repo, () => null);
+        vm.SelectCustomList(listId);
+        vm.LoadViewModes(new Dictionary<string, string> { [vm.CurrentViewModeStorageKey] = "ByTag" });
+        Assert.Equal(TodoTaskViewMode.ByTag, vm.CurrentViewMode);
+        vm.SortMode = TodoSortMode.Updated;
+        vm.IgnoreOrganizing = true;
+        var reloaded = new TodoWorkspaceViewModel(repo, () => null);
+        reloaded.LoadViewModes(vm.ExportViewModes());
+        reloaded.LoadSortOptions(vm.ExportSortOptions());
+        reloaded.SelectCustomList(listId);
+        Assert.True(reloaded.IgnoreOrganizing);
+        Assert.Equal(TodoTaskViewMode.ByTag, reloaded.CurrentViewMode);
+        Assert.False(reloaded.GetSortOptions(listId).IgnoreOrganizing);
+        await repo.SwitchPartitionAsync(new TodoPartitionKey("official", "another-user"));
+        Assert.False(reloaded.IgnoreOrganizing);
+        Assert.Equal(TodoTaskViewMode.Flat, reloaded.CurrentViewMode);
+    }
+
+    [Fact]
+    public void SharedViewIgnoresOrganizationOnlyForRecentUpdates()
+    {
+        SharedTaskRecord[] tasks =
+        [
+            new() { Id = "old", UpdatedAt = "2026-01-01T00:00:00Z", LastActivityAt = "2020-01-01T00:00:00Z" },
+            new() { Id = "new", UpdatedAt = "2025-01-01T00:00:00Z" },
+        ];
+        var options = new TodoTaskSortOptions(TodoSortMode.Updated);
+        Assert.Equal("old", options.SortShared(tasks).First().Id);
+        Assert.Equal("new", (options with { IgnoreOrganizing = true }).SortShared(tasks).First().Id);
+        Assert.Equal("old", (options with { Mode = TodoSortMode.Importance, IgnoreOrganizing = true }).SortShared(tasks).First().Id);
     }
 
     [Fact]

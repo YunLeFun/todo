@@ -8,7 +8,6 @@ struct TodoRootView: View {
 
     @State private var activeRoute: WorkspaceRoute
     @State private var routeUid: String
-    @State private var sortMode: TodoSortMode = .default
     @State private var compactPath: [WorkspaceRoute]
     @State private var pendingStartupSharedListId: String?
     @State private var suppressNextRouteSaveKey: String? = nil
@@ -777,7 +776,6 @@ struct TodoRootView: View {
             snapshot: repo.snapshot,
             syncState: repo.syncState,
             authSnapshot: container.authSnapshot,
-            sortMode: $sortMode,
             showSidebarTrigger: showSidebarTrigger,
             onOpenOverview: {
                 compactPath = []

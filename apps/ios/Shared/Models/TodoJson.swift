@@ -539,6 +539,32 @@ nonisolated enum TodoJson {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    static func laterTimestamp(_ first: String, _ second: String) -> String {
+        guard let a = CompletedCleanupTimestampHelper.parseIsoTimestamp(first) else { return second }
+        guard let b = CompletedCleanupTimestampHelper.parseIsoTimestamp(second) else { return first }
+        return a > b ? first : second
+    }
+
+    // Compare the raw nested values so encoder key order and generated UI IDs
+    // cannot turn a list move into a new activity while offline.
+    static func nextActivityAt(previous: TodoRecord?, valueJson: String?, now: String) -> String? {
+        guard let previous, previous.kind == .task, let raw = previous.valueJson,
+              let valueJson, let before = jsonObject(from: raw), let after = jsonObject(from: valueJson)
+        else { return nil }
+
+        func activity(_ value: [String: Any]) -> NSArray {
+            let body = value["body"] as? [String: Any]
+            return [
+                value["title"] as? String ?? "", value["status"] as? String ?? "",
+                value["importance"] as? String ?? "normal", body?["contentType"] as? String ?? "text",
+                body?["content"] as? String ?? value["body"] as? String ?? "",
+                value["checklistItems"] as? [Any] ?? [], value["linkedResources"] as? [Any] ?? [],
+                value["attachments"] as? [Any] ?? [],
+            ] as NSArray
+        }
+        return activity(before) == activity(after) ? (previous.lastActivityAt ?? previous.updatedAt) : now
+    }
+
     static func parseRecord(from obj: [String: Any]) -> TodoRecord? {
         guard let rawId = obj["id"] as? String,
               let kindRaw = obj["kind"] as? String,
@@ -578,7 +604,8 @@ nonisolated enum TodoJson {
             valueJson: valueJson,
             createdAt: createdAt,
             updatedAt: updatedAt,
-            deletedAt: deletedAt
+            deletedAt: deletedAt,
+            lastActivityAt: obj["lastActivityAt"] as? String
         )
     }
 
@@ -590,6 +617,9 @@ nonisolated enum TodoJson {
             "updatedAt": record.updatedAt,
             "createdAt": record.createdAt ?? NSNull(),
         ]
+        if let lastActivityAt = record.lastActivityAt {
+            obj["lastActivityAt"] = lastActivityAt
+        }
         if let valueJson = record.valueJson, var parsed = jsonObject(from: valueJson) {
             if record.kind == .task, parsed["categories"] != nil {
                 if parsed["tags"] == nil, let legacyArr = parsed["categories"] as? [Any] {

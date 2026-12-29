@@ -19,7 +19,7 @@ struct SharedListView: View {
     @State private var isGroupTagsSheetPresented: Bool = false
     @State private var showCompleted: Bool = true
     @State private var tagFilter: TodoTagFilter = .all
-    @State private var viewMode: TodoTaskViewMode = .flat
+    @State private var viewOptions = TodoTaskViewPreferences(sort: .updated)
     @State private var activeGroupQuickAddId: String? = nil
     @State private var groupQuickAddTitle: String = ""
     @State private var taskPendingDelete: SharedTaskRecord? = nil
@@ -32,9 +32,11 @@ struct SharedListView: View {
 
     private var selectedTag: String? { tagFilter.selectedTagString }
 
-    private var viewModeStorageKey: String {
-        "shared:\(listId)"
+    private var viewScope: TodoTaskViewScope {
+        TodoTaskViewScope(uid: store.activeUid ?? TodoConfig.localUid, route: "shared:\(listId)")
     }
+
+    private var viewMode: TodoTaskViewMode { viewOptions.group }
 
     private struct PendingQuickAdd: Equatable {
         let listId: String
@@ -77,7 +79,10 @@ struct SharedListView: View {
             }
         }()
         let filteredTasksById = Dictionary(filteredTasks.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        let activeTasks = filteredTasks.filter { $0.value?.isCompleted == false && !optimisticCompletedIds.contains($0.id) }
+        let activeTasks = viewOptions.sort.sortTasks(
+            filteredTasks.filter { $0.value?.isCompleted == false && !optimisticCompletedIds.contains($0.id) },
+            ignoreOrganizing: viewOptions.ignoreOrganizing
+        )
         let completedTasks = filteredTasks.filter { $0.value?.isCompleted == true || optimisticCompletedIds.contains($0.id) }
         let displayedActiveTasks = completionCoordinator.lingerStore.displayedActiveItems(
             baseActive: activeTasks,
@@ -412,14 +417,7 @@ struct SharedListView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
-                    Button(
-                        viewMode == .byTag ? "切换为平铺视图" : "按标签分组展示",
-                        systemImage: viewMode == .byTag ? "list.bullet" : "rectangle.3.group"
-                    ) {
-                        let next: TodoTaskViewMode = viewMode == .byTag ? .flat : .byTag
-                        viewMode = next
-                        TodoTagHelper.setViewMode(next, forKey: viewModeStorageKey)
-                    }
+                    TodoTaskViewMenu(options: viewScope.binding($viewOptions), shared: true)
 
                     Button("管理分组标签", systemImage: "tag") {
                         isGroupTagsSheetPresented = true
@@ -457,13 +455,15 @@ struct SharedListView: View {
                 }
             }
         }
+        .onChange(of: viewScope, initial: true) { _, scope in
+            viewOptions = scope.load()
+        }
         .task(id: listId) {
             quickAddTitle = ""
             activeGroupQuickAddId = nil
             groupQuickAddTitle = ""
             pendingQuickAdd = nil
             tagFilter = .all
-            viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
             selectedTaskForDetail = nil
             taskPendingDelete = nil
             isManageSheetPresented = false

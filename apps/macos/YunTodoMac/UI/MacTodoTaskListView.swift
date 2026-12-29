@@ -4,7 +4,6 @@ struct MacTodoTaskListView: View {
     let filter: TodoFilter
     @Bindable var container: TodoAppContainer
     @Binding var selection: MacTodoSelection?
-    @Binding var sortMode: TodoSortMode
     @Binding var searchText: String
     let onToggleInspector: () -> Void
     let quickAddFocusTrigger: Int
@@ -16,7 +15,7 @@ struct MacTodoTaskListView: View {
     @State private var quickAddTitle: String = ""
     @State private var showCompleted: Bool = false
     @State private var tagFilter: TodoTagFilter = .all
-    @State private var viewMode: TodoTaskViewMode = .flat
+    @State private var viewOptions = TodoTaskViewPreferences()
     @State private var activeGroupQuickAddId: String? = nil
     @State private var groupQuickAddTitle: String = ""
     @State private var isSuggestionsPopoverPresented: Bool = false
@@ -61,9 +60,12 @@ struct MacTodoTaskListView: View {
 
     private var selectedTag: String? { tagFilter.selectedTagString }
 
-    private var viewModeStorageKey: String {
-        "personal:\(filter.storageKey)"
+    private var viewScope: TodoTaskViewScope {
+        TodoTaskViewScope(uid: container.repository.snapshot.activeUid, route: "personal:\(filter.storageKey)")
     }
+
+    private var sortMode: TodoSortMode { viewOptions.sort }
+    private var viewMode: TodoTaskViewMode { viewOptions.group }
 
     private var hasBanners: Bool {
         !container.repository.syncState.notices.isEmpty || container.authSnapshot.status == .reauthRequired
@@ -74,6 +76,7 @@ struct MacTodoTaskListView: View {
             snapshot: container.repository.snapshot,
             filter: filter,
             sortMode: sortMode,
+            ignoreOrganizing: viewOptions.ignoreOrganizing,
             searchText: searchText,
             tagFilter: tagFilter,
             viewMode: viewMode,
@@ -295,30 +298,7 @@ struct MacTodoTaskListView: View {
                 }
             }
 
-            if filter != .planned {
-                Button {
-                    let next: TodoTaskViewMode = viewMode == .byTag ? .flat : .byTag
-                    viewMode = next
-                    TodoTagHelper.setViewMode(next, forKey: viewModeStorageKey)
-                } label: {
-                    Label(
-                        viewMode == .byTag ? "按标签分组" : "平铺视图",
-                        systemImage: viewMode == .byTag ? "rectangle.3.group.fill" : "rectangle.3.group"
-                    )
-                }
-                .help(viewMode == .byTag ? "当前按标签分组展示，点击切换为平铺视图" : "切换为按标签分组展示")
-            }
-
-            Menu {
-                Picker("排序方式", selection: $sortMode) {
-                    ForEach(TodoSortMode.allCases, id: \.self) { mode in
-                        Text(mode.label).tag(mode)
-                    }
-                }
-            } label: {
-                Label("排序", systemImage: "arrow.up.arrow.down")
-            }
-            .help("排序方式：\(sortMode.label)")
+            TodoTaskViewMenu(options: viewScope.binding($viewOptions), planned: filter == .planned)
 
             if container.authSnapshot.status == .authenticated,
                let issue = MacSyncIssue(offline: container.isOffline, state: container.repository.syncState, snapshot: state.snapshot) {
@@ -348,8 +328,8 @@ struct MacTodoTaskListView: View {
                     activeTaskIds: Set(state.activeTasks.map(\.id))
                 )
             }
-            .onAppear {
-                viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
+            .onChange(of: viewScope, initial: true) { _, scope in
+                viewOptions = scope.load()
             }
             .onChange(of: filter) { _, _ in
                 tagFilter = .all
@@ -357,7 +337,6 @@ struct MacTodoTaskListView: View {
                 groupQuickAddTitle = ""
                 exitMultiSelect()
                 isAddExistingSheetPresented = false
-                viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
             }
             .onChange(of: state.snapshot.activeUid) { _, _ in
                 tagFilter = .all

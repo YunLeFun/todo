@@ -2134,6 +2134,7 @@ final class TodoRepository {
                 }
             case .task:
                 if let cached = parsedTaskCache[record.id],
+                   cached.item.lastActivityAt == record.lastActivityAt,
                    cached.version == record.version,
                    cached.createdAt == record.createdAt,
                    cached.updatedAt == record.updatedAt,
@@ -2219,7 +2220,7 @@ final class TodoRepository {
         else {
             return nil
         }
-        return TodoTaskItem(id: record.id, version: record.version, value: parsed, createdAt: record.createdAt, updatedAt: record.updatedAt)
+        return TodoTaskItem(id: record.id, version: record.version, value: parsed, createdAt: record.createdAt, updatedAt: record.updatedAt, lastActivityAt: record.lastActivityAt)
     }
 
     nonisolated static func deterministicMigrationId(namespace: String, sourceId: String) -> String {

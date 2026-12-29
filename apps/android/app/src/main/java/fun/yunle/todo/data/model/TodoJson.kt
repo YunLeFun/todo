@@ -2,6 +2,7 @@ package `fun`.yunle.todo.data.model
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigDecimal
 import java.time.Instant
 
 /**
@@ -506,6 +507,68 @@ object TodoJson {
         return normalized.trim()
     }
 
+    internal fun jsonValuesEqual(a: Any?, b: Any?): Boolean {
+        val aNull = a == null || a == JSONObject.NULL
+        val bNull = b == null || b == JSONObject.NULL
+        if (aNull || bNull) return aNull && bNull
+        return when {
+            a is JSONObject && b is JSONObject -> {
+                if (a.length() != b.length()) return false
+                val keys = a.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    if (!b.has(key) || !jsonValuesEqual(a.opt(key), b.opt(key))) {
+                        return false
+                    }
+                }
+                true
+            }
+            a is JSONArray && b is JSONArray -> {
+                if (a.length() != b.length()) return false
+                for (i in 0 until a.length()) {
+                    if (!jsonValuesEqual(a.opt(i), b.opt(i))) return false
+                }
+                true
+            }
+            a is Number && b is Number -> runCatching {
+                BigDecimal(a.toString()).compareTo(BigDecimal(b.toString())) == 0
+            }.getOrElse { a == b }
+            else -> a == b
+        }
+    }
+
+    internal fun laterTimestamp(first: String, second: String): String {
+        val a = CompletedCleanupTimestampHelper.parseEpochMillis(first) ?: return second
+        val b = CompletedCleanupTimestampHelper.parseEpochMillis(second) ?: return first
+        return if (a > b) first else second
+    }
+
+    // Project just content fields. A change to tags, list or dates must not
+    // bump the activity time when an offline edit is written to SQLite.
+    private fun activityFields(raw: String): JSONArray {
+        val task = JSONObject(raw)
+        val body = task.optJSONObject("body")
+        return JSONArray()
+            .put(task.opt("title"))
+            .put(task.opt("status"))
+            .put(task.opt("importance") as? String ?: "normal")
+            .put(body?.opt("contentType") as? String ?: "text")
+            .put(body?.opt("content") as? String ?: task.opt("body") as? String ?: "")
+            .put(task.optJSONArray("checklistItems") ?: JSONArray())
+            .put(task.optJSONArray("linkedResources") ?: JSONArray())
+            .put(task.optJSONArray("attachments") ?: JSONArray())
+    }
+
+    fun nextActivityAt(previous: TodoRecord?, valueJson: String?, now: String): String? {
+        if (previous?.kind != TodoRecordKind.TASK || previous.valueJson == null || valueJson == null) return null
+        val unchanged = try {
+            jsonValuesEqual(activityFields(previous.valueJson), activityFields(valueJson))
+        } catch (_: org.json.JSONException) {
+            false
+        }
+        return if (unchanged) previous.lastActivityAt ?: previous.updatedAt else now
+    }
+
     fun parseRecord(obj: JSONObject): TodoRecord {
         val valueRaw = obj.opt("value")
         val valueJson = when {
@@ -524,6 +587,7 @@ object TodoJson {
             valueJson = valueJson,
             createdAt = createdAt,
             updatedAt = obj.getString("updatedAt"),
+            lastActivityAt = obj.opt("lastActivityAt") as? String,
             deletedAt = deletedAt,
         )
     }
@@ -553,6 +617,7 @@ object TodoJson {
         put("value", valueObj ?: JSONObject.NULL)
         put("createdAt", record.createdAt ?: JSONObject.NULL)
         put("updatedAt", record.updatedAt)
+        record.lastActivityAt?.let { put("lastActivityAt", it) }
         put("deletedAt", record.deletedAt ?: JSONObject.NULL)
     }
 

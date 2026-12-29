@@ -1,5 +1,6 @@
 package `fun`.yunle.todo.data.model
 
+import `fun`.yunle.todo.data.shared.SharedTaskRecord
 import java.time.LocalDate
 
 enum class TodoSortMode(val key: String, val label: String) {
@@ -7,7 +8,7 @@ enum class TodoSortMode(val key: String, val label: String) {
     MANUAL("manual", "自定义排序"),
     DUE_DATE("due", "按截止日期"),
     IMPORTANCE("importance", "按重要性"),
-    UPDATED("updated", "按最近更新"),
+    UPDATED("updated", "最近更新"),
     CREATED("created", "按创建时间"),
     ;
 
@@ -28,6 +29,7 @@ internal fun sortActiveTasks(
     sortMode: TodoSortMode,
     today: LocalDate,
     myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
+    ignoreOrganizing: Boolean = false,
 ): List<TodoTaskItem> = when (sortMode) {
     TodoSortMode.DEFAULT -> tasks.sortedWith(
         compareByDescending<TodoTaskItem> { it.value.matchesMyDayMode(myDayDisplayMode, today) }
@@ -56,11 +58,41 @@ internal fun sortActiveTasks(
             .thenBy { it.id },
     )
     TodoSortMode.UPDATED -> tasks.sortedWith(
-        compareByDescending<TodoTaskItem> { updatedEpochDescKey(it) }
+        compareByDescending<TodoTaskItem> {
+            if (ignoreOrganizing) activityMillis(it.lastActivityAt, it.updatedAt) else updatedEpochDescKey(it)
+        }
             .thenBy { it.id },
     )
     TodoSortMode.CREATED -> tasks.sortedWith(
         compareByDescending<TodoTaskItem> { createdEpochDescKey(it) }
             .thenBy { it.id },
+    )
+}
+
+private fun activityMillis(activity: String?, updated: String): Long =
+    activity?.let { CompletedCleanupTimestampHelper.parseEpochMillis(it) }
+        ?: CompletedCleanupTimestampHelper.parseEpochMillis(updated) ?: 0L
+
+internal fun sortSharedTasks(
+    tasks: List<SharedTaskRecord>,
+    sort: TodoSortMode,
+    ignoreOrganizing: Boolean,
+): List<SharedTaskRecord> {
+    val byTime = compareByDescending<SharedTaskRecord> {
+        val time = when {
+            sort == TodoSortMode.UPDATED && ignoreOrganizing -> it.lastActivityAt
+            sort == TodoSortMode.CREATED -> it.createdAt
+            else -> null
+        }
+        activityMillis(time, it.updatedAt)
+    }.thenBy { it.id }
+    val byImportance = compareByDescending<SharedTaskRecord> { it.value?.isImportant == true }
+    val byDue = compareBy<SharedTaskRecord> { it.value?.dueDateKey ?: "9999-99-99" }
+    return tasks.sortedWith(
+        when (sort) {
+            TodoSortMode.DUE_DATE -> byDue.then(byImportance).then(byTime)
+            TodoSortMode.IMPORTANCE -> byImportance.then(byDue).then(byTime)
+            else -> byTime
+        },
     )
 }

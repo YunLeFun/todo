@@ -173,6 +173,7 @@ public sealed record SharedTaskRecord
     public string? CompletedAt { get; init; }
     public string CreatedAt { get; init; } = "";
     public string UpdatedAt { get; init; } = "";
+    public string? LastActivityAt { get; init; }
     public string? DeletedAt { get; init; }
 
     [JsonIgnore]

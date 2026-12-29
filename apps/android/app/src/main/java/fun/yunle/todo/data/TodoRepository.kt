@@ -2142,6 +2142,7 @@ class TodoRepository(
                 id = id,
                 version = version,
                 value = TodoJson.parseTaskValue(raw),
+                lastActivityAt = lastActivityAt,
                 createdAt = createdAt,
                 updatedAt = updatedAt,
             )

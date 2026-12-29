@@ -597,8 +597,21 @@ export function groupTasksByTag<T>(
   const buckets = Array.from(bucketsByKey.values())
 
   const pinnedBuckets = buckets.filter(bucket => bucket.isPinned)
+  // Group position should not depend on the newest task in that group.
+  const colorRank = (key: string) => Object.hasOwn(PRESET_COLOR_ALIASES, key)
+    ? PRESET_COLOR_ALIASES[key]!
+    : Number.MAX_SAFE_INTEGER
   const unpinnedBuckets = buckets
     .filter(bucket => !bucket.isPinned && bucket.items.length > 0)
+    .sort((a, b) => {
+      const left = tagLookupKey(a.label)
+      const right = tagLookupKey(b.label)
+      return colorRank(left) - colorRank(right) || (left < right
+        ? -1
+        : left > right
+          ? 1
+          : 0)
+    })
 
   const result: TagGroupBucket<T>[] = []
   if (filter.kind === 'all' && !hasSearch) {

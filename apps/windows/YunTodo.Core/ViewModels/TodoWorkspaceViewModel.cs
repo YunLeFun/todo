@@ -52,18 +52,72 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     private readonly Func<DateOnly> _todayProvider;
 
     private TodoSmartFilter _currentFilter = TodoSmartFilter.MyDay;
-    private TodoSortMode _sortMode = TodoSortMode.Default;
+    private readonly Dictionary<string, TodoTaskSortOptions> _sortByKey = new(StringComparer.OrdinalIgnoreCase);
     private MyDayDisplayMode _myDayDisplayMode = MyDayDisplayMode.IncludeOverdue;
+
+    public string ViewPreferenceKey(string route) => $"{ActivePartition.PartitionToken}:{route}";
+
+    public TodoTaskSortOptions GetSortOptions(string? sharedListId = null)
+    {
+        var route = sharedListId is null ? CurrentViewModeStorageKey : $"shared:{sharedListId}";
+        if (_sortByKey.TryGetValue(ViewPreferenceKey(route), out var saved)
+            && (sharedListId is null || saved.Mode is not (TodoSortMode.Manual or TodoSortMode.Default)))
+            return saved;
+        return new TodoTaskSortOptions(sharedListId is null ? TodoSortMode.Default : TodoSortMode.Updated);
+    }
 
     public TodoSortMode SortMode
     {
-        get => _sortMode;
-        set
+        get => GetSortOptions().Mode;
+        set => SetSortOptions(GetSortOptions() with { Mode = value });
+    }
+
+    public bool IgnoreOrganizing
+    {
+        get => GetSortOptions().IgnoreOrganizing;
+        set => SetSortOptions(GetSortOptions() with { IgnoreOrganizing = value });
+    }
+
+    public void SetSortOptions(TodoTaskSortOptions options, string? sharedListId = null)
+    {
+        var previous = GetSortOptions(sharedListId);
+        if (previous == options)
+            return;
+        var route = sharedListId is null ? CurrentViewModeStorageKey : $"shared:{sharedListId}";
+        _sortByKey[ViewPreferenceKey(route)] = options;
+        if (sharedListId is null && _viewModeByKey.Remove(route, out var legacy))
+            _viewModeByKey.TryAdd(ViewPreferenceKey(route), legacy);
+        if (sharedListId is null)
         {
-            if (SetProperty(ref _sortMode, value))
-                ApplyCurrentFilter();
+            NotifySortChanges(previous);
+            ApplyCurrentFilter();
         }
     }
+
+    private void NotifySortChanges(TodoTaskSortOptions previous)
+    {
+        var current = GetSortOptions();
+        if (previous.Mode != current.Mode)
+            OnPropertyChanged(nameof(SortMode));
+        if (previous.IgnoreOrganizing != current.IgnoreOrganizing)
+            OnPropertyChanged(nameof(IgnoreOrganizing));
+    }
+
+    public void LoadSortOptions(IReadOnlyDictionary<string, TodoTaskSortOptions>? saved)
+    {
+        if (saved is null)
+            return;
+        var previous = GetSortOptions();
+        foreach (var (key, options) in saved)
+            if (options is not null && Enum.IsDefined(options.Mode))
+                _sortByKey[key] = options;
+        NotifySortChanges(previous);
+        ApplyCurrentFilter();
+    }
+
+    public IReadOnlyDictionary<string, TodoTaskSortOptions> ExportSortOptions() =>
+        new Dictionary<string, TodoTaskSortOptions>(_sortByKey, StringComparer.OrdinalIgnoreCase);
+
     private string? _selectedListId;
     private string? _selectedTagFilter;
     private string _searchQuery = "";
@@ -153,7 +207,9 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     };
 
     public TodoTaskViewMode CurrentViewMode =>
-        _viewModeByKey.TryGetValue(CurrentViewModeStorageKey, out var mode) ? mode : TodoTaskViewMode.Flat;
+        _viewModeByKey.TryGetValue(ViewPreferenceKey(CurrentViewModeStorageKey), out var mode)
+            ? mode
+            : _viewModeByKey.GetValueOrDefault(CurrentViewModeStorageKey, TodoTaskViewMode.Flat);
 
     public void LoadViewModes(IReadOnlyDictionary<string, string>? saved)
     {
@@ -172,7 +228,8 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     public void SetViewMode(TodoTaskViewMode mode)
     {
-        _viewModeByKey[CurrentViewModeStorageKey] = mode;
+        _viewModeByKey.Remove(CurrentViewModeStorageKey);
+        _viewModeByKey[ViewPreferenceKey(CurrentViewModeStorageKey)] = mode;
         OnPropertyChanged(nameof(CurrentViewMode));
     }
 
@@ -483,7 +540,12 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             ? TodoPartitionKey.Guest()
             : new TodoPartitionKey(deployment.DeploymentKey, authSnapshot.Subject);
 
+        var previousSort = GetSortOptions();
+        var previousGroup = CurrentViewMode;
         await _repository.SwitchPartitionAsync(targetPartition, cancellationToken);
+        NotifySortChanges(previousSort);
+        if (CurrentViewMode != previousGroup)
+            OnPropertyChanged(nameof(CurrentViewMode));
         _publishedPartitionGeneration = -1;
         _publishedSnapshotSequence = 0;
         SelectedTask = null;
@@ -601,6 +663,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             return;
 
         var prevViewMode = CurrentViewMode;
+        var prevSort = GetSortOptions();
         var hadInViewTagFilter = !_inViewTagFilter.IsAll;
 
         CurrentFilter = filter;
@@ -609,6 +672,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         _inViewTagFilter = TodoTagFilter.All;
         if (hadInViewTagFilter)
             OnPropertyChanged(nameof(InViewTagFilter));
+        NotifySortChanges(prevSort);
         if (CurrentViewMode != prevViewMode)
             OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
@@ -617,6 +681,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public void SelectCustomList(string listId)
     {
         var prevViewMode = CurrentViewMode;
+        var prevSort = GetSortOptions();
         var hadInViewTagFilter = !_inViewTagFilter.IsAll;
 
         CurrentFilter = TodoSmartFilter.CustomList;
@@ -625,6 +690,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         _inViewTagFilter = TodoTagFilter.All;
         if (hadInViewTagFilter)
             OnPropertyChanged(nameof(InViewTagFilter));
+        NotifySortChanges(prevSort);
         if (CurrentViewMode != prevViewMode)
             OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
@@ -636,6 +702,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             return;
 
         var prevViewMode = CurrentViewMode;
+        var prevSort = GetSortOptions();
         var hadInViewTagFilter = !_inViewTagFilter.IsAll;
 
         CurrentFilter = TodoSmartFilter.Tag;
@@ -644,6 +711,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         _inViewTagFilter = TodoTagFilter.All;
         if (hadInViewTagFilter)
             OnPropertyChanged(nameof(InViewTagFilter));
+        NotifySortChanges(prevSort);
         if (CurrentViewMode != prevViewMode)
             OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
@@ -1716,10 +1784,11 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
         var filteredList = filtered.ToList();
         var activeSource = filteredList.Where(t => !t.IsCompleted);
-        IEnumerable<TodoTaskItem> sortedActive = _sortMode switch
+        var sort = GetSortOptions();
+        IEnumerable<TodoTaskItem> sortedActive = sort.Mode switch
         {
             TodoSortMode.Updated => activeSource
-                .OrderByDescending(UpdatedEpochMs)
+                .OrderByDescending(t => sort.UpdatedKey(t.UpdatedAt, t.LastActivityAt))
                 .ThenBy(t => t.Id, StringComparer.Ordinal),
             TodoSortMode.Created => activeSource
                 .OrderByDescending(CreatedEpochMs)

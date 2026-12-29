@@ -242,6 +242,11 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
             tagFilter: TodoTagFilter.All);
 
         Assert.Equal(["前端", "QA", "后端", "设计", TodoTagHelper.UncategorizedLabel], groupsAll.Select(g => g.Label).ToArray());
+        var colors = TodoTagHelper.GroupTasksByTag(
+            new[] { "蓝色类别", "Work", "红色类别", "iOS", "红色类别" }.Select((tag, i) => (tag, i)).ToList(),
+            item => [item.tag], groupTags: ["iOS"]);
+        Assert.Equal(["iOS", "红色类别", "蓝色类别", "Work"], colors.Select(g => g.Label).ToArray());
+        Assert.Equal([2, 4], colors[1].Items.Select(item => item.i).ToArray());
         Assert.True(groupsAll[1].IsPinned);
         Assert.Empty(groupsAll[1].Items); // Pinned empty group still appears for All filter with no search.
         Assert.Equal(["1"], groupsAll[0].Items.Select(i => i.Id).ToArray()); // Task 1 placed only under first matching pinned tag ("前端"), not duplicated under "后端".

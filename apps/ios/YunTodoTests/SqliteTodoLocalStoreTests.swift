@@ -9,6 +9,64 @@ nonisolated final class SqliteTodoLocalStoreTests: XCTestCase {
             .appendingPathComponent("yunle-todo-test-\(UUID().uuidString.lowercased()).sqlite")
     }
 
+    func testActivitySurvivesOfflineOrganizationAndSqliteRoundTrip() throws {
+        let url = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = try SqliteTodoLocalStore(databaseURL: url)
+        let old = "2022-11-22T06:00:00Z"
+        let moved = "2025-02-01T06:00:00Z"
+        let edited = "2025-03-01T06:00:00Z"
+        let prior = TodoRecord(id: "old", kind: .task, version: 1,
+                               valueJson: #"{"title":"旧任务","status":"notStarted","checklistItems":[{"displayName":"确认","isChecked":false}]}"#,
+                               updatedAt: old)
+        try store.putRecords(uid: "a", records: [prior])
+        let organized = #"{"status":"notStarted","title":"旧任务","tags":["蓝色"],"importance":"normal","checklistItems":[{"isChecked":false,"displayName":"确认"}]}"#
+        let result = try store.mutateRecordAndEnqueue(uid: "a", id: prior.id, kind: .task, localOnly: true,
+                                                     createdAt: 1, nowIso: moved, mutationIdOverride: nil) { _ in
+            .apply(valueJson: organized)
+        }
+        XCTAssertEqual(result?.updatedAt, moved)
+        XCTAssertEqual(result?.lastActivityAt, old)
+        let reopened = try SqliteTodoLocalStore(databaseURL: url)
+        let stored = try XCTUnwrap(reopened.listRecords(uid: "a").first)
+        XCTAssertEqual(stored.lastActivityAt, old)
+        XCTAssertEqual(TodoJson.parseRecord(from: TodoJson.recordToJsonObject(stored))?.lastActivityAt, old)
+        let updated = try reopened.mutateRecordAndEnqueue(uid: "a", id: prior.id, kind: .task, localOnly: false,
+                                                         createdAt: 2, nowIso: edited, mutationIdOverride: nil) { _ in
+            .apply(valueJson: organized.replacingOccurrences(of: "false", with: "true"))
+        }
+        XCTAssertEqual(updated?.lastActivityAt, edited)
+
+        let value = try XCTUnwrap(TodoJson.parseTaskValue(organized))
+        let tasks = [TodoTaskItem(id: "old", version: 1, value: value, updatedAt: moved, lastActivityAt: old),
+                     TodoTaskItem(id: "recent", version: 1, value: value, updatedAt: "2024-01-01T00:00:00Z")]
+        XCTAssertEqual(TodoJson.laterTimestamp("2025-02-01T06:00:00.500Z", moved), "2025-02-01T06:00:00.500Z")
+        var invalid = tasks
+        invalid[0].lastActivityAt = "invalid"
+        XCTAssertEqual(TodoSortMode.updated.sortTasks(invalid, ignoreOrganizing: true).first?.id, "old")
+        XCTAssertEqual(TodoSortMode.updated.sortTasks(tasks).first?.id, "old")
+        XCTAssertEqual(TodoSortMode.updated.sortTasks(tasks, ignoreOrganizing: true).first?.id, "recent")
+        XCTAssertEqual(TodoSortMode.created.sortTasks(tasks, ignoreOrganizing: true).first?.id, "old")
+    }
+
+    @MainActor
+    func testViewPreferencesAreLocalToAccountAndList() throws {
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let scope = TodoTaskViewScope(uid: "a", route: "personal:all")
+        TodoTagHelper.setViewMode(.byTag, forKey: scope.route, defaults: defaults)
+        XCTAssertEqual(scope.load(defaults: defaults).group, .byTag)
+        XCTAssertFalse(scope.load(defaults: defaults).ignoreOrganizing)
+        let pref = TodoTaskViewPreferences(group: .byTag, sort: .updated, ignoreOrganizing: true)
+        scope.save(pref, defaults: defaults)
+        XCTAssertEqual(scope.load(defaults: defaults), pref)
+        let other = TodoTaskViewScope(uid: "b", route: scope.route).load(defaults: defaults)
+        XCTAssertFalse(other.ignoreOrganizing)
+        XCTAssertEqual(other.group, .flat)
+        XCTAssertFalse(TodoTaskViewScope(uid: "a", route: "shared:all").load(defaults: defaults).ignoreOrganizing)
+    }
+
     func testPersistsRecordsAcrossTwoConnectionsAndIsolatesPartitionsByUid() throws {
         let dbURL = makeTempDBURL()
         defer { try? FileManager.default.removeItem(at: dbURL) }

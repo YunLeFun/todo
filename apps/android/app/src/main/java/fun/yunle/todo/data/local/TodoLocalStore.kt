@@ -16,7 +16,6 @@ import `fun`.yunle.todo.data.model.TodoReminderEntry
 import `fun`.yunle.todo.data.model.TodoStatus
 import org.json.JSONArray
 import org.json.JSONObject
-import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
@@ -233,36 +232,6 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                 return obj.toString()
             }
 
-            fun jsonValuesEqual(a: Any?, b: Any?): Boolean {
-                val aNull = a == null || a == JSONObject.NULL
-                val bNull = b == null || b == JSONObject.NULL
-                if (aNull || bNull) return aNull && bNull
-                return when {
-                    a is JSONObject && b is JSONObject -> {
-                        if (a.length() != b.length()) return false
-                        val keys = a.keys()
-                        while (keys.hasNext()) {
-                            val key = keys.next()
-                            if (!b.has(key) || !jsonValuesEqual(a.opt(key), b.opt(key))) {
-                                return false
-                            }
-                        }
-                        true
-                    }
-                    a is JSONArray && b is JSONArray -> {
-                        if (a.length() != b.length()) return false
-                        for (i in 0 until a.length()) {
-                            if (!jsonValuesEqual(a.opt(i), b.opt(i))) return false
-                        }
-                        true
-                    }
-                    a is Number && b is Number -> runCatching {
-                        BigDecimal(a.toString()).compareTo(BigDecimal(b.toString())) == 0
-                    }.getOrElse { a == b }
-                    else -> a == b
-                }
-            }
-
             fun parseObjectWithoutAttachments(rawJson: String): JSONObject? {
                 val parsed = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
                 parsed.remove("attachments")
@@ -283,7 +252,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                         mut.attempts == 0 &&
                         mut.valueJson != null &&
                         baseObj != null &&
-                        jsonValuesEqual(baseObj, serverObjWithoutAttachments)
+                        TodoJson.jsonValuesEqual(baseObj, serverObjWithoutAttachments)
                 }
 
             if (canSafelyRebase) {
@@ -333,7 +302,11 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                         version = if (canSafelyRebase) maxOf(existing.version, serverRecord.version) else existing.version,
                         valueJson = nextValueJson,
                         createdAt = existing.createdAt ?: serverRecord.createdAt,
-                        updatedAt = maxOf(existing.updatedAt, serverRecord.updatedAt),
+                        updatedAt = TodoJson.laterTimestamp(existing.updatedAt, serverRecord.updatedAt),
+                        lastActivityAt = TodoJson.laterTimestamp(
+                            existing.lastActivityAt ?: existing.updatedAt,
+                            serverRecord.lastActivityAt ?: serverRecord.updatedAt,
+                        ),
                     ),
                 )
             } else if (canSafelyRebase) {
@@ -447,6 +420,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                 createdAt = if (persisted == null) nowIso else persisted.createdAt,
                 updatedAt = nowIso,
                 deletedAt = if (draft.valueJson == null) nowIso else null,
+                lastActivityAt = TodoJson.nextActivityAt(persisted, draft.valueJson, nowIso),
             )
             upsertRecord(db, uid, optimisticRecord)
             db.setTransactionSuccessful()
@@ -513,6 +487,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                 createdAt = persisted?.createdAt,
                 updatedAt = nowIso,
                 deletedAt = if (draft.valueJson == null) nowIso else null,
+                lastActivityAt = TodoJson.nextActivityAt(persisted, draft.valueJson, nowIso),
             )
             upsertRecord(db, uid, updatedParent)
 
@@ -757,6 +732,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                             version = if (localOnly) taskEffectiveVersion + 1 else taskEffectiveVersion,
                             valueJson = updatedTaskJson,
                             createdAt = task.createdAt,
+                            lastActivityAt = task.lastActivityAt ?: task.updatedAt,
                             updatedAt = nowIso,
                             deletedAt = null,
                         ),
@@ -1150,6 +1126,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             if (record.valueJson != null) put("value_json", record.valueJson) else putNull("value_json")
             if (record.createdAt != null) put("created_at", record.createdAt) else putNull("created_at")
             put("updated_at", record.updatedAt)
+            put("last_activity_at", record.lastActivityAt)
             if (record.deletedAt != null) put("deleted_at", record.deletedAt) else putNull("deleted_at")
         }
         db.insertWithOnConflict(TABLE_RECORDS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
@@ -1163,6 +1140,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         createdAt = if (isNull(4)) null else getString(4),
         updatedAt = getString(5),
         deletedAt = if (isNull(6)) null else getString(6),
+        lastActivityAt = if (isNull(7)) null else getString(7),
     )
 
     private fun Cursor.toQueuedMutation(): QueuedMutation = QueuedMutation(
@@ -1186,7 +1164,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         private const val TABLE_META = "partition_meta"
         private const val TABLE_LIST_GROUP_PREFS = "list_group_prefs"
 
-        private val RECORD_COLUMNS = arrayOf("id", "kind", "version", "value_json", "created_at", "updated_at", "deleted_at")
+        private val RECORD_COLUMNS = arrayOf("id", "kind", "version", "value_json", "created_at", "updated_at", "deleted_at", "last_activity_at")
         private val MUTATION_COLUMNS = arrayOf(
             "uid",
             "mutation_id",

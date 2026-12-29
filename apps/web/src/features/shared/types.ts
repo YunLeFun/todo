@@ -83,6 +83,7 @@ export interface SharedTaskRecord {
   completedAt: string | null
   createdAt: string
   updatedAt: string
+  lastActivityAt?: string
   deletedAt: string | null
 }
 

@@ -128,6 +128,23 @@ nonisolated struct TodoOverviewCounts {
     }
 }
 
+nonisolated protocol TodoSortableTask {
+    var id: String { get }
+    var taskImportant: Bool { get }
+    var taskDue: String? { get }
+    var taskOrder: Double? { get }
+    var sortCreatedAt: String? { get }
+    var updatedAt: String { get }
+    var lastActivityAt: String? { get }
+}
+
+nonisolated extension TodoTaskItem: TodoSortableTask {
+    var taskImportant: Bool { value.isImportant }
+    var taskDue: String? { value.dueDateKey }
+    var taskOrder: Double? { value.sortOrder }
+    var sortCreatedAt: String? { createdAt }
+}
+
 nonisolated extension TodoSortMode {
     private struct SortKey {
         let index: Int
@@ -137,7 +154,7 @@ nonisolated extension TodoSortMode {
         let timestamp: Int64
     }
 
-    private static func timestampMillis(_ raw: String) -> Int64 {
+    private static func timestampMillis(_ raw: String) -> Int64? {
         // Wire values are UTC with seconds or milliseconds. Check yyyy-MM-ddTHH:mm:ss
         // because ISO8601FormatStyle can silently roll invalid times into the next day.
         let length = raw.utf8.count
@@ -147,23 +164,28 @@ nonisolated extension TodoSortMode {
             return TodoDateUtils.currentEpochMillis(from: date)
         }
         // Preserve legacy validation and sub-millisecond truncation for imports.
-        guard let date = CompletedCleanupTimestampHelper.parseIsoTimestamp(raw) else { return 0 }
+        guard let date = CompletedCleanupTimestampHelper.parseIsoTimestamp(raw) else { return nil }
         return TodoDateUtils.currentEpochMillis(from: date)
     }
 
-    func sortTasks(_ tasks: [TodoTaskItem]) -> [TodoTaskItem] {
+    func sortTasks<T: TodoSortableTask>(_ tasks: [T], ignoreOrganizing: Bool = false) -> [T] {
         guard tasks.count > 1 else { return tasks }
         let needsDue = self == .default || self == .dueDate
         // Parse each key just once and sort indices instead of moving full task payloads.
         var keys = tasks.indices.map { index in
             let task = tasks[index]
-            let timestamp = self == .created ? (task.createdAt ?? task.updatedAt) : task.updatedAt
+            let preferred: String?
+            switch self {
+            case .created: preferred = task.sortCreatedAt
+            case .updated where ignoreOrganizing: preferred = task.lastActivityAt
+            default: preferred = nil
+            }
             return SortKey(
                 index: index,
-                important: task.value.isImportant,
-                due: needsDue ? (task.value.dueDateKey ?? "9999-99-99") : "",
-                order: task.value.sortOrder.flatMap { $0.isFinite ? $0 : nil } ?? .infinity,
-                timestamp: Self.timestampMillis(timestamp)
+                important: task.taskImportant,
+                due: needsDue ? (task.taskDue ?? "9999-99-99") : "",
+                order: task.taskOrder.flatMap { $0.isFinite ? $0 : nil } ?? .infinity,
+                timestamp: preferred.flatMap(Self.timestampMillis) ?? Self.timestampMillis(task.updatedAt) ?? 0
             )
         }
         keys.sort { lhs, rhs in

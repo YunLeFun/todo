@@ -530,6 +530,9 @@ public sealed record SyncRecord
     [JsonPropertyName("updatedAt")]
     public required string UpdatedAt { get; init; }
 
+    [JsonPropertyName("lastActivityAt")]
+    public string? LastActivityAt { get; init; }
+
     [JsonPropertyName("deletedAt")]
     public string? DeletedAt { get; init; }
 }
@@ -840,6 +843,56 @@ public sealed class SmartAddImageCoordinator
 
 public static class TodoJson
 {
+    // Match server semantics while offline. DeepEquals respects array order
+    // but ignores object key order across different platform encoders.
+    internal static bool HasSameActivity(string previousJson, string nextJson)
+    {
+        try
+        {
+            using var previous = JsonDocument.Parse(previousJson);
+            using var next = JsonDocument.Parse(nextJson);
+            return HasSameActivity(previous.RootElement, next.RootElement);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool HasSameActivity(JsonElement a, JsonElement b)
+    {
+
+        static JsonElement Field(JsonElement item, string name) =>
+            item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) ? value : default;
+
+        static string Text(JsonElement item, string key, string fallback = "") =>
+            Field(item, key) is { ValueKind: JsonValueKind.String } value ? value.GetString()! : fallback;
+
+        static (string, string) Body(JsonElement item)
+        {
+            var body = Field(item, "body");
+            return (Text(body, "contentType", "text"),
+                body.ValueKind == JsonValueKind.String ? body.GetString()! : Text(body, "content"));
+        }
+
+        static bool SameItems(JsonElement left, JsonElement right, string key)
+        {
+            var x = Field(left, key);
+            var y = Field(right, key);
+            static bool Empty(JsonElement items) => items.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null
+                || (items.ValueKind == JsonValueKind.Array && items.GetArrayLength() == 0);
+            return Empty(x) ? Empty(y) : !Empty(y) && JsonElement.DeepEquals(x, y);
+        }
+
+        return Text(a, "title") == Text(b, "title")
+            && Text(a, "status") == Text(b, "status")
+            && Text(a, "importance", "normal") == Text(b, "importance", "normal")
+            && Body(a) == Body(b)
+            && SameItems(a, b, "checklistItems")
+            && SameItems(a, b, "linkedResources")
+            && SameItems(a, b, "attachments");
+    }
+
     public static readonly JsonSerializerOptions SerializerOptions = new()
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
@@ -1247,7 +1300,7 @@ public static class TodoTagHelper
     {
         var pinned = NormalizeGroupTags(groupTags);
         var pinnedKeys = new List<string>();
-        var bucketOrder = new List<string>();
+        var unpinnedKeys = new List<string>();
         var bucketMap = new Dictionary<string, List<T>>(StringComparer.OrdinalIgnoreCase);
         var bucketMeta = new Dictionary<string, (string Label, bool IsPinned)>(StringComparer.OrdinalIgnoreCase);
 
@@ -1257,7 +1310,6 @@ public static class TodoTagHelper
             if (string.IsNullOrEmpty(key) || bucketMap.ContainsKey(key))
                 continue;
             pinnedKeys.Add(key);
-            bucketOrder.Add(key);
             bucketMap[key] = [];
             bucketMeta[key] = (tag, true);
         }
@@ -1283,7 +1335,7 @@ public static class TodoTagHelper
             {
                 list = [];
                 bucketMap[firstKey] = list;
-                bucketOrder.Add(firstKey);
+                unpinnedKeys.Add(firstKey);
                 bucketMeta[firstKey] = (firstTag, false);
             }
             list.Add(item);
@@ -1294,6 +1346,9 @@ public static class TodoTagHelper
         var filterKey = filter.SelectedTagString is { } ft ? TagKey(ft) : null;
         var result = new List<TagGroupBucket<T>>();
 
+        var bucketOrder = pinnedKeys.Concat(unpinnedKeys
+            .OrderBy(k => PresetColorAliases.GetValueOrDefault(k, int.MaxValue))
+            .ThenBy(k => k, StringComparer.Ordinal));
         foreach (var key in bucketOrder)
         {
             var bucketItems = bucketMap[key];

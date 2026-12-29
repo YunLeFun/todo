@@ -29,6 +29,7 @@ import {
 } from '@/features/sync'
 import { useTodoStore } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
+import TaskViewMenu from '../todos/TaskViewMenu.vue'
 import MemberAvatar from './MemberAvatar.vue'
 import SharedTaskItem from './SharedTaskItem.vue'
 import { useSharedListsStore } from './store'
@@ -418,12 +419,6 @@ function toggleUncategorizedFilter() {
     : { kind: 'uncategorized' }
 }
 
-function toggleSharedViewMode() {
-  sharedStore.setCurrentViewMode(sharedStore.currentViewMode === 'byTag'
-    ? 'flat'
-    : 'byTag')
-}
-
 function openGroupQuickAdd(groupId: string) {
   if (activeGroupQuickAddId.value === groupId) {
     activeGroupQuickAddId.value = null
@@ -791,19 +786,13 @@ async function confirmDeleteTask() {
             </span>
           </div>
 
-          <button
-            type="button"
-            data-testid="toggle-shared-view-mode-button"
-            :title="sharedStore.currentViewMode === 'byTag' ? '切换为平铺视图' : '切换为按标签分组'"
-            class="text-xs px-2.5 border rounded-ylf-sm inline-flex gap-1.5 h-8 cursor-pointer transition items-center"
-            :class="sharedStore.currentViewMode === 'byTag'
-              ? 'border-brand/40 bg-brand-soft text-brand font-medium'
-              : 'border-border bg-surface text-fg-muted hover:text-fg hover:bg-bg-soft'"
-            @click="toggleSharedViewMode"
-          >
-            <span :class="sharedStore.currentViewMode === 'byTag' ? 'i-lucide-layers size-3.5' : 'i-lucide-list size-3.5'" />
-            <span class="hidden sm:inline">{{ sharedStore.currentViewMode === 'byTag' ? '按标签分组' : '平铺' }}</span>
-          </button>
+          <TaskViewMenu
+            v-model:sort="sharedStore.sortMode"
+            v-model:ignore-organizing="sharedStore.ignoreOrganizing"
+            shared
+            :group="sharedStore.currentViewMode"
+            @update:group="sharedStore.setCurrentViewMode"
+          />
 
           <button
             type="button"

@@ -4,7 +4,6 @@ struct MacTodoRootView: View {
     @Bindable var container: TodoAppContainer
 
     @State private var activeRoute: WorkspaceRoute
-    @State private var sortMode: TodoSortMode = .default
     @State private var columns: NavigationSplitViewVisibility = .all
     @State private var pendingStartupSharedListId: String?
     @State private var suppressNextRouteSaveKey: String? = nil
@@ -510,7 +509,6 @@ struct MacTodoRootView: View {
                 filter: filter,
                 container: container,
                 selection: $selection,
-                sortMode: $sortMode,
                 searchText: $searchText,
                 onToggleInspector: toggleInspector,
                 quickAddFocusTrigger: quickAddFocusTrigger,

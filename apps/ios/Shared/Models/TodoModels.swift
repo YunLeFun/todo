@@ -805,14 +805,13 @@ nonisolated enum TodoTagHelper {
     ) -> [TodoTagGroupBucket<Item>] {
         let pinned = normalizeGroupTags(groupTags)
         var pinnedKeys: [String] = []
-        var bucketOrder: [String] = []
+        var unpinnedKeys: [String] = []
         var bucketMap: [String: TodoTagGroupBucket<Item>] = [:]
 
         for tag in pinned {
             let key = tagKey(tag)
             guard !key.isEmpty, bucketMap[key] == nil else { continue }
             pinnedKeys.append(key)
-            bucketOrder.append(key)
             bucketMap[key] = TodoTagGroupBucket(
                 id: "tag:\(key)",
                 label: tag,
@@ -842,7 +841,7 @@ nonisolated enum TodoTagHelper {
             let firstTag = cleanTags[0]
             let firstKey = tagKey(firstTag)
             if bucketMap[firstKey] == nil {
-                bucketOrder.append(firstKey)
+                unpinnedKeys.append(firstKey)
                 bucketMap[firstKey] = TodoTagGroupBucket(
                     id: "tag:\(firstKey)",
                     label: firstTag,
@@ -856,6 +855,12 @@ nonisolated enum TodoTagHelper {
         }
 
         let hasSearch = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // Preserve the explicit pinned order, independent of the newest task.
+        let bucketOrder = pinnedKeys + unpinnedKeys.sorted { left, right in
+            let a = presetColorAliases[left] ?? Int.max
+            let b = presetColorAliases[right] ?? Int.max
+            return a == b ? left.utf16.lexicographicallyPrecedes(right.utf16) : a < b
+        }
         var result: [TodoTagGroupBucket<Item>] = []
         if tagFilter == .all && !hasSearch {
             for key in bucketOrder {
@@ -981,6 +986,7 @@ nonisolated struct TodoRecord: Equatable, Hashable, Sendable {
     var createdAt: String? = nil
     var updatedAt: String
     var deletedAt: String?
+    var lastActivityAt: String? = nil
 }
 
 nonisolated struct QueuedMutation: Equatable, Hashable, Sendable {
@@ -1046,6 +1052,7 @@ nonisolated struct TodoTaskItem: Equatable, Hashable, Sendable, Identifiable {
     var value: TodoTaskValue
     var createdAt: String? = nil
     var updatedAt: String
+    var lastActivityAt: String? = nil
 }
 
 nonisolated enum OptionalPatch<T: Sendable>: Sendable {
@@ -1294,7 +1301,7 @@ nonisolated enum TodoSortMode: String, CaseIterable, Sendable {
         case .manual: return "自定义排序"
         case .dueDate: return "按截止日期"
         case .importance: return "按重要性"
-        case .updated: return "按最近更新"
+        case .updated: return "最近更新"
         case .created: return "按创建时间"
         }
     }

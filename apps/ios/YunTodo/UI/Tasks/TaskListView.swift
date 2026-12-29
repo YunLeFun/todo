@@ -9,7 +9,6 @@ struct TaskListView: View {
     let snapshot: TodoUiSnapshot
     let syncState: SyncUiState
     let authSnapshot: AuthSnapshot
-    @Binding var sortMode: TodoSortMode
     let showSidebarTrigger: Bool
     let onOpenOverview: () -> Void
     let onOpenAccountSheet: () -> Void
@@ -33,7 +32,7 @@ struct TaskListView: View {
 
     @State private var showCompleted: Bool = false
     @State private var tagFilter: TodoTagFilter = .all
-    @State private var viewMode: TodoTaskViewMode = .flat
+    @State private var viewOptions = TodoTaskViewPreferences()
     @State private var activeGroupQuickAddId: String? = nil
     @State private var groupQuickAddTitle: String = ""
     @State private var editMode: EditMode = .inactive
@@ -76,15 +75,19 @@ struct TaskListView: View {
 
     private var selectedTag: String? { tagFilter.selectedTagString }
 
-    private var viewModeStorageKey: String {
-        "personal:\(filter.storageKey)"
+    private var viewScope: TodoTaskViewScope {
+        TodoTaskViewScope(uid: snapshot.activeUid, route: "personal:\(filter.storageKey)")
     }
+
+    private var sortMode: TodoSortMode { viewOptions.sort }
+    private var viewMode: TodoTaskViewMode { viewOptions.group }
 
     private func buildViewState() -> TodoTaskListState {
         listCache.state(for: .init(
             snapshot: snapshot,
             filter: filter,
             sortMode: sortMode,
+            ignoreOrganizing: viewOptions.ignoreOrganizing,
             searchText: "",
             tagFilter: tagFilter,
             viewMode: viewMode,
@@ -261,7 +264,7 @@ struct TaskListView: View {
                     .moveDisabled(isMultiSelectMode || sortMode != .manual || !coordinator.lingerStore.isEmpty || tagFilter != .all)
                 }
                 .onMove { offsets, destination in
-                    sortMode = .manual
+                    viewScope.binding($viewOptions).sort.wrappedValue = .manual
                     onMoveTasks?(state.activeTasks, offsets, destination)
                 }
             }
@@ -537,7 +540,9 @@ struct TaskListView: View {
         content
             .onAppear {
                 TodoFeedbackEngine.shared.prepare()
-                viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
+            }
+            .onChange(of: viewScope, initial: true) { _, scope in
+                viewOptions = scope.load()
             }
             .onDisappear {
                 coordinator.clearAll()
@@ -547,7 +552,6 @@ struct TaskListView: View {
                 tagFilter = .all
                 activeGroupQuickAddId = nil
                 groupQuickAddTitle = ""
-                viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
                 editMode = .inactive
                 exitMultiSelect()
                 isAddExistingSheetPresented = false
@@ -563,7 +567,7 @@ struct TaskListView: View {
                 coordinator.clearAll()
                 externalCelebrationTriggers.removeAll()
             }
-            .onChange(of: sortMode) { _, _ in
+            .onChange(of: viewOptions) { _, _ in
                 coordinator.clearAll()
                 externalCelebrationTriggers.removeAll()
             }
@@ -749,24 +753,7 @@ struct TaskListView: View {
                         Divider()
                     }
 
-                    Menu("排序方式", systemImage: "arrow.up.arrow.down") {
-                        Picker("排序方式", selection: $sortMode) {
-                            ForEach(TodoSortMode.allCases, id: \.self) { mode in
-                                Text(mode.label).tag(mode)
-                            }
-                        }
-                    }
-
-                    if filter != .planned {
-                        Button(
-                            viewMode == .byTag ? "切换为平铺视图" : "按标签分组展示",
-                            systemImage: viewMode == .byTag ? "list.bullet" : "rectangle.3.group"
-                        ) {
-                            let next: TodoTaskViewMode = viewMode == .byTag ? .flat : .byTag
-                            viewMode = next
-                            TodoTagHelper.setViewMode(next, forKey: viewModeStorageKey)
-                        }
-                    }
+                    TodoTaskViewMenu(options: viewScope.binding($viewOptions), planned: filter == .planned)
 
                     if state.hasSelectableTasks {
                         Button("多选待办", systemImage: "checklist") {
@@ -779,7 +766,7 @@ struct TaskListView: View {
                     if filter != .planned && state.activeTasks.count > 1 && tagFilter == .all && viewMode == .flat {
                         Button("调整顺序", systemImage: "arrow.up.arrow.down.square") {
                             withAnimation(.snappy) {
-                                sortMode = .manual
+                                viewScope.binding($viewOptions).sort.wrappedValue = .manual
                                 editMode = .active
                             }
                         }

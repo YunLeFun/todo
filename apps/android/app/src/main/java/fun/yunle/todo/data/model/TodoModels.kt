@@ -622,7 +622,7 @@ object TodoTagHelper {
     ): List<TagGroupBucket<T>> {
         val pinned = normalizeGroupTags(groupTags)
         val pinnedKeys = ArrayList<String>()
-        val bucketOrder = ArrayList<String>()
+        val unpinnedKeys = ArrayList<String>()
         val bucketMap = LinkedHashMap<String, MutableList<T>>()
         val bucketMeta = LinkedHashMap<String, Pair<String, Boolean>>()
 
@@ -630,7 +630,6 @@ object TodoTagHelper {
             val key = tagKey(tag)
             if (key.isEmpty() || bucketMap.containsKey(key)) continue
             pinnedKeys.add(key)
-            bucketOrder.add(key)
             bucketMap[key] = ArrayList()
             bucketMeta[key] = tag to true
         }
@@ -652,7 +651,7 @@ object TodoTagHelper {
             val firstTag = cleanTags[0]
             val firstKey = tagKey(firstTag)
             val list = bucketMap.getOrPut(firstKey) {
-                bucketOrder.add(firstKey)
+                unpinnedKeys.add(firstKey)
                 bucketMeta[firstKey] = firstTag to false
                 ArrayList()
             }
@@ -662,6 +661,9 @@ object TodoTagHelper {
         val hasSearch = searchQuery.trim().isNotEmpty()
         val result = ArrayList<TagGroupBucket<T>>()
         val filterKey = tagFilter.selectedTagString?.let { tagKey(it) }
+        val bucketOrder = pinnedKeys + unpinnedKeys.sortedWith(
+            compareBy<String> { PRESET_COLOR_ALIASES[it] ?: Int.MAX_VALUE }.thenBy { it },
+        )
         for (key in bucketOrder) {
             val bucketItems = bucketMap[key] ?: continue
             val (label, isPinned) = bucketMeta[key] ?: continue
@@ -895,6 +897,7 @@ data class TodoRecord(
     val updatedAt: String,
     val deletedAt: String? = null,
     val createdAt: String? = null,
+    val lastActivityAt: String? = null,
 )
 
 data class QueuedMutation(
@@ -960,6 +963,7 @@ data class TodoTaskItem(
     val value: TodoTaskValue,
     val updatedAt: String,
     val createdAt: String? = null,
+    val lastActivityAt: String? = null,
 )
 
 data class TodoAttachmentQuota(

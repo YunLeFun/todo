@@ -15,6 +15,7 @@ import type {
 } from './types'
 import { OAuthTokenError, ReauthRequiredError } from '@/features/auth'
 import { TodoApiError } from './api-client'
+import { optimisticActivity } from './task-activity'
 
 export interface EnqueueMutationBaseInput {
   id: string
@@ -236,6 +237,7 @@ export function createSyncEngine(deps: {
         ? nowIso
         : (persisted?.createdAt ?? null),
       updatedAt: nowIso,
+      ...optimisticActivity(persisted, mutation.value, nowIso),
       deletedAt: mutation.value === null
         ? nowIso
         : null,

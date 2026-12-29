@@ -12,7 +12,7 @@ struct MacSharedListView: View {
     @State private var isSubmittingQuickAdd: Bool = false
     @State private var showCompleted: Bool = true
     @State private var tagFilter: TodoTagFilter = .all
-    @State private var viewMode: TodoTaskViewMode = .flat
+    @State private var viewOptions = TodoTaskViewPreferences(sort: .updated)
     @State private var activeGroupQuickAddId: String? = nil
     @State private var groupQuickAddTitle: String = ""
     @State private var pendingCreateDraft: PendingMacSharedQuickAdd? = nil
@@ -30,9 +30,11 @@ struct MacSharedListView: View {
 
     private var selectedTag: String? { tagFilter.selectedTagString }
 
-    private var viewModeStorageKey: String {
-        "shared:\(listId)"
+    private var viewScope: TodoTaskViewScope {
+        TodoTaskViewScope(uid: store.activeUid ?? TodoConfig.localUid, route: "shared:\(listId)")
     }
+
+    private var viewMode: TodoTaskViewMode { viewOptions.group }
 
     private struct PendingMacSharedQuickAdd: Equatable {
         let listId: String
@@ -83,7 +85,10 @@ struct MacSharedListView: View {
             }
         }()
         let filteredTasksById = Dictionary(filteredTasks.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        let activeTasks = filteredTasks.filter { $0.value?.isCompleted == false && !optimisticCompletedIds.contains($0.id) }
+        let activeTasks = viewOptions.sort.sortTasks(
+            filteredTasks.filter { $0.value?.isCompleted == false && !optimisticCompletedIds.contains($0.id) },
+            ignoreOrganizing: viewOptions.ignoreOrganizing
+        )
         let completedTasks = filteredTasks.filter { $0.value?.isCompleted == true || optimisticCompletedIds.contains($0.id) }
         let displayedActiveTasks = completionCoordinator.lingerStore.displayedActiveItems(
             baseActive: activeTasks,
@@ -457,17 +462,7 @@ struct MacSharedListView: View {
         .navigationSubtitle(snapshot.map { "\($0.members.filter(\.active).count) 位成员 · \(activeTasks.count) 项未完成" } ?? "")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    let next: TodoTaskViewMode = viewMode == .byTag ? .flat : .byTag
-                    viewMode = next
-                    TodoTagHelper.setViewMode(next, forKey: viewModeStorageKey)
-                } label: {
-                    Label(
-                        viewMode == .byTag ? "按标签分组" : "平铺视图",
-                        systemImage: viewMode == .byTag ? "rectangle.3.group.fill" : "rectangle.3.group"
-                    )
-                }
-                .help(viewMode == .byTag ? "当前按标签分组展示，点击切换为平铺视图" : "切换为按标签分组展示")
+                TodoTaskViewMenu(options: viewScope.binding($viewOptions), shared: true)
 
                 if snapshot != nil {
                     Button {
@@ -505,9 +500,11 @@ struct MacSharedListView: View {
                 }
             }
         }
+        .onChange(of: viewScope, initial: true) { _, scope in
+            viewOptions = scope.load()
+        }
         .task(id: listId) {
             tagFilter = .all
-            viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
             activeGroupQuickAddId = nil
             groupQuickAddTitle = ""
             pendingCreateDraft = nil

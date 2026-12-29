@@ -786,6 +786,7 @@ public sealed partial class MainWindow : Window
             or nameof(TodoWorkspaceViewModel.CurrentViewTitle)
             or nameof(TodoWorkspaceViewModel.CurrentViewMode)
             or nameof(TodoWorkspaceViewModel.SortMode)
+            or nameof(TodoWorkspaceViewModel.IgnoreOrganizing)
             or nameof(TodoWorkspaceViewModel.MyDayDisplayMode)
             or nameof(TodoWorkspaceViewModel.InViewTagFilter)
             or nameof(TodoWorkspaceViewModel.UncategorizedCount)
@@ -1015,8 +1016,7 @@ public sealed partial class MainWindow : Window
                     SharedRefreshButton.IsEnabled = !_isSharedListLoading;
                     QuickAddBox.IsEnabled = true;
                     RebuildSharedMembersAvatars();
-                    SortModeButton.Visibility = Visibility.Collapsed;
-                    UpdateViewModeToggleVisual(isByTag);
+                    UpdateTaskViewMenu(isByTag, snapshot.List.Id);
                 }
 
                 if ((scopes & UiRefreshScope.TagFilterStrip) != 0)
@@ -1046,7 +1046,6 @@ public sealed partial class MainWindow : Window
                     QuickAddBox.IsEnabled = false;
                     SharedMembersAvatarPanel.Visibility = Visibility.Collapsed;
                     SortModeButton.Visibility = Visibility.Collapsed;
-                    UpdateViewModeToggleVisual(false);
                 }
 
                 if ((scopes & UiRefreshScope.TagFilterStrip) != 0)
@@ -1088,21 +1087,7 @@ public sealed partial class MainWindow : Window
                     ? Visibility.Visible
                     : Visibility.Collapsed;
                 MyDayStrategyButtonText.Text = MyDayDisplayModeResolver.GetShortLabel(ViewModel.MyDayDisplayMode);
-                SortModeButton.Visibility = Visibility.Visible;
-                SortModeButtonText.Text = ViewModel.SortMode == TodoSortMode.Default
-                    ? "排序"
-                    : GetSortModeLabel(ViewModel.SortMode);
-                foreach (var flyoutItem in SortModeFlyout.Items)
-                {
-                    if (flyoutItem is ToggleMenuFlyoutItem toggleItem
-                        && Enum.TryParse<TodoSortMode>(toggleItem.Tag as string, out var itemMode))
-                    {
-                        toggleItem.IsChecked = itemMode == ViewModel.SortMode;
-                    }
-                }
-                ViewModeToggleButton.Visibility = ViewModel.CurrentFilter == TodoSmartFilter.Planned
-                    ? Visibility.Collapsed
-                    : Visibility.Visible;
+                UpdateTaskViewMenu(isByTag);
                 AddExistingTasksButton.Visibility = ViewModel.CurrentFilter == TodoSmartFilter.CustomList && !string.IsNullOrWhiteSpace(ViewModel.SelectedListId)
                     ? Visibility.Visible
                     : Visibility.Collapsed;
@@ -1117,7 +1102,6 @@ public sealed partial class MainWindow : Window
                     PendingOutboxBadge.Visibility = Visibility.Collapsed;
                 }
 
-                UpdateViewModeToggleVisual(isByTag);
             }
 
             if ((scopes & UiRefreshScope.TagFilterStrip) != 0)
@@ -1849,10 +1833,40 @@ public sealed partial class MainWindow : Window
         return isSelected;
     }
 
-    private void UpdateViewModeToggleVisual(bool isByTag)
+    private void UpdateTaskViewMenu(bool isByTag, string? sharedListId = null)
     {
-        ViewModeToggleIcon.Glyph = isByTag ? "\uE8FD" : "\uE8EC";
-        ViewModeToggleText.Text = isByTag ? "平铺视图" : "按标签分组";
+        var sort = ViewModel.GetSortOptions(sharedListId);
+        var planned = sharedListId is null && ViewModel.CurrentFilter == TodoSmartFilter.Planned;
+        var groupVisibility = planned ? Visibility.Collapsed : Visibility.Visible;
+        SortModeButton.Visibility = Visibility.Visible;
+        var sortLabel = !planned && isByTag ? $"按标签 · {GetSortModeLabel(sort.Mode)}" : GetSortModeLabel(sort.Mode);
+        SortModeButtonText.Text = sort.Mode == TodoSortMode.Default && !isByTag ? "分组与排序" : sortLabel;
+        foreach (var entry in SortModeFlyout.Items)
+        {
+            if (entry is MenuFlyoutSeparator)
+            {
+                entry.Visibility = groupVisibility;
+                continue;
+            }
+            if (entry is not ToggleMenuFlyoutItem item || item.Tag is not string tag)
+                continue;
+            if (tag is "Flat" or "ByTag")
+            {
+                item.Visibility = groupVisibility;
+                item.IsChecked = (tag == "ByTag") == isByTag;
+            }
+            else if (tag == "IgnoreOrganizing")
+            {
+                item.Visibility = sort.Mode == TodoSortMode.Updated ? Visibility.Visible : Visibility.Collapsed;
+                item.IsChecked = sort.IgnoreOrganizing;
+            }
+            else if (Enum.TryParse<TodoSortMode>(tag, out var mode))
+            {
+                item.Visibility = sharedListId is not null && mode is (TodoSortMode.Default or TodoSortMode.Manual)
+                    ? Visibility.Collapsed : Visibility.Visible;
+                item.IsChecked = mode == sort.Mode;
+            }
+        }
     }
 
     private void RebuildSharedMembersAvatars()
@@ -6914,6 +6928,7 @@ public sealed partial class MainWindow : Window
 
             var query = SidebarSearchBox.Text?.Trim() ?? "";
             var tagQuery = TodoTagHelper.NormalizeSingle(query, maxLength: null);
+            var active = new List<SharedTaskRecord>();
 
             foreach (var task in _activeSharedSnapshot.Tasks)
             {
@@ -6934,8 +6949,9 @@ public sealed partial class MainWindow : Window
                 if (task.IsCompleted)
                     _sharedCompletedTasks.Add(task);
                 else
-                    _sharedActiveTasks.Add(task);
+                    active.Add(task);
             }
+            _sharedActiveTasks.AddRange(ViewModel.GetSortOptions(_activeSharedSnapshot.List.Id).SortShared(active));
 
             if (_selectedSharedTask is not null)
             {
@@ -8314,7 +8330,9 @@ public sealed partial class MainWindow : Window
     }
 
     private TodoTaskViewMode GetCurrentSharedViewMode(string listId) =>
-        _sharedViewModeByListId.TryGetValue(listId, out var mode) ? mode : TodoTaskViewMode.Flat;
+        _sharedViewModeByListId.TryGetValue(ViewModel.ViewPreferenceKey($"shared:{listId}"), out var mode)
+            ? mode
+            : _sharedViewModeByListId.GetValueOrDefault(listId, TodoTaskViewMode.Flat);
 
     private void LoadPersistedViewModes()
     {
@@ -8328,6 +8346,7 @@ public sealed partial class MainWindow : Window
                 return;
 
             ViewModel.LoadViewModes(persisted.Personal);
+            ViewModel.LoadSortOptions(persisted.Sort);
             _sharedViewModeByListId.Clear();
             foreach (var (listId, modeRaw) in persisted.Shared)
             {
@@ -8352,6 +8371,7 @@ public sealed partial class MainWindow : Window
             var payload = new PersistedViewModes
             {
                 Personal = new Dictionary<string, string>(ViewModel.ExportViewModes(), StringComparer.Ordinal),
+                Sort = new Dictionary<string, TodoTaskSortOptions>(ViewModel.ExportSortOptions(), StringComparer.OrdinalIgnoreCase),
                 Shared = _sharedViewModeByListId.ToDictionary(
                     kvp => kvp.Key,
                     kvp => kvp.Value == TodoTaskViewMode.ByTag ? "byTag" : "flat",
@@ -8397,7 +8417,7 @@ public sealed partial class MainWindow : Window
         TodoSortMode.Manual => "手动排序",
         TodoSortMode.DueDate => "按截止日期",
         TodoSortMode.Importance => "按重要性",
-        TodoSortMode.Updated => "按最近更新",
+        TodoSortMode.Updated => "最近更新",
         TodoSortMode.Created => "按创建时间",
         _ => "默认排序",
     };
@@ -8412,41 +8432,44 @@ public sealed partial class MainWindow : Window
         return parsed.Value.ToString(format, System.Globalization.CultureInfo.GetCultureInfo("zh-CN"));
     }
 
-    private void OnSelectSortModeClick(object sender, RoutedEventArgs e)
+    private void OnTaskViewOptionClick(object sender, RoutedEventArgs e)
     {
-        if (sender is MenuFlyoutItem item
-            && Enum.TryParse<TodoSortMode>(item.Tag as string, out var mode))
-        {
-            ViewModel.SortMode = mode;
-        }
-    }
+        if (sender is not ToggleMenuFlyoutItem item || item.Tag is not string tag
+            || (_isSharedMode && !HasMatchingSharedSnapshot()))
+            return;
 
-    private void OnToggleViewModeClick(object sender, RoutedEventArgs e)
-    {
-        if (_isSharedMode && _activeSharedSnapshot is not null)
+        var listId = _isSharedMode ? _activeSharedSnapshot!.List.Id : null;
+        void ApplyOption()
         {
-            var listId = _activeSharedSnapshot.List.Id;
-            var next = GetCurrentSharedViewMode(listId) == TodoTaskViewMode.ByTag
-                ? TodoTaskViewMode.Flat
-                : TodoTaskViewMode.ByTag;
-            _sharedViewModeByListId[listId] = next;
+            if (listId is not null && _sharedViewModeByListId.Remove(listId, out var legacy))
+                _sharedViewModeByListId.TryAdd(ViewModel.ViewPreferenceKey($"shared:{listId}"), legacy);
+            if (tag is "Flat" or "ByTag")
+            {
+                var group = tag == "ByTag" ? TodoTaskViewMode.ByTag : TodoTaskViewMode.Flat;
+                if (listId is null)
+                    ViewModel.SetViewMode(group);
+                else
+                    _sharedViewModeByListId[ViewModel.ViewPreferenceKey($"shared:{listId}")] = group;
+            }
+            else
+            {
+                var sort = ViewModel.GetSortOptions(listId);
+                if (tag == "IgnoreOrganizing" && sort.Mode == TodoSortMode.Updated)
+                    ViewModel.SetSortOptions(sort with { IgnoreOrganizing = !sort.IgnoreOrganizing }, listId);
+                else if (Enum.TryParse<TodoSortMode>(tag, out var mode))
+                    ViewModel.SetSortOptions(sort with { Mode = mode }, listId);
+            }
             SavePersistedViewModes();
-            FlushScopeImmediate(
-                UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList,
-                forceContentTransition: true);
+        }
+
+        if (listId is not null)
+        {
+            ApplyOption();
+            PopulateSharedTasks();
         }
         else
         {
-            RunBatchedUiAction(
-                () =>
-                {
-                    var next = ViewModel.CurrentViewMode == TodoTaskViewMode.ByTag
-                        ? TodoTaskViewMode.Flat
-                        : TodoTaskViewMode.ByTag;
-                    ViewModel.SetViewMode(next);
-                    SavePersistedViewModes();
-                },
-                UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList,
+            RunBatchedUiAction(ApplyOption, UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList,
                 forceContentTransition: true);
         }
     }
@@ -9756,5 +9779,6 @@ public sealed partial class MainWindow : Window
     {
         public Dictionary<string, string> Personal { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> Shared { get; set; } = new(StringComparer.Ordinal);
+        public Dictionary<string, TodoTaskSortOptions> Sort { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }

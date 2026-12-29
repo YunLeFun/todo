@@ -299,6 +299,13 @@ class TodoJsonAndDateTest {
             groupTags = listOf("iOS", "P1"),
             tagFilter = TodoTagHelper.TagFilter.All,
         )
+        val colors = TodoTagHelper.groupTasksByTag(
+            items = listOf("蓝色类别", "Work", "红色类别", "iOS", "红色类别").withIndex().toList(),
+            tagsForItem = { listOf(it.value) },
+            groupTags = listOf("iOS"),
+        )
+        assertEquals(listOf("iOS", "红色类别", "蓝色类别", "Work"), colors.map { it.label })
+        assertEquals(listOf(2, 4), colors[1].items.map { it.index })
         assertEquals(listOf("iOS", "P1", "Frontend", "未分类"), buckets.map { it.label })
         assertEquals(listOf(listOf("1"), emptyList(), listOf("2"), listOf("3")), buckets.map { b -> b.items.map { it.id } })
         assertEquals(listOf(true, true, false, false), buckets.map { it.isPinned })

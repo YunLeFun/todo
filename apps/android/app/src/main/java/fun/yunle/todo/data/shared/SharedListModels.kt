@@ -159,6 +159,7 @@ data class SharedTaskRecord(
     val createdAt: String,
     val updatedAt: String,
     val deletedAt: String? = null,
+    val lastActivityAt: String? = null,
 )
 
 data class SharedListSnapshot(
@@ -879,6 +880,7 @@ object SharedListJson {
             createdAt = obj.optString("createdAt", ""),
             updatedAt = obj.optString("updatedAt", ""),
             deletedAt = optNullableString(obj, "deletedAt"),
+            lastActivityAt = optNullableString(obj, "lastActivityAt"),
         )
     }
 

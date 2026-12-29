@@ -48,6 +48,7 @@ targets:
       - path: ../ios/YunTodo/UI/Tasks/TaskCompletionLinger.swift
       - path: ../ios/YunTodo/UI/Tasks/TaskRowChrome.swift
       - path: ../ios/YunTodo/UI/Tasks/TodoTaskListState.swift
+      - path: ../ios/YunTodo/UI/Tasks/TodoTaskViewMenu.swift
       - path: ../ios/YunTodo/UI/Detail/TodoAttachmentStripView.swift
       - path: ../ios/YunTodo/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources

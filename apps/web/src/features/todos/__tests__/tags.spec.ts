@@ -283,6 +283,20 @@ describe('tags', () => {
     expect(normalizeGroupTags([' P0 ', 'p0', 'Frontend']).length).toBe(2)
     expect(normalizeGroupTags(Array.from({ length: 60 }, (_, i) => `t${i}`)).length).toBe(MAX_SHARED_GROUP_TAGS)
 
+    const ordered = [
+      '蓝色类别',
+      'Z',
+      'A',
+      '红色类别',
+      'Pinned',
+      '红色类别',
+    ]
+    const groups = groupTasksByTag(ordered.map((tag, index) => ({ tag, index })), item => [item.tag], {
+      groupTags: ['Pinned'],
+    })
+    expect(groups.map(group => group.label)).toEqual(['Pinned', '红色类别', '蓝色类别', 'A', 'Z'])
+    expect(groups[1]!.items.map(item => item.index)).toEqual([3, 5])
+
     // Single-appearance grouping obeys groupTags order, renders 0-task pinned group when all+no-search, and buckets uncategorized last
     const items = [
       {

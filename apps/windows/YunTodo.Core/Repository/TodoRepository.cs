@@ -86,7 +86,8 @@ public sealed record TodoTaskItem(
     TodoTaskValue Value,
     long Version,
     string UpdatedAt,
-    string? CreatedAt = null
+    string? CreatedAt = null,
+    string? LastActivityAt = null
 )
 {
     public string Title => Value.Title;
@@ -335,7 +336,7 @@ public sealed class TodoRepository : IAsyncDisposable
                     if (taskVal is null)
                         continue;
 
-                    var item = new TodoTaskItem(rec.Id, taskVal, rec.Version, rec.UpdatedAt, rec.CreatedAt);
+                    var item = new TodoTaskItem(rec.Id, taskVal, rec.Version, rec.UpdatedAt, rec.CreatedAt, rec.LastActivityAt);
                     tasks.Add(item);
 
                     if (!item.IsCompleted)
@@ -1190,7 +1191,7 @@ public sealed class TodoRepository : IAsyncDisposable
         if (generation != PartitionGeneration || record is not { Kind: TodoRecordKind.Task, DeletedAt: null }
             || TodoJson.ParseTaskValue(record.ValueJson) is not { } value)
             return null;
-        return new TodoTaskItem(record.Id, value, record.Version, record.UpdatedAt, record.CreatedAt);
+        return new TodoTaskItem(record.Id, value, record.Version, record.UpdatedAt, record.CreatedAt, record.LastActivityAt);
     }
 
     public async Task SnoozeTaskReminderAsync(

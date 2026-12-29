@@ -13,6 +13,7 @@ public sealed record TodoBackupRecord
     public required JsonElement Value { get; init; }
     public string? CreatedAt { get; init; }
     public string? UpdatedAt { get; init; }
+    public string? LastActivityAt { get; init; }
     public string? DeletedAt { get; init; }
 }
 
@@ -76,6 +77,7 @@ public static class TodoBackupService
                 Value = doc.RootElement.Clone(),
                 CreatedAt = rec.CreatedAt,
                 UpdatedAt = rec.UpdatedAt,
+                LastActivityAt = rec.LastActivityAt,
             });
         }
 

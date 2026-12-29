@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { PlannedHorizonBucket } from './date-utils'
 import type { MyDayDisplayStrategy } from './myday-strategy'
-import type { PlannedTaskGroup, TodoSortMode, TodoTaskItem } from './store'
+import type { PlannedTaskGroup, TodoTaskItem } from './store'
 import type { TaskContextMenuPosition } from './TaskContextMenu.vue'
 import type { TagGroupBucket, TodoStatus } from '@/features/sync'
 import { refDebounced, useOnline, useScroll } from '@vueuse/core'
@@ -42,6 +42,7 @@ import QuickAddBar from './QuickAddBar.vue'
 import { isTaskInMyDay, TASK_DRAG_MIME, TASK_DRAG_TEXT_PREFIX, useTodoStore } from './store'
 import TaskContextMenu from './TaskContextMenu.vue'
 import TaskItem from './TaskItem.vue'
+import TaskViewMenu from './TaskViewMenu.vue'
 import { useToast } from './use-toast'
 import { ACCENT_STYLES, SMART_VIEW_META } from './view-theme'
 
@@ -112,26 +113,6 @@ const debouncedSearch = refDebounced(rawSearch, 120)
 watch(debouncedSearch, (val) => {
   store.searchQuery = val
 })
-
-const sortLabels: Record<TodoSortMode, string> = {
-  updated: '最近更新',
-  created: '创建时间',
-  dueDate: '截止日期',
-  importance: '重要优先',
-  manual: '自定义排序',
-}
-
-function cycleSortMode() {
-  const order: TodoSortMode[] = [
-    'updated',
-    'created',
-    'dueDate',
-    'importance',
-    'manual',
-  ]
-  const next = order[(order.indexOf(store.sortMode) + 1) % order.length]
-  store.sortMode = next
-}
 
 const isTodayView = computed(() => store.activeNav.type === 'smart' && store.activeNav.key === 'today')
 const isCompletedView = computed(() => store.activeNav.type === 'smart' && store.activeNav.key === 'completed')
@@ -888,12 +869,6 @@ function toggleUncategorizedFilter() {
     : { kind: 'uncategorized' }
 }
 
-function toggleViewMode() {
-  store.setViewMode(store.currentViewMode === 'byTag'
-    ? 'flat'
-    : 'byTag')
-}
-
 const activeGroupQuickAddId = ref<string | null>(null)
 const groupQuickAddTitle = ref('')
 const groupQuickAddSubmitting = ref(false)
@@ -1273,7 +1248,7 @@ defineExpose({
         ? 'border-border/60 bg-bg/85 backdrop-blur-md'
         : 'border-transparent bg-transparent'"
     >
-      <div class="mx-auto flex gap-3 max-w-780px items-center justify-between">
+      <div class="task-toolbar mx-auto flex gap-3 max-w-780px items-center justify-between">
         <div class="flex flex-1 gap-2.5 min-w-0 items-center sm:gap-3">
           <button
             type="button"
@@ -1317,7 +1292,7 @@ defineExpose({
           </div>
         </div>
 
-        <div class="flex shrink-0 gap-1.5 items-center sm:gap-2">
+        <div class="task-toolbar-actions flex shrink-0 gap-1.5 items-center sm:gap-2">
           <button
             type="button"
             title="智能添加"
@@ -1387,31 +1362,14 @@ defineExpose({
             <span class="hidden sm:inline">{{ currentMyDayStrategyMeta.shortLabel }}</span>
           </button>
 
-          <button
-            v-if="!isCompletedView && !isPlannedGrouped"
-            type="button"
-            data-testid="toggle-view-mode-button"
-            :title="store.currentViewMode === 'byTag' ? '切换为平铺视图' : '切换为按标签分组'"
-            class="text-xs rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 sm:w-auto"
-            :class="store.currentViewMode === 'byTag'
-              ? 'bg-brand-soft text-brand font-medium'
-              : 'text-fg-muted [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5'"
-            @click="toggleViewMode"
-          >
-            <span :class="store.currentViewMode === 'byTag' ? 'i-lucide-layers size-3.5' : 'i-lucide-list size-3.5'" />
-            <span class="hidden sm:inline">{{ store.currentViewMode === 'byTag' ? '按标签分组' : '平铺' }}</span>
-          </button>
-
-          <button
+          <TaskViewMenu
             v-if="!isCompletedView"
-            type="button"
-            title="切换排序方式"
-            class="text-xs text-fg-muted rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 sm:w-auto [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5"
-            @click="cycleSortMode"
-          >
-            <span class="i-lucide-arrow-up-down size-3.5" />
-            <span class="hidden sm:inline">{{ sortLabels[store.sortMode] }}</span>
-          </button>
+            v-model:sort="store.sortMode"
+            v-model:ignore-organizing="store.ignoreOrganizing"
+            :planned="isPlannedGrouped"
+            :group="store.currentViewMode"
+            @update:group="store.setViewMode"
+          />
 
           <button
             v-if="visibleSelectableTaskIds.length > 0 || isMultiSelectMode"
@@ -1419,14 +1377,13 @@ defineExpose({
             data-testid="toggle-multiselect-button"
             :title="isMultiSelectMode ? '退出多选' : '多选待办'"
             :aria-label="isMultiSelectMode ? '退出多选' : '多选待办'"
-            class="text-xs rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 sm:w-auto"
+            class="text-xs rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center"
             :class="isMultiSelectMode
               ? 'bg-brand-soft text-brand font-medium'
               : 'text-fg-muted [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5'"
             @click="isMultiSelectMode ? exitMultiSelect() : enterMultiSelect()"
           >
             <span class="i-lucide-check-square size-3.5" />
-            <span class="hidden sm:inline">{{ isMultiSelectMode ? '取消多选' : '多选' }}</span>
           </button>
 
           <button
@@ -1448,11 +1405,10 @@ defineExpose({
             data-testid="copy-list-to-shared-button"
             :title="isAuthenticated ? '复制为共享清单' : needsReauth ? '重新授权后可复制' : '登录后可复制为共享清单'"
             :aria-label="isAuthenticated ? '复制为共享清单' : needsReauth ? '重新授权后可复制' : '登录后可复制为共享清单'"
-            class="text-xs text-fg-muted rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 sm:w-auto [@media(hover:hover)]:hover:text-brand [@media(hover:hover)]:hover:bg-brand-soft"
+            class="text-xs text-fg-muted rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center [@media(hover:hover)]:hover:text-brand [@media(hover:hover)]:hover:bg-brand-soft"
             @click="isAuthenticated ? emit('copyCurrentListToShared', currentCustomList.id) : startLogin()"
           >
             <span class="i-lucide-users size-3.5" />
-            <span class="hidden sm:inline">{{ isAuthenticated ? '复制为共享清单' : needsReauth ? '重新授权后可复制' : '登录后可复制为共享清单' }}</span>
           </button>
 
           <button
@@ -2448,3 +2404,29 @@ defineExpose({
     </DialogRoot>
   </section>
 </template>
+
+<style scoped>
+.task-toolbar {
+  container: task-toolbar / inline-size;
+}
+
+/* The drawer and resizable sidebar affect available space independently of the viewport. */
+@container task-toolbar (max-width: 710px) {
+  .task-toolbar-actions > button {
+    width: 2.125rem;
+    padding-inline: 0;
+  }
+  .task-toolbar-actions > button > span:not(:first-child) {
+    display: none;
+  }
+}
+
+@container task-toolbar (max-width: 560px) {
+  .task-toolbar-actions {
+    column-gap: 0.25rem;
+  }
+  .task-toolbar-actions input[type="search"] {
+    width: 7rem;
+  }
+}
+</style>

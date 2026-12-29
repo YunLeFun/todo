@@ -750,6 +750,12 @@ nonisolated final class TodoJsonAndDateTests: XCTestCase {
             groupTags: ["iOS", "P1"],
             tagFilter: .all
         )
+        let colors = TodoTagHelper.groupTasksByTag(
+            ["蓝色类别", "Work", "红色类别", "iOS", "红色类别"].enumerated().map { Item(id: String($0.offset), tags: [$0.element]) },
+            tagsForItem: \.tags, groupTags: ["iOS"]
+        )
+        XCTAssertEqual(colors.map(\.label), ["iOS", "红色类别", "蓝色类别", "Work"])
+        XCTAssertEqual(colors[1].items.map(\.id), ["2", "4"])
         XCTAssertEqual(buckets.map(\.label), ["iOS", "P1", "Frontend", "未分类"])
         XCTAssertEqual(buckets.map { $0.items.map(\.id) }, [["1"], [], ["2"], ["3"]])
         XCTAssertEqual(buckets.map(\.isPinned), [true, true, false, false])
