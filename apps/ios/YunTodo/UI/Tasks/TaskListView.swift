@@ -469,7 +469,7 @@ struct TaskListView: View {
                                 today: state.today
                             )
                             isBatchActionRunning = false
-                            if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                            if count > 0 && !targetCompleted { TodoFeedbackEngine.shared.playLightTap() }
                             exitMultiSelect()
                         }
                     }

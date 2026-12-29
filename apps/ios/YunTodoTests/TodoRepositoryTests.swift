@@ -67,6 +67,42 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
     }
 
     @MainActor
+    func testChimeOnlyForSuccessfulLocalCompletion() throws {
+        let (repo, store, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+        var plays = 0
+        let feedback = TodoFeedbackEngine(defaults: defaults) { plays += 1 }
+        repo.onTaskCompleted = { feedback.playCompletionSound() }
+        let id = try XCTUnwrap(repo.createTask(title: "测试提示音")).id
+        XCTAssertNotNil(repo.toggleTaskCompleted(taskId: id))
+        XCTAssertEqual(plays, 1)
+        repo.setTaskStatus(taskId: id, status: .completed)
+        _ = repo.toggleTaskCompleted(taskId: id)
+        XCTAssertTrue(repo.undoStatusTransition(taskId: id, previousStatus: .completed, spawnedChildId: nil))
+        XCTAssertNil(repo.toggleTaskCompleted(taskId: "missing"))
+        XCTAssertEqual(plays, 1)
+
+        defaults.set(false, forKey: TodoFeedbackPreferences.soundEnabledKey)
+        repo.setTaskStatus(taskId: id, status: .notStarted)
+        repo.setTaskStatus(taskId: id, status: .completed)
+        defaults.set(true, forKey: TodoFeedbackPreferences.soundEnabledKey)
+        repo.setActiveSession(uid: "other", sessionId: "new")
+        let remote = TodoRecord(
+            id: "remote", kind: .task, version: 1,
+            valueJson: #"{"title":"同步完成","status":"completed"}"#,
+            updatedAt: "2026-12-01T12:00:00Z"
+        )
+        try store.putRecords(uid: "other", records: [remote])
+        repo.refreshSnapshot()
+        XCTAssertTrue(repo.getTask(taskId: "remote")?.value.isCompleted == true)
+        repo.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
+        XCTAssertEqual(plays, 1)
+    }
+
+    @MainActor
     func testLaunchLoadsOnlyResolvedPartitionAndNotifiesWidgetsOnce() throws {
         var changes = 0
         let (repo, store, defaults, suite, url) = try makeRepo(waitForSession: true) { changes += 1 }

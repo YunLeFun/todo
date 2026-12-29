@@ -206,9 +206,7 @@ struct SharedTaskDetailSheet: View {
                             isCompleted.toggle()
                             didEditStatus = true
                             markDirtyAndSave(immediate: true)
-                            if isCompleted {
-                                TodoFeedbackEngine.shared.playTaskCompleted()
-                            } else {
+                            if !isCompleted {
                                 TodoFeedbackEngine.shared.playTaskUncompleted()
                             }
                         }

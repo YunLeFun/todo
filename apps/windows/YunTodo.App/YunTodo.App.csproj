@@ -22,6 +22,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Content Include="Assets\completion.wav" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\SplashScreen.png" />
     <Content Include="Assets\Square150x150Logo.png" />
     <Content Include="Assets\Square44x44Logo.png" />

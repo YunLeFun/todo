@@ -29,6 +29,40 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ChimePlaysOnlyForSuccessfulActiveCompletions()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(TodoPartitionKey.Guest());
+        var prefs = new StartupViewPreferencesStore(Path.Combine(_tempDir, "feedback.json"));
+        var plays = 0;
+        var feedback = new CompletionFeedback(prefs, () => plays++);
+        var vm = new TodoWorkspaceViewModel(repo, () => null, playCompletionSound: feedback.Play);
+        var id = await repo.CreateTaskAsync("提示音");
+        await vm.ToggleTaskCompletedAsync(id);
+        Assert.Equal(1, plays);
+        Assert.False(await vm.MarkTaskCompletedAsync(id));
+        await vm.ToggleTaskCompletedAsync(id);
+        await vm.ToggleTaskCompletedAsync("missing");
+        Assert.Equal(1, plays);
+
+        await Task.WhenAll(vm.MarkTaskCompletedAsync(id), vm.MarkTaskCompletedAsync(id));
+        Assert.Equal(2, plays);
+        await vm.BatchSetTasksCompletedAsync([id], false);
+        prefs.Save(new StartupViewPreferencesData { CompletionSoundEnabled = false });
+        Assert.True(await vm.MarkTaskCompletedAsync(id));
+        Assert.Equal(2, plays);
+
+        prefs.Save(new StartupViewPreferencesData());
+        await repo.SwitchPartitionAsync(new TodoPartitionKey("official", "other"));
+        var remote = await repo.CreateTaskAsync("同步");
+        await repo.MarkTaskCompletedAsync(remote, DateOnly.FromDateTime(DateTime.Now));
+        await vm.ReloadSnapshotAsync();
+        await repo.SwitchPartitionAsync(TodoPartitionKey.Guest());
+        await vm.ReloadSnapshotAsync();
+        Assert.Equal(2, plays);
+    }
+
+    [Fact]
     public async Task OfflineCrudDeleteListMovesToInboxAndRenamePreservesGroup()
     {
         var today = new DateOnly(2026, 12, 14);

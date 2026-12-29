@@ -452,8 +452,7 @@ public sealed partial class DesktopWidgetWindow : Window
         ToolTipService.SetToolTip(checkBtn, "标记完成");
         checkBtn.Click += async (_, _) =>
         {
-            await _viewModel.ToggleTaskCompletedAsync(task.Id);
-            PlayTaskInteractionSound(isCompleting: true);
+            await _viewModel.MarkTaskCompletedAsync(task.Id);
         };
 
         var contentStack = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
@@ -703,18 +702,6 @@ public sealed partial class DesktopWidgetWindow : Window
             Subtitle: $"{count} 项",
             EmptyTitle: "暂无待办",
             EmptyDescription: "");
-    }
-
-    private static void PlayTaskInteractionSound(bool isCompleting)
-    {
-        try
-        {
-            ElementSoundPlayer.Play(isCompleting ? ElementSoundKind.Invoke : ElementSoundKind.MovePrevious);
-        }
-        catch
-        {
-            // Ignore audio playback errors.
-        }
     }
 
     [DllImport("user32.dll")]

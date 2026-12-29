@@ -26,6 +26,7 @@ data class SharedListsUiState(
 
 class SharedListsRepository(
     private val apiClient: SharedListApiClient,
+    private val onTaskCompleted: () -> Unit = {},
 ) {
     private val lock = Any()
     private val _state = MutableStateFlow(SharedListsUiState())
@@ -37,6 +38,7 @@ class SharedListsRepository(
      */
     private val snapshotRevisionByListId = mutableMapOf<String, String>()
     private val appliedMutationRevisionByListId = mutableMapOf<String, String>()
+    private val playedCompletionKeys = mutableSetOf<String>()
     private val listEpochByListId = mutableMapOf<String, Int>()
     private val snapshotRequestSeqByListId = mutableMapOf<String, Int>()
     private var inventoryRequestSeq: Int = 0
@@ -80,6 +82,7 @@ class SharedListsRepository(
         lastSyncedProfileKey = null
         snapshotRevisionByListId.clear()
         appliedMutationRevisionByListId.clear()
+        playedCompletionKeys.clear()
         listEpochByListId.clear()
         snapshotRequestSeqByListId.clear()
         _state.value = SharedListsUiState()
@@ -431,7 +434,13 @@ class SharedListsRepository(
                 ?: throw SharedApiException(409, "membership_changed", "清单状态尚未就绪，请稍后重试")
         }
 
-        val startEpoch = synchronized(lock) { listEpochByListId[listId] ?: 0 }
+        val (startEpoch, initiatedCompletion) = synchronized(lock) {
+            val epoch = listEpochByListId[listId] ?: 0
+            val snap = _state.value.snapshotsByListId[listId]
+            val completing = value?.isCompleted == true &&
+                snap?.tasks?.any { it.id == taskId && it.version == expectedVersion && it.deletedAt == null && it.value?.isCompleted == false } == true
+            epoch to completing
+        }
 
         return try {
             val outcome = apiClient.mutateTask(
@@ -449,6 +458,7 @@ class SharedListsRepository(
                     listId = listId,
                     taskId = taskId,
                     outcome = outcome,
+                    initiatedCompletion = initiatedCompletion,
                     uid = uid,
                     sessionId = sessionId,
                     startEpoch = startEpoch,
@@ -500,6 +510,7 @@ class SharedListsRepository(
                             value != null
                     }
                     if (canQuickRetry && serverTask?.value != null && value != null) {
+                        val retryInitiatedCompletion = !serverTask.value.isCompleted && value.isCompleted
                         val retryValue = serverTask.value.copy(status = value.status)
                         val retryOutcome = apiClient.mutateTask(
                             listId = listId,
@@ -516,6 +527,7 @@ class SharedListsRepository(
                                 listId = listId,
                                 taskId = taskId,
                                 outcome = retryOutcome,
+                                initiatedCompletion = retryInitiatedCompletion,
                                 uid = uid,
                                 sessionId = sessionId,
                                 startEpoch = startEpoch,
@@ -787,6 +799,7 @@ class SharedListsRepository(
         listId: String,
         taskId: String,
         outcome: SharedMutationOutcome,
+        initiatedCompletion: Boolean,
         uid: String,
         sessionId: String?,
         startEpoch: Int,
@@ -801,11 +814,22 @@ class SharedListsRepository(
             return
         }
 
+        fun notifyIfCompleted() {
+            val completedTask = outcome.task ?: return
+            if (initiatedCompletion && completedTask.deletedAt == null && completedTask.value?.isCompleted == true) {
+                val completionKey = "$uid|${sessionId ?: ""}|$listId|$taskId|${completedTask.version}"
+                if (playedCompletionKeys.add(completionKey)) {
+                    onTaskCompleted()
+                }
+            }
+        }
+
         val snap = s.snapshotsByListId[listId]
         if (snap == null) {
             val curApplied = appliedMutationRevisionByListId[listId]
             if (curApplied == null || compareRevisions(outcome.listRevision, curApplied) >= 0) {
                 appliedMutationRevisionByListId[listId] = outcome.listRevision
+                notifyIfCompleted()
             }
             return
         }
@@ -820,7 +844,7 @@ class SharedListsRepository(
         if (task != null) {
             val idx = nextTasks.indexOfFirst { it.id == task.id }
             if (idx >= 0) {
-                if (task.version < nextTasks[idx].version) {
+                if (task.version < nextTasks[idx].version || nextTasks[idx].deletedAt != null) {
                     return
                 }
                 if (task.deletedAt != null || task.value == null) {
@@ -845,6 +869,7 @@ class SharedListsRepository(
             lists = nextLists,
             snapshotsByListId = s.snapshotsByListId + (listId to nextSnap),
         )
+        notifyIfCompleted()
     }
 
     private fun applyConflictServerTaskLocked(

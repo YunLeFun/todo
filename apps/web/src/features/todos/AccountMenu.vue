@@ -8,6 +8,7 @@ import { fetchAccountBalances, formatAiPointBalance } from '@yunlefun/auth'
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { DEFAULT_API_ORIGIN, getDeploymentId, getTodoClientDownloadsConfig, isRuntimeConfigDegraded, OFFICIAL_DEPLOYMENT_ID } from '@/config/env'
 import { formatStorageBytes, useAuth, useEntitlements } from '@/features/auth'
+import { completionSoundEnabled } from '@/features/completion-sound'
 import { accountReadOptions } from './account-usage'
 import AccountUsageDialog from './AccountUsageDialog.vue'
 import CleanupCompletedDialog from './CleanupCompletedDialog.vue'
@@ -251,7 +252,7 @@ function getMenuItems(): HTMLElement[] {
   if (!menuRef.value)
     return []
   return [
-    ...menuRef.value.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)'),
+    ...menuRef.value.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]:not(:disabled), [role="menuitemradio"]:not(:disabled)'),
   ]
 }
 
@@ -706,6 +707,19 @@ async function handleUpgradeProfileScope() {
             <span class="flex-1 truncate">启动默认视图</span>
             <span class="text-xs text-fg-muted shrink-0">{{ currentStartupViewLabel }}</span>
             <span class="i-lucide-chevron-right text-fg-muted shrink-0 size-4" />
+          </button>
+
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            data-testid="completion-sound-toggle"
+            :aria-checked="completionSoundEnabled"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="completionSoundEnabled = !completionSoundEnabled"
+          >
+            <span class="i-lucide-volume-2 shrink-0 size-4.5" />
+            <span class="flex-1 truncate">完成待办提示音</span>
+            <span class="text-xs text-fg-muted">{{ completionSoundEnabled ? '开启' : '关闭' }}</span>
           </button>
 
           <button

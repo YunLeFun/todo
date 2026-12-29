@@ -93,12 +93,9 @@ struct MacTodoInspectorView: View {
                         triggersCelebrationOnTap: true,
                         accessibilityLabel: task.value.isCompleted ? "取消完成" : "标记完成"
                     ) {
-                        if !task.value.isCompleted {
-                            TodoFeedbackEngine.shared.playTaskCompleted()
-                        } else {
+                        if repo.toggleTaskCompleted(taskId: task.id)?.value.isCompleted == false {
                             TodoFeedbackEngine.shared.playTaskUncompleted()
                         }
-                        _ = repo.toggleTaskCompleted(taskId: task.id)
                     }
 
                     MacInspectorTitleField(text: $titleDraft)

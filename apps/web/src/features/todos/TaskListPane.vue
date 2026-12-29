@@ -475,7 +475,7 @@ async function toggleCompleteWithUndo(taskId: string, options?: { immediate?: bo
       existingLinger.previousStatus,
       existingLinger.spawnedChildId,
     )
-    if (!undone)
+    if (!undone && store.tasks.find(task => task.id === taskId)?.value.status === 'completed')
       await store.toggleTaskComplete(taskId)
     return
   }

@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.Windows.Widgets.Providers;
 using Windows.System;
 using Yunle.Auth.WinUI;
+using YunTodo.App.Services;
 using YunTodo.Core.Config;
 using YunTodo.Core.Models;
 using YunTodo.Core.Repository;
@@ -109,7 +110,12 @@ public sealed class TodoWidgetProvider : IWidgetProvider
 
         await using var repo = new TodoRepository();
         await repo.InitializeAsync(partition).ConfigureAwait(false);
-        await repo.MarkTaskCompletedAsync(taskId, DateOnly.FromDateTime(DateTime.Now)).ConfigureAwait(false);
+        if (await repo.MarkTaskCompletedAsync(taskId, DateOnly.FromDateTime(DateTime.Now)).ConfigureAwait(false))
+        {
+            var (current, _) = await ResolvePassivePartitionAsync().ConfigureAwait(false);
+            if (current == partition)
+                CompletionSound.Play();
+        }
     }
 
     private static void UpdateWidgetSync(string widgetId)

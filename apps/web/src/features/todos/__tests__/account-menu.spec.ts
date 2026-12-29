@@ -420,6 +420,14 @@ describe('accountMenu data & integrations submenu', () => {
       await nextTick()
 
       const rootMenu = getActiveMenu(container)!
+      const sound = rootMenu.querySelector<HTMLButtonElement>('[data-testid="completion-sound-toggle"]')!
+      expect(sound.getAttribute('aria-checked')).toBe('true')
+      sound.click()
+      await nextTick()
+      expect(sound.getAttribute('aria-checked')).toBe('false')
+      expect(localStorage.getItem('ylf-todo-completion-sound')).toBe('false')
+      sound.click()
+      await nextTick()
       const startupTrigger = rootMenu.querySelector<HTMLButtonElement>('[data-testid="startup-view-trigger"]')!
       expect(startupTrigger.textContent).toContain('启动默认视图')
       expect(startupTrigger.textContent).toContain('我的一天')

@@ -190,13 +190,9 @@ struct TaskDetailSheet: View {
                         ) {
                             let nextCompleted = !completed
                             if let onToggleCompleteImmediate {
-                                if nextCompleted {
-                                    TodoFeedbackEngine.shared.playTaskCompleted()
-                                } else {
-                                    TodoFeedbackEngine.shared.playTaskUncompleted()
-                                }
                                 completed = nextCompleted
                                 if onToggleCompleteImmediate(task.id, nextCompleted) {
+                                    if !nextCompleted { TodoFeedbackEngine.shared.playTaskUncompleted() }
                                     AccessibilityNotification.Announcement(
                                         nextCompleted ? "已完成「\(title)」" : "已恢复未完成"
                                     ).post()
@@ -207,9 +203,7 @@ struct TaskDetailSheet: View {
                             } else {
                                 if commitImmediatePatch(completed: nextCompleted) {
                                     completed = nextCompleted
-                                    if nextCompleted {
-                                        TodoFeedbackEngine.shared.playTaskCompleted()
-                                    } else {
+                                    if !nextCompleted {
                                         TodoFeedbackEngine.shared.playTaskUncompleted()
                                     }
                                 }

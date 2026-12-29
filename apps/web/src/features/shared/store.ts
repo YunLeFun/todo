@@ -15,6 +15,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { getDeploymentId, getTodoConfig } from '@/config/env'
 import { sharedTokenManager } from '@/features/auth'
+import { playCompletionSound, unlockCompletionSound } from '@/features/completion-sound'
 import { extractTagCounts, matchesTagSearch, normalizeGroupTags, readTaskValueTags, tagLookupKey } from '@/features/sync'
 import { useTodoStore } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
@@ -138,6 +139,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
   const snapshotRequestSeqByListId = new Map<string, number>()
   const appliedSnapshotSeqByListId = new Map<string, number>()
   const appliedMutationRevisionByListId = new Map<string, string>()
+  const playedCompletionKeys = new Set<string>()
 
   function maxRevision(a: string | null | undefined, b: string | null | undefined): string | null {
     if (!a)
@@ -185,6 +187,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     snapshotRequestSeqByListId.clear()
     appliedSnapshotSeqByListId.clear()
     appliedMutationRevisionByListId.clear()
+    playedCompletionKeys.clear()
   }
 
   function currentSessionScope(): { key: string, uid: string, sessionId: string } | null {
@@ -824,18 +827,18 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       expectedMembershipInstanceId?: string
       listRevision?: string
     },
-  ): void {
+  ): boolean {
     if (context?.expectedEpoch !== undefined && getListEpoch(listId) !== context.expectedEpoch)
-      return
+      return false
 
     const snap = snapshotsByListId.value.get(listId)
     if (!snap)
-      return
+      return false
     if (
       context?.expectedMembershipInstanceId
       && snap.list.membershipInstanceId !== context.expectedMembershipInstanceId
     ) {
-      return
+      return false
     }
     const minAllowedRevision = maxRevision(
       appliedMutationRevisionByListId.get(listId),
@@ -846,12 +849,12 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       && minAllowedRevision
       && parseRevisionBigInt(context.listRevision) < parseRevisionBigInt(minAllowedRevision)
     ) {
-      return
+      return false
     }
 
     const existing = snap.tasks.find(item => item.id === task.id)
-    if (existing && task.version < existing.version)
-      return
+    if (existing && (task.version < existing.version || existing.deletedAt !== null))
+      return false
 
     if (context?.listRevision) {
       const nextMutRev = maxRevision(appliedMutationRevisionByListId.get(listId), context.listRevision)
@@ -891,6 +894,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
           updatedAt: task.updatedAt,
         }
       : item))
+    return true
   }
 
   async function mutateTask(
@@ -933,6 +937,10 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     }
 
     const startEpoch = getListEpoch(listId)
+    const initiatedCompletion = input.value?.status === 'completed'
+      && snap?.tasks.some(item => item.id === input.taskId && item.version === input.expectedVersion && !item.deletedAt && item.value?.status !== 'completed') === true
+    if (initiatedCompletion)
+      unlockCompletionSound()
     const mutationId = input.mutationId ?? crypto.randomUUID()
     try {
       const result = await getClient().mutateTask(
@@ -957,7 +965,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       if (currentSummary && currentSummary.membershipInstanceId !== membershipInstanceId)
         return null
 
-      applyLocalTaskIntoSnapshot(listId, result.task, {
+      const applied = applyLocalTaskIntoSnapshot(listId, result.task, {
         expectedEpoch: startEpoch,
         expectedMembershipInstanceId: membershipInstanceId,
         listRevision: result.listRevision,
@@ -970,6 +978,31 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
         conflictState.value = null
       }
 
+      if (
+        initiatedCompletion
+        && applied
+        && getListEpoch(listId) === startEpoch
+        && result.task.deletedAt === null
+        && result.task.value?.status === 'completed'
+      ) {
+        const completionKey = `${listId}:${input.taskId}:${result.task.version}`
+        if (!playedCompletionKeys.has(completionKey)) {
+          playedCompletionKeys.add(completionKey)
+          if (playedCompletionKeys.size > 200) {
+            const oldest = playedCompletionKeys.values().next().value
+            if (oldest !== undefined)
+              playedCompletionKeys.delete(oldest)
+          }
+          playCompletionSound(undefined, {
+            isCurrent: () => {
+              if (currentScope()?.key !== scope.key || getListEpoch(listId) !== startEpoch)
+                return false
+              const latestSummary = lists.value.find(l => l.id === listId)
+              return !latestSummary || latestSummary.membershipInstanceId === membershipInstanceId
+            },
+          })
+        }
+      }
       return result.task
     }
     catch (error) {

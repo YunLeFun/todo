@@ -68,12 +68,14 @@ public sealed record ResolvedStartupTarget(
 
 public sealed class StartupViewPreferencesData
 {
+    public bool CompletionSoundEnabled { get; set; } = true;
     public string StartupView { get; set; } = "today";
     public string MyDayDisplayMode { get; set; } = "includeOverdue";
     public Dictionary<string, string> LastViewByPartition { get; set; } = new(StringComparer.Ordinal);
 
     public StartupViewPreferencesData Clone() => new()
     {
+        CompletionSoundEnabled = CompletionSoundEnabled,
         StartupView = StartupView,
         MyDayDisplayMode = MyDayDisplayMode,
         LastViewByPartition = new Dictionary<string, string>(LastViewByPartition, StringComparer.Ordinal),
@@ -238,6 +240,7 @@ public sealed class StartupViewPreferencesStore
 
                 return new StartupViewPreferencesData
                 {
+                    CompletionSoundEnabled = parsed.CompletionSoundEnabled,
                     StartupView = StartupViewResolver.ToWireKey(StartupViewResolver.ParseOption(parsed.StartupView)),
                     MyDayDisplayMode = MyDayDisplayModeResolver.ToWireKey(MyDayDisplayModeResolver.Parse(parsed.MyDayDisplayMode)),
                     LastViewByPartition = parsed.LastViewByPartition is null

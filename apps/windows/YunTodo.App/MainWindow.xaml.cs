@@ -3740,6 +3740,18 @@ public sealed partial class MainWindow : Window
             Content = shortcuts,
         };
 
+        var soundToggle = new ToggleSwitch
+        {
+            Header = "完成待办提示音",
+            IsOn = _startupViewPrefs.CompletionSoundEnabled,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(soundToggle, "SettingsCompletionSound");
+        soundToggle.Toggled += (_, _) =>
+        {
+            _startupViewPrefs.CompletionSoundEnabled = soundToggle.IsOn;
+            _startupViewPrefsStore.Save(_startupViewPrefs);
+        };
+
         var widgetToggle = new ToggleSwitch
         {
             Header = "显示桌面悬浮挂件",
@@ -3842,6 +3854,7 @@ public sealed partial class MainWindow : Window
         panel.Children.Add(serviceHint);
         panel.Children.Add(startupToggle);
         panel.Children.Add(widgetToggle);
+        panel.Children.Add(soundToggle);
         panel.Children.Add(startupViewCombo);
         panel.Children.Add(startupViewHint);
         panel.Children.Add(myDayModeCombo);
@@ -5445,18 +5458,6 @@ public sealed partial class MainWindow : Window
         await ViewModel.QuickAddTaskAsync(title);
     }
 
-    private static void PlayTaskInteractionSound(bool isCompleting)
-    {
-        try
-        {
-            ElementSoundPlayer.Play(isCompleting ? ElementSoundKind.Invoke : ElementSoundKind.MovePrevious);
-        }
-        catch
-        {
-            // Ignore audio playback issues in headless or unsupported audio configurations.
-        }
-    }
-
     private async void OnTaskRowToggleCompletedClick(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string taskId })
@@ -5465,7 +5466,7 @@ public sealed partial class MainWindow : Window
         if (_isSharedMode)
             await ToggleSharedTaskCompletedAsync(taskId);
         else
-            await TogglePersonalTaskCompletedAsync(taskId);
+            await ViewModel.ToggleTaskCompletedAsync(taskId);
     }
 
     private async void OnTaskRowToggleImportantClick(object sender, RoutedEventArgs e)
@@ -5502,15 +5503,6 @@ public sealed partial class MainWindow : Window
             ShowSharedTaskContextMenu(element, sharedDirect, e.GetPosition(element));
             e.Handled = true;
         }
-    }
-
-    private async Task TogglePersonalTaskCompletedAsync(string taskId)
-    {
-        var existing = ViewModel.ActiveTasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase))
-            ?? ViewModel.CompletedTasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
-        var isCompleting = existing is null || !existing.IsCompleted;
-        await ViewModel.ToggleTaskCompletedAsync(taskId);
-        PlayTaskInteractionSound(isCompleting);
     }
 
     private void OnTaskSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -5576,7 +5568,7 @@ public sealed partial class MainWindow : Window
     private async void OnInspectorToggleCompleteClick(object sender, RoutedEventArgs e)
     {
         if (ViewModel.SelectedTask is { } task)
-            await TogglePersonalTaskCompletedAsync(task.Id);
+            await ViewModel.ToggleTaskCompletedAsync(task.Id);
     }
 
     private async void OnInspectorToggleMyDayClick(object sender, RoutedEventArgs e) =>
@@ -7571,7 +7563,6 @@ public sealed partial class MainWindow : Window
             var isCompleting = !val.IsCompleted;
             var next = val with { Status = isCompleting ? TodoStatus.Completed : TodoStatus.NotStarted };
             await ExecuteSharedMutationAsync(existing.Id, existing.Version, next, subject);
-            PlayTaskInteractionSound(isCompleting);
         }
     }
 
@@ -8294,6 +8285,10 @@ public sealed partial class MainWindow : Window
 
         var seq = _sharedCacheOrder.NextSequence();
         var originStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
+        var completing = value?.IsCompleted == true
+            && IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
+            && _activeSharedSnapshot?.List.MembershipInstanceId == membershipInstanceId
+            && _activeSharedSnapshot.Tasks.Any(t => t.Id == taskId && t.Version == expectedVersion && t.Value?.IsCompleted == false);
         try
         {
             var outcome = await _app.SharedApiClient.MutateTaskAsync(
@@ -8306,6 +8301,33 @@ public sealed partial class MainWindow : Window
                 subject);
             if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
                 await LoadSharedSnapshotAsync(listId, forceRefresh: true);
+            if (completing && outcome.Task is { IsCompleted: true, DeletedAt: null }
+                && IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
+                && _activeSharedSnapshot?.List.MembershipInstanceId == membershipInstanceId)
+            {
+                var isSuperseded = false;
+                var snapshotRevision = ParseSharedRevision(_activeSharedSnapshot.List.ListRevision);
+                var outcomeRevision = ParseSharedRevision(outcome.ListRevision);
+                var current = _activeSharedSnapshot.Tasks.FirstOrDefault(t => t.Id == taskId);
+                if (snapshotRevision.HasValue && outcomeRevision.HasValue)
+                {
+                    if (snapshotRevision.Value >= outcomeRevision.Value)
+                    {
+                        isSuperseded = current is null
+                            || current.DeletedAt is not null
+                            || current.Version > outcome.Task.Version
+                            || !current.IsCompleted;
+                    }
+                }
+                else if (current is not null)
+                {
+                    isSuperseded = current.DeletedAt is not null
+                        || current.Version > outcome.Task.Version
+                        || !current.IsCompleted;
+                }
+                if (!isSuperseded)
+                    CompletionSound.Play();
+            }
             return new SharedMutationResult(true, outcome.Task?.Version, false);
         }
         catch (SharedApiException ex) when (ex.Code == "not_a_member")

@@ -97,6 +97,7 @@ class TodoRepository(
     private val onSyncRequested: () -> Unit = {},
     private val onReauthRequired: (message: String?, uid: String, sessionId: String?) -> Unit = { _, _, _ -> },
     private val apiClient: TodoApiClient? = null,
+    private val onTaskCompleted: () -> Unit = {},
 ) {
     private val lock = Any()
     private val _snapshot = MutableStateFlow(TodoUiSnapshot())
@@ -666,6 +667,7 @@ class TodoRepository(
                 MutationDraft.Apply(nextJson)
             } ?: return null
             _snapshot.value = buildSnapshot(uid)
+            if (previousStatus != TodoStatus.COMPLETED) onTaskCompleted()
             completed
         }
         notifyMutated()
@@ -710,6 +712,7 @@ class TodoRepository(
             if (res != null) {
                 completionResult = res
                 _snapshot.value = buildSnapshot(uid)
+                if (status == TodoStatus.COMPLETED) onTaskCompleted()
                 didMutate = true
                 res.updatedParent.toTaskItemOrNull()
             } else {
@@ -825,6 +828,7 @@ class TodoRepository(
             }
             if (res != null) {
                 _snapshot.value = buildSnapshot(uid)
+                onTaskCompleted()
                 didMutate = true
             }
         }
@@ -948,6 +952,7 @@ class TodoRepository(
         if (title != null && !isValidTitle(title.trim())) return null
         val record = synchronized(lock) {
             val uid = activeUid
+            var newlyCompleted = false
             val res = syncEngine.completeTaskWithRecurrence(
                 uid = uid,
                 taskId = taskId,
@@ -955,6 +960,7 @@ class TodoRepository(
             ) { persisted ->
                 val rawJson = persisted?.valueJson ?: return@completeTaskWithRecurrence MutationDraft.Abort
                 if (persisted.deletedAt != null) return@completeTaskWithRecurrence MutationDraft.Abort
+                newlyCompleted = completed == true && !TodoJson.parseTaskValue(rawJson).isCompleted
                 val resolvedChecklistPatch = if (checklistChanges.isNotEmpty()) {
                     val currentParsed = TodoJson.parseTaskValue(rawJson)
                     OptionalPatch.Set(applyChecklistChanges(checklistChanges, currentParsed.checklistItems))
@@ -985,6 +991,7 @@ class TodoRepository(
                 MutationDraft.Apply(nextJson)
             } ?: return null
             _snapshot.value = buildSnapshot(uid)
+            if (newlyCompleted) onTaskCompleted()
             res.updatedParent
         }
         notifyMutated()
@@ -1597,6 +1604,7 @@ class TodoRepository(
             }
             if (updatedCount > 0) {
                 _snapshot.value = buildSnapshot(uid)
+                if (completed) onTaskCompleted()
             }
         }
         if (updatedCount > 0) {

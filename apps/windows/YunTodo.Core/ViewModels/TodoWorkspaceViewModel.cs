@@ -50,6 +50,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     private readonly TodoRepository _repository;
     private readonly Func<TodoSyncEngine?> _syncEngineProvider;
     private readonly Func<DateOnly> _todayProvider;
+    private readonly Action? _playCompletionSound;
 
     private TodoSmartFilter _currentFilter = TodoSmartFilter.MyDay;
     private readonly Dictionary<string, TodoTaskSortOptions> _sortByKey = new(StringComparer.OrdinalIgnoreCase);
@@ -506,8 +507,10 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public TodoWorkspaceViewModel(
         TodoRepository repository,
         Func<TodoSyncEngine?> syncEngineProvider,
-        Func<DateOnly>? todayProvider = null)
+        Func<DateOnly>? todayProvider = null,
+        Action? playCompletionSound = null)
     {
+        _playCompletionSound = playCompletionSound;
         _repository = repository;
         _syncEngineProvider = syncEngineProvider;
         _todayProvider = todayProvider ?? (() => DateOnly.FromDateTime(DateTime.Now));
@@ -963,15 +966,20 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     public async Task ToggleTaskCompletedAsync(string taskId, CancellationToken cancellationToken = default)
     {
-        await _repository.ToggleTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);
+        var generation = _repository.PartitionGeneration;
+        var result = await _repository.ToggleTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);
         await ReloadSnapshotAsync(cancellationToken);
+        if (result?.NewlyCompleted == true && generation == _repository.PartitionGeneration)
+            _playCompletionSound?.Invoke();
     }
 
     public async Task<bool> MarkTaskCompletedAsync(string taskId, CancellationToken cancellationToken = default)
     {
+        var generation = _repository.PartitionGeneration;
         var modified = await _repository.MarkTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);
-        if (modified)
-            await ReloadSnapshotAsync(cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+        if (modified && generation == _repository.PartitionGeneration)
+            _playCompletionSound?.Invoke();
         return modified;
     }
 
@@ -1581,9 +1589,14 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         bool completed,
         CancellationToken cancellationToken = default)
     {
+        var generation = _repository.PartitionGeneration;
         var count = await _repository.BatchSetTasksCompletedAsync(taskIds, completed, _todayProvider(), cancellationToken);
         if (count > 0)
+        {
             await ReloadSnapshotAsync(cancellationToken);
+            if (completed && generation == _repository.PartitionGeneration)
+                _playCompletionSound?.Invoke();
+        }
         return count;
     }
 

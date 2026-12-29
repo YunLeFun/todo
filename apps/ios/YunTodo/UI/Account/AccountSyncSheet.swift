@@ -41,7 +41,7 @@ struct AccountSyncSheet: View {
     @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String?
     @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
     private var myDayStrategyRaw: String = MyDayDisplayStrategy.includeOverdue.rawValue
-    @AppStorage(TodoFeedbackPreferences.soundEnabledKey) private var completionSoundEnabled: Bool = true
+    @AppStorage(TodoFeedbackPreferences.soundEnabledKey, store: TodoFeedbackPreferences.soundDefaults) private var completionSoundEnabled: Bool = true
     @AppStorage(TodoFeedbackPreferences.hapticsEnabledKey) private var completionHapticsEnabled: Bool = true
 
     var body: some View {
@@ -217,15 +217,11 @@ struct AccountSyncSheet: View {
                                 systemImage: "speaker.wave.2.fill",
                                 color: .pink
                             )
-                            Text("完成音效")
+                            Text("完成待办提示音")
                         }
                     }
                     .tint(TodoColors.accent)
-                    .onChange(of: completionSoundEnabled) { _, newValue in
-                        if newValue {
-                            TodoFeedbackEngine.shared.playCompletionSoundPreview()
-                        }
-                    }
+                    .accessibilityIdentifier("completion_sound_toggle")
 
                     Toggle(isOn: $completionHapticsEnabled) {
                         HStack(spacing: 12) {
@@ -245,7 +241,7 @@ struct AccountSyncSheet: View {
                 } header: {
                     Text("声音与触感")
                 } footer: {
-                    Text("完成音效遵循设备静音键设置，并会与正在播放的音乐或播客自然混音。")
+                    Text("完成待办提示音遵循设备静音键设置，并会与正在播放的音乐或播客自然混音。")
                 }
 
                 Section {

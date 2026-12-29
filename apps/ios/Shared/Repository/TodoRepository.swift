@@ -76,6 +76,7 @@ final class TodoRepository {
     private let syncEngine: TodoSyncEngine
     private let activeUidDefaults: UserDefaults
     private let groupPreferencesStore: ListGroupPreferencesStore
+    @ObservationIgnored var onTaskCompleted: () -> Void = {}
     private let onDataChanged: () -> Void
     private let onSyncRequested: () -> Void
     private let onReauthRequired: (_ message: String?, _ uid: String, _ sessionId: String?) -> Void
@@ -531,6 +532,7 @@ final class TodoRepository {
             lastActionError = nil
             snapshot = buildSnapshot(uid: activeUid)
             notifyMutated()
+            if result.newlyCompleted { onTaskCompleted() }
             return TaskCompletionOutcome(
                 task: parentTask,
                 spawnedNextId: result.spawnedSuccessor?.id
@@ -542,7 +544,7 @@ final class TodoRepository {
     }
 
     @discardableResult
-    func setTaskStatus(taskId: String, status: TodoStatus, today: Date = Date()) -> TodoTaskItem? {
+    func setTaskStatus(taskId: String, status: TodoStatus, today: Date = Date(), isUndo: Bool = false) -> TodoTaskItem? {
         do {
             let result = try syncEngine.applyTaskCompletionTransition(
                 uid: activeUid,
@@ -557,6 +559,7 @@ final class TodoRepository {
             lastActionError = nil
             snapshot = buildSnapshot(uid: activeUid)
             notifyMutated()
+            if !isUndo && result.newlyCompleted { onTaskCompleted() }
             return task
         } catch {
             lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -720,6 +723,7 @@ final class TodoRepository {
             lastActionError = nil
             snapshot = buildSnapshot(uid: activeUid)
             notifyMutated()
+            if result.newlyCompleted { onTaskCompleted() }
             return toTaskItem(result.updatedParent)
         } catch {
             lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -951,7 +955,7 @@ final class TodoRepository {
         previousStatus: TodoStatus,
         spawnedChildId: String?
     ) -> Bool {
-        guard let restored = setTaskStatus(taskId: taskId, status: previousStatus) else {
+        guard let restored = setTaskStatus(taskId: taskId, status: previousStatus, isUndo: true) else {
             return false
         }
         if let spawnedChildId,
@@ -1432,7 +1436,9 @@ final class TodoRepository {
             localOnly: isLocalOnly,
             today: today
         )
-        return applyBatchResult(result)
+        let count = applyBatchResult(result)
+        if completed && count > 0 { onTaskCompleted() }
+        return count
     }
 
     @discardableResult
@@ -1489,6 +1495,7 @@ final class TodoRepository {
     }
 
     func batchSetTasksCompletedAsync(taskIds: [String], completed: Bool, today: Date = Date()) async -> Int {
+        let capturedSession = activeSessionId
         let capturedUid = activeUid
         let capturedLocalOnly = isLocalOnly
         let engine = syncEngine
@@ -1503,7 +1510,9 @@ final class TodoRepository {
             )
         }.value
         guard activeUid == capturedUid else { return 0 }
-        return applyBatchResult(result)
+        let count = applyBatchResult(result)
+        if completed && count > 0 && capturedSession == activeSessionId { onTaskCompleted() }
+        return count
     }
 
     func batchSetTasksImportantAsync(taskIds: [String], important: Bool) async -> Int {

@@ -77,6 +77,12 @@ struct ToggleTaskWidgetIntent: AppIntent {
             today: now
         )
 
+        #if TODO_FEEDBACK || TODO_WIDGET
+        if result?.newlyCompleted == true, TodoConfig.readSharedActiveUidStrict() == targetUid {
+            await MainActor.run { TodoFeedbackEngine.shared.playCompletionSound() }
+        }
+        #endif
+
         if updateNotifications, let result {
             await SharedReminderHelper.applyCompletionTransition(
                 result,

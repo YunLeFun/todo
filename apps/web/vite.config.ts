@@ -137,7 +137,7 @@ export default defineConfig(({ mode }) => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,woff2}'],
+          globPatterns: ['**/*.{js,css,html,woff2,wav}'],
           globIgnores: [
             '**/assets/AuthCallbackView-*.js',
             '**/assets/MicrosoftImportCallbackView-*.js',

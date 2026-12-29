@@ -38,7 +38,10 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35])
 class TodoRepositoryTest {
 
-    private fun createRepository(onChanged: () -> Unit = {}): TodoRepository {
+    private fun createRepository(
+        onCompleted: () -> Unit = {},
+        onChanged: () -> Unit = {},
+    ): TodoRepository {
         val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
         val noopApi = object : TodoApiClient {
             override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?) =
@@ -51,7 +54,45 @@ class TodoRepositoryTest {
             localStore = store,
             syncEngine = TodoSyncEngine(store, noopApi),
             onDataChanged = onChanged,
+            onTaskCompleted = onCompleted,
         )
+    }
+
+    @Test
+    fun chimeOnlyAfterLocalCompletion() {
+        val context: android.app.Application = RuntimeEnvironment.getApplication()
+        var plays = 0
+        val sound = CompletionSound(context) { plays++ }
+        assertTrue(sound.enabled)
+        val repo = createRepository(onCompleted = sound::onCompleted)
+        val id = repo.createTask(title = "提示音")!!.id
+        repo.toggleTaskCompleted(id)
+        assertEquals(1, plays)
+        repo.setTaskStatus(id, TodoStatus.COMPLETED)
+        repo.toggleTaskCompleted(id)
+        repo.undoTaskCompletion(id, TodoStatus.COMPLETED)
+        repo.toggleTaskCompleted("missing")
+        assertFalse(repo.completeTaskFromWidget(id, "wrong-account"))
+        assertEquals(1, plays)
+
+        repo.setTaskStatus(id, TodoStatus.NOT_STARTED)
+        assertTrue(repo.completeTaskFromWidget(id, repo.activeUid))
+        assertFalse(repo.completeTaskFromWidget(id, repo.activeUid))
+        assertEquals(2, plays)
+        sound.enabled = false
+        assertFalse(CompletionSound(context).enabled)
+        repo.updateTask(id, completed = false)
+        repo.updateTask(id, completed = true)
+        sound.enabled = true
+        repo.setActiveSession("other", "session")
+        val remote = TodoRecord(
+            id = "remote", kind = TodoRecordKind.TASK, version = 1,
+            valueJson = """{"title":"同步完成","status":"completed"}""",
+            updatedAt = "2026-12-01T12:00:00Z",
+        )
+        assertTrue(repo.applyAuthoritativeServerRecord("other", remote))
+        repo.setActiveSession("local", null)
+        assertEquals(2, plays)
     }
 
     @Test
