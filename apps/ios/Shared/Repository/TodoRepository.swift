@@ -17,6 +17,20 @@ nonisolated struct TodoUiSnapshot: Equatable, Sendable {
     var deferredTaskErrors: [String: String] = [:]
     var lastSyncedAt: Int64?
 
+    var quickAddLists: [TodoListItem] {
+        guard lists.count > 1 else { return lists }
+        var latest: [String: Int64] = [:]
+        func record(_ id: String, _ createdAt: String?) {
+            guard let time = createdAt.flatMap(TodoSortMode.timestampMillis) else { return }
+            latest[id] = max(latest[id] ?? .min, time)
+        }
+        for list in lists { record(list.id, list.createdAt) }
+        for task in tasks {
+            if let id = task.value.listId { record(id, task.createdAt) }
+        }
+        return lists.sorted { (latest[$0.id] ?? .min) > (latest[$1.id] ?? .min) }
+    }
+
     var ungroupedLists: [TodoListItem] {
         groupPreferences.orderedLists(lists.filter { $0.sidebarGroup == nil }, in: nil)
     }

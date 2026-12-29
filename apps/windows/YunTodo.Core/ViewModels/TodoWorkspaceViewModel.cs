@@ -1296,6 +1296,22 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public IReadOnlyList<TodoTaskItem> GetActiveReminderTasks() =>
         _allTasks.Where(t => !t.IsCompleted && t.IsReminderOn && t.ReminderDateTime is not null).ToList();
 
+    public IReadOnlyList<TodoListItem> GetQuickAddLists()
+    {
+        var latest = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+        void Record(string id, string? createdAt)
+        {
+            if (CompletedCleanupTimestampHelper.ParseTimestamp(createdAt) is { } time && time > latest.GetValueOrDefault(id))
+                latest[id] = time;
+        }
+        foreach (var list in CustomLists)
+            Record(list.Id, list.CreatedAt);
+        foreach (var task in _allTasks)
+            if (task.ListId is { } id)
+                Record(id, task.CreatedAt);
+        return CustomLists.OrderByDescending(list => latest.GetValueOrDefault(list.Id)).ToList();
+    }
+
     public IReadOnlyList<TodoTaskItem> GetAllTasksSnapshot() => _allTasks;
 
     public IReadOnlyList<TodoTaskItem> GetWidgetTasks(TodoSmartFilter filter, int maxCount = 30) =>

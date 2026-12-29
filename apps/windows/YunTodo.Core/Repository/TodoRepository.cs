@@ -13,6 +13,7 @@ public sealed record TodoListItem(
     int ActiveTaskCount
 )
 {
+    public string? CreatedAt { get; init; }
     public string ActiveTaskCountText => ActiveTaskCount.ToString();
 }
 
@@ -315,7 +316,7 @@ public sealed class TodoRepository : IAsyncDisposable
         {
             var inputs = await store.LoadSnapshotInputsAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
 
-            var parsedLists = new List<(string Id, TodoListValue Value, long Version)>();
+            var parsedLists = new List<(string Id, TodoListValue Value, long Version, string? CreatedAt)>();
             var tasks = new List<TodoTaskItem>();
             var listCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
@@ -332,7 +333,7 @@ public sealed class TodoRepository : IAsyncDisposable
                 {
                     var listVal = TodoJson.ParseListValue(rec.ValueJson);
                     if (listVal is not null)
-                        parsedLists.Add((rec.Id, listVal, rec.Version));
+                        parsedLists.Add((rec.Id, listVal, rec.Version, rec.CreatedAt));
                 }
                 else
                 {
@@ -372,7 +373,7 @@ public sealed class TodoRepository : IAsyncDisposable
                     l.Value.Title,
                     l.Value.Group,
                     l.Version,
-                    listCounts.TryGetValue(l.Id, out var c) ? c : 0))
+                    listCounts.TryGetValue(l.Id, out var c) ? c : 0) { CreatedAt = l.CreatedAt })
                 .ToList();
 
             int migratableGuestCount;

@@ -29,6 +29,26 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task QuickAddPromotesNewListsAndLatestTaskWithoutReorderingSidebar()
+    {
+        var today = new DateOnly(2026, 12, 14);
+        await using var repo = new TodoRepository(_tempDir);
+        var vm = new TodoWorkspaceViewModel(repo, () => null, () => today);
+        await vm.InitializeAsync(TodoDeploymentConfig.Official, AuthSnapshot.Guest);
+
+        var first = await repo.CreateListAsync("A");
+        var second = await repo.CreateListAsync("B");
+        await vm.ReloadSnapshotAsync();
+        var original = vm.CustomLists.Select(l => l.Id).ToArray();
+        Assert.Equal(second, vm.GetQuickAddLists()[0].Id);
+        Assert.Equal(original, vm.CustomLists.Select(l => l.Id));
+
+        await repo.CreateTaskAsync("写周报", listId: first, today: today);
+        await vm.ReloadSnapshotAsync();
+        Assert.Equal(first, vm.GetQuickAddLists()[0].Id);
+    }
+
+    [Fact]
     public async Task SetAndRemoveListGroupSetsRemoveGroupOutboxFlag()
     {
         await using var repo = new TodoRepository(_tempDir);

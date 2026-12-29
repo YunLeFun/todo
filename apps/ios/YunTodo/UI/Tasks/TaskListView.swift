@@ -443,7 +443,7 @@ struct TaskListView: View {
         ZStack {
             QuickAddBar(
                 activeFilter: filter,
-                lists: snapshot.lists,
+                lists: snapshot.quickAddLists,
                 selectedTag: selectedTag,
                 onSubmit: onQuickAdd
             )

@@ -154,7 +154,7 @@ nonisolated extension TodoSortMode {
         let timestamp: Int64
     }
 
-    private static func timestampMillis(_ raw: String) -> Int64? {
+    static func timestampMillis(_ raw: String) -> Int64? {
         // Wire values are UTC with seconds or milliseconds. Check yyyy-MM-ddTHH:mm:ss
         // because ISO8601FormatStyle can silently roll invalid times into the next day.
         let length = raw.utf8.count

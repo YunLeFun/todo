@@ -9,6 +9,7 @@ import `fun`.yunle.todo.data.shared.SharedTaskValue
 import `fun`.yunle.todo.data.shared.SharedTaskDueDate
 import `fun`.yunle.todo.data.model.SmartAddRouting
 import `fun`.yunle.todo.data.model.TodoListItem
+import `fun`.yunle.todo.data.model.quickAddLists
 import `fun`.yunle.todo.data.model.TodoTagHelper
 import android.Manifest
 import android.content.Context
@@ -150,6 +151,9 @@ fun SmartAddSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val authSnapshot by authManager.snapshot.collectAsState()
     val repoSnapshot by repository.snapshot.collectAsState()
+    val targetLists = remember(repoSnapshot.lists, repoSnapshot.tasks) {
+        quickAddLists(repoSnapshot.lists, repoSnapshot.tasks)
+    }
 
     val start = remember { origin }
 
@@ -1053,7 +1057,7 @@ fun SmartAddSheet(
                         SmartDraftCard(
                             draft = draft,
                             enabled = !busy,
-                            personalLists = repoSnapshot.lists,
+                            personalLists = targetLists,
                             sharedLists = inventory.lists,
                             onTitleChange = { nextTitle ->
                                 val clipped = nextTitle.take(200)

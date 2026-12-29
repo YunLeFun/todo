@@ -872,7 +872,7 @@ internal static class SmartAddDialogHelper
 
                 var sharedLists = getSharedLists();
                 var targets = new List<(string Label, string? Id, string? Membership)> { ("收集箱", null, null) };
-                foreach (var list in viewModel.CustomLists)
+                foreach (var list in viewModel.GetQuickAddLists())
                     targets.Add((list.Title, list.Id, null));
                 foreach (var list in sharedLists)
                     targets.Add(("共享 · " + list.Title, list.Id, list.MembershipInstanceId ?? ""));

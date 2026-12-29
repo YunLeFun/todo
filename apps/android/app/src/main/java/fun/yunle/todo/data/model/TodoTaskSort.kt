@@ -96,3 +96,16 @@ internal fun sortSharedTasks(
         },
     )
 }
+
+// Only creation counts, so completing a task or reordering the sidebar won't promote a list.
+fun quickAddLists(lists: List<TodoListItem>, tasks: List<TodoTaskItem>): List<TodoListItem> {
+    if (lists.size < 2) return lists
+    val latest = mutableMapOf<String, Long>()
+    fun record(id: String, createdAt: String?) {
+        val time = createdAt?.let { CompletedCleanupTimestampHelper.parseEpochMillis(it) } ?: return
+        latest[id] = maxOf(latest[id] ?: Long.MIN_VALUE, time)
+    }
+    lists.forEach { record(it.id, it.createdAt) }
+    tasks.forEach { task -> task.value.listId?.let { record(it, task.createdAt) } }
+    return lists.sortedByDescending { latest[it.id] }
+}

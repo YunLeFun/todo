@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.TodoListItem
+import `fun`.yunle.todo.data.model.quickAddLists
 import `fun`.yunle.todo.ui.theme.TodoTheme
 import `fun`.yunle.todo.widget.TodoWidgetUpdater
 
@@ -392,7 +393,7 @@ private fun QuickAddOverlay(
                 }
 
                 QuickAddChipsRow(
-                    lists = snapshot.lists,
+                    lists = remember(snapshot.lists, snapshot.tasks) { quickAddLists(snapshot.lists, snapshot.tasks) },
                     enabled = !isSaving,
                     inMyDay = inMyDay,
                     dueToday = dueToday,

@@ -96,6 +96,21 @@ const { showToast } = useToast()
 const { uid, sessionId, isAuthenticated, startLogin, displayName } = useAuth()
 
 const shared = useSharedListsStore()
+const quickAddLists = computed(() => {
+  const latest = new Map<string, number>()
+  function record(id: string, createdAt: string | null) {
+    const time = Date.parse(createdAt ?? '')
+    if (Number.isFinite(time))
+      latest.set(id, Math.max(latest.get(id) ?? -Infinity, time))
+  }
+  for (const list of store.lists)
+    record(list.id, list.createdAt)
+  for (const task of store.tasks) {
+    if (task.value.listId)
+      record(task.value.listId, task.createdAt)
+  }
+  return [...store.lists].sort((a, b) => (latest.get(b.id) ?? -Infinity) - (latest.get(a.id) ?? -Infinity))
+})
 
 function resolveSharedMembership(listId: string): string {
   const summary = shared.lists.find(l => l.id === listId)
@@ -1023,7 +1038,7 @@ async function submit() {
                       <option :value="encodePersonalTarget()">
                         收集箱
                       </option>
-                      <option v-for="l in store.lists" :key="l.id" :value="encodePersonalTarget(l.id)">
+                      <option v-for="l in quickAddLists" :key="l.id" :value="encodePersonalTarget(l.id)">
                         {{ l.title }}
                       </option>
                       <option v-for="l in shared.lists" :key="`s:${l.id}`" :value="encodeSharedTarget(l.id, resolveSharedMembership(l.id))">

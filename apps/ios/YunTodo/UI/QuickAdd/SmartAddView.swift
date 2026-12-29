@@ -1994,7 +1994,7 @@ private struct SmartDraftCard: View {
 
     private var targetMenuChip: some View {
         let shared = container.sharedListsStore.lists
-        let personal = container.repository.snapshot.lists
+        let personal = container.repository.snapshot.quickAddLists
         let display = targetDisplay
         let iconName = draft.membership != nil ? "person.2" : (draft.listId == nil ? "tray" : "list.bullet")
 
