@@ -2237,7 +2237,7 @@ private fun TaskListPane(
                                 modifier = Modifier.testTag("android_myday_strategy_button"),
                             ) {
                                 Icon(
-                                    painter = painterResource(R.drawable.ic_sort),
+                                    painter = painterResource(R.drawable.ic_tune),
                                     contentDescription = "切换我的一天展示规则",
                                     tint = if (myDayDisplayMode != MyDayDisplayMode.INCLUDE_OVERDUE) {
                                         MaterialTheme.colorScheme.primary

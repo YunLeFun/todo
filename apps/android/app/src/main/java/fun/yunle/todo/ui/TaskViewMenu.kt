@@ -104,7 +104,7 @@ internal fun TaskViewMenu(state: TaskViewState, planned: Boolean = false) {
                 modifier = Modifier.size(20.dp),
             )
         }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, modifier = Modifier.width(240.dp)) {
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, modifier = Modifier.width(264.dp)) {
             if (!planned) {
                 MenuHeading("分组")
                 TaskViewOption("平铺", "task_group_flat", !grouped) { state.selectGroup(TaskViewMode.FLAT) }
@@ -124,7 +124,7 @@ internal fun TaskViewMenu(state: TaskViewState, planned: Boolean = false) {
                             Column {
                                 Text("忽略整理操作")
                                 Text(
-                                    if (state.shared) "标签、指派或日期变更不影响排序" else "移动清单、改标签或日期不影响排序",
+                                    if (state.shared) "修改标签、指派或日期不影响排序" else "修改清单、标签或日期不影响排序",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
