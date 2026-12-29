@@ -80,6 +80,7 @@ export interface SharedTaskRecord {
   updatedByUid: string
   completedByUid: string | null
   completedAt: string | null
+  lastActivityAt?: string
   createdAt: string
   updatedAt: string
   deletedAt: string | null

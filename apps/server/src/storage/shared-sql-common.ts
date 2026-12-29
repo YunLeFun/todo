@@ -66,6 +66,7 @@ export interface RawSharedTaskRow {
   updated_by_uid: string
   completed_by_uid: string | null
   completed_at: string | null
+  last_activity_at?: string | null
   created_at: string
   updated_at: string
   deleted_at: string | null
@@ -94,6 +95,7 @@ export function mapSharedTaskRow(row: RawSharedTaskRow): SharedTaskRecord {
     updatedByUid: row.updated_by_uid,
     completedByUid: row.completed_by_uid ?? null,
     completedAt: row.completed_at ?? null,
+    lastActivityAt: row.last_activity_at ?? row.updated_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     deletedAt: row.deleted_at ?? null,

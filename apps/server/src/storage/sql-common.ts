@@ -199,6 +199,32 @@ export function mapUserRow(row: RawUserRow): StoredUser {
   }
 }
 
+// Keep the comparison in the conditional UPDATE so D1 needs no pre-read and
+// concurrent writes cannot freeze the wrong version. Compare JSON paths and
+// scalars for nested items: key order differs across native JSON encoders.
+// The two bindings are the next update timestamp and the incoming value JSON.
+// Attachment commits/deletes use their own server-only write paths.
+export const NEXT_TASK_ACTIVITY_SQL = `(
+  SELECT CASE WHEN incoming IS NULL THEN last_activity_at WHEN
+    json_extract(value_json, '$.title') IS NOT json_extract(incoming, '$.title')
+    OR json_extract(value_json, '$.status') IS NOT json_extract(incoming, '$.status')
+    OR COALESCE(json_extract(value_json, '$.importance'), 'normal') IS NOT COALESCE(json_extract(incoming, '$.importance'), 'normal')
+    OR COALESCE(json_extract(value_json, '$.body.contentType'), 'text') IS NOT COALESCE(json_extract(incoming, '$.body.contentType'), 'text')
+    OR COALESCE(json_extract(value_json, '$.body.content'), CASE WHEN json_type(value_json, '$.body') = 'text' THEN json_extract(value_json, '$.body') END, '')
+       IS NOT COALESCE(json_extract(incoming, '$.body.content'), CASE WHEN json_type(incoming, '$.body') = 'text' THEN json_extract(incoming, '$.body') END, '')
+    OR EXISTS (
+      SELECT 1 FROM (
+        SELECT fullkey, type, atom FROM json_tree(json_extract(value_json, '$.checklistItems', '$.linkedResources'))
+        UNION ALL
+        SELECT fullkey, type, atom FROM json_tree(json_extract(incoming, '$.checklistItems', '$.linkedResources'))
+      )
+      WHERE fullkey NOT IN ('$', '$[0]', '$[1]')
+      GROUP BY fullkey, type, atom HAVING COUNT(*) = 1
+    )
+    THEN ? ELSE COALESCE(last_activity_at, updated_at) END
+  FROM (SELECT ? AS incoming)
+)`
+
 export interface RawTodoRecordRow {
   uid: string
   id: string
@@ -207,6 +233,7 @@ export interface RawTodoRecordRow {
   value_json: string | null
   list_id: string | null
   created_at?: string | null
+  last_activity_at?: string | null
   updated_at: string
   deleted_at: string | null
   change_seq: number
@@ -232,19 +259,22 @@ export function mapTodoRow(row: RawTodoRecordRow): TodoRecord {
       ? JSON.parse(row.value_json)
       : null,
     createdAt: row.created_at ?? null,
+    ...(row.kind === 'task'
+      ? { lastActivityAt: row.last_activity_at ?? row.updated_at }
+      : {}),
     updatedAt: row.updated_at,
     deletedAt: row.deleted_at ?? null,
   }
 }
 
 export function resolveImportRecordTimestamps(
-  item: { createdAt?: string | null, updatedAt?: string | null },
+  item: { createdAt?: string | null, updatedAt?: string | null, lastActivityAt?: string | null },
   nowIso: string,
-): { createdAt: string | null, updatedAt: string } {
+): { createdAt: string | null, updatedAt: string, lastActivityAt: string } {
   const hasCreated = item.createdAt !== undefined && item.createdAt !== null
   const hasUpdated = item.updatedAt !== undefined && item.updatedAt !== null
   if (!hasCreated && !hasUpdated)
-    return { createdAt: nowIso, updatedAt: nowIso }
+    return { createdAt: nowIso, updatedAt: nowIso, lastActivityAt: nowIso }
   let updatedAt = item.updatedAt ?? nowIso
   const nowMs = Date.parse(nowIso)
   const updatedMs = Date.parse(updatedAt)
@@ -259,7 +289,14 @@ export function resolveImportRecordTimestamps(
     if (Number.isFinite(createdMs) && Number.isFinite(effectiveUpdatedMs) && createdMs > effectiveUpdatedMs)
       createdAt = updatedAt
   }
-  return { createdAt, updatedAt }
+  const activity = item.lastActivityAt ?? updatedAt
+  const activityMs = Date.parse(activity)
+  const lastActivityAt = !Number.isFinite(activityMs) || activityMs > Date.parse(updatedAt)
+    ? updatedAt
+    : createdAt && activityMs < Date.parse(createdAt)
+      ? createdAt
+      : activity
+  return { createdAt, updatedAt, lastActivityAt }
 }
 
 export function buildEffectiveValueJson(

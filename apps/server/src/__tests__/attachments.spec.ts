@@ -25,7 +25,11 @@ const MIGRATION_0012 = readFileSync(
   fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href),
   'utf8',
 )
-const MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0004}\n\n${MIGRATION_0012}`
+const MIGRATION_0013 = readFileSync(
+  fileURLToPath(new URL('../../migrations/0013_todo_last_activity.sql', import.meta.url).href),
+  'utf8',
+)
+const MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0004}\n\n${MIGRATION_0012}\n\n${MIGRATION_0013}`
 
 function makeValidPngBytes(width = 8, height = 8, extraTail: number[] = []): Uint8Array {
   // Full minimal PNG structure: signature (8) + IHDR chunk (25) + IDAT chunk (12) + IEND chunk (12) + optional extra bytes
@@ -567,7 +571,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos attachment routes & quo
       expect(commitRes.status).toBe(200)
       const committed = await commitRes.json() as {
         attachment: { id: string, name: string, size: number, sha256: string, contentType: string, width?: number, height?: number }
-        record: { id: string, version: number, value: { attachments?: Array<{ id: string }> } }
+        record: { updatedAt: string, lastActivityAt: string, id: string, version: number, value: { attachments?: Array<{ id: string }> } }
       }
       expect(committed.attachment).toMatchObject({
         id: presigned.attachmentId,
@@ -579,6 +583,10 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos attachment routes & quo
         height: 600,
       })
       expect(committed.record.version).toBe(2)
+      expect(committed.record).toMatchObject({
+        lastActivityAt: expect.any(String),
+      })
+      expect(committed.record.lastActivityAt).toBe(committed.record.updatedAt)
       expect(committed.record.value.attachments?.map(a => a.id)).toEqual([presigned.attachmentId])
 
       // Staging object copied to immutable todo/ path and staging removed
@@ -649,9 +657,13 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos attachment routes & quo
       })
       expect(delRes.status).toBe(200)
       const deletedPayload = await delRes.json() as {
-        record: { version: number, value: { attachments?: unknown[] } }
+        record: { updatedAt: string, lastActivityAt: string, version: number, value: { attachments?: unknown[] } }
       }
       expect(deletedPayload.record.value.attachments ?? []).toEqual([])
+      expect(deletedPayload.record).toMatchObject({
+        lastActivityAt: expect.any(String),
+      })
+      expect(deletedPayload.record.lastActivityAt).toBe(deletedPayload.record.updatedAt)
       expect(deletedKeys).toContain(finalObjectKey)
 
       const postDeleteQuota = await app.request('/v1/todos/attachments/quota', {

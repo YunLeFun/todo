@@ -71,6 +71,7 @@ import {
   mapMicrosoftOAuthStateRow,
   mapTodoRow,
   mapUserRow,
+  NEXT_TASK_ACTIVITY_SQL,
   PRUNE_TODO_MUTATIONS_FOR_ATTEMPT_SQL,
   PRUNE_TODO_MUTATIONS_SQL,
   removeAttachmentFromTaskValue,
@@ -131,7 +132,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           : cursorBigInt.toString()
         const { results } = await db
           .prepare(
-            `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+            `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
              FROM todo_records
              WHERE uid = ? AND change_seq > CAST(? AS INTEGER)
              ORDER BY change_seq ASC
@@ -178,7 +179,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             const cachedRecord = JSON.parse(existingMut.response_json) as TodoRecord
             const currentRow = await db
               .prepare(
-                `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+                `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
                  FROM todo_records WHERE uid = ? AND id = ?`,
               )
               .bind(uid, mutation.id)
@@ -203,7 +204,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         if (mutation.version === 0 && mutation.value === null) {
           const currentRow = await db
             .prepare(
-              `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+              `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
              FROM todo_records WHERE uid = ? AND id = ?`,
             )
             .bind(uid, mutation.id)
@@ -309,6 +310,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
                  END,
                  list_id = ?,
                  updated_at = ?,
+                 last_activity_at = CASE WHEN kind = 'task' THEN ${NEXT_TASK_ACTIVITY_SQL} END,
                  deleted_at = NULL,
                  change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?),
                  attempt_id = ?
@@ -330,6 +332,8 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
               rawValueJson,
               mutation.listId,
               nowIso,
+              nowIso,
+              rawValueJson,
               uid,
               attemptId,
               uid,
@@ -386,7 +390,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           .prepare(
             `INSERT INTO todo_mutations (uid, mutation_id, record_id, kind, request_hash, response_json, created_at)
            SELECT r.uid, ?, r.id, r.kind, ?,
-             json_object(
+             json_patch(json_object(
                'id', r.id,
                'kind', r.kind,
                'version', r.version,
@@ -394,7 +398,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
                'createdAt', r.created_at,
                'updatedAt', r.updated_at,
                'deletedAt', r.deleted_at
-             ),
+             ), CASE WHEN r.kind = 'task' THEN json_object('lastActivityAt', COALESCE(r.last_activity_at, r.updated_at)) ELSE '{}' END),
              ?
            FROM todo_records r
            WHERE r.uid = ? AND r.id = ? AND r.attempt_id = ?`,
@@ -410,7 +414,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
 
         const readRecordStmt = db
           .prepare(
-            `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+            `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
            FROM todo_records WHERE uid = ? AND id = ?`,
           )
           .bind(uid, mutation.id)
@@ -568,7 +572,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           while (true) {
             const { results } = await db
               .prepare(
-                `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+                `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
                FROM todo_records
                WHERE uid = ?
                  AND deleted_at IS NULL
@@ -665,7 +669,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             readStmts.push(
               db
                 .prepare(
-                  `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+                  `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
                    FROM todo_records WHERE uid = ? AND id IN (${placeholders})`,
                 )
                 .bind(uid, ...slice),
@@ -813,6 +817,9 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             value: item.value,
             createdAt: resolvedTs.createdAt,
             updatedAt: resolvedTs.updatedAt,
+            ...(item.kind === 'task'
+              ? { lastActivityAt: resolvedTs.lastActivityAt }
+              : {}),
             deletedAt: null,
           }
           const finalJson = JSON.stringify(finalRecord)
@@ -835,6 +842,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             item.listId,
             resolvedTs.createdAt,
             resolvedTs.updatedAt,
+            item.lastActivityAt ? resolvedTs.lastActivityAt : null,
             uid,
             attemptId,
             uid,
@@ -851,8 +859,8 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           writeStmts.push(
             db
               .prepare(
-                `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id)
-                 SELECT ?, ?, ?, 1, ?, ?, ?, ?, NULL, (SELECT last_seq FROM todo_user_seq WHERE uid = ?), ?
+                `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id)
+                 SELECT ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, (SELECT last_seq FROM todo_user_seq WHERE uid = ?), ?
                  WHERE NOT EXISTS (SELECT 1 FROM todo_records WHERE uid = ? AND id = ?)
                    AND NOT EXISTS (SELECT 1 FROM todo_mutations WHERE uid = ? AND mutation_id = ?)
                    AND (? IS NULL OR EXISTS (SELECT 1 FROM todo_records WHERE uid = ? AND id = ? AND kind = 'list' AND deleted_at IS NULL))${itemLimitSql}
@@ -963,7 +971,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           const placeholders = slice.map(() => '?').join(', ')
           const { results } = await db
             .prepare(
-              `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+              `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
                FROM todo_records WHERE uid = ? AND deleted_at IS NULL AND id IN (${placeholders})`,
             )
             .bind(uid, ...slice)
@@ -2406,6 +2414,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             : `UPDATE todo_records
                  SET version = version + 1,
                      value_json = ?,
+                     last_activity_at = NULL,
                      updated_at = ?,
                      change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
                  WHERE uid = ? AND id = ? AND version = ? AND deleted_at IS NULL
@@ -2559,6 +2568,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
                 `UPDATE todo_records
                  SET version = version + 1,
                      value_json = ?,
+                     last_activity_at = NULL,
                      updated_at = ?,
                      change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
                  WHERE uid = ? AND id = ? AND version = ? AND deleted_at IS NULL

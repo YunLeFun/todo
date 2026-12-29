@@ -2689,6 +2689,12 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               ],
               description: '服务端持有的不可变创建时间（UTC ISO-8601）；历史迁移前记录为 null',
             },
+            lastActivityAt: {
+              type: 'string',
+              format: 'date-time',
+              readOnly: true,
+              description: '最近一次任务内容、重要性或状态变化的时间。整理清单、标签、排序和排期不改变此值。旧记录或旧回执缺失时按 updatedAt 处理。',
+            },
             updatedAt: { type: 'string', format: 'date-time' },
             deletedAt: {
               oneOf: [
@@ -2850,6 +2856,11 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 { type: 'null' },
               ],
               description: '可选历史创建时间（不晚于服务端当前时间 + 5 分钟，超出当前时间部分按当前时间截断）',
+            },
+            lastActivityAt: {
+              type: ['string', 'null'],
+              format: 'date-time',
+              description: '仅导入新任务时可选。按历史修改时间的规则校验并限制在创建和修改时间之间，省略时使用 updatedAt。',
             },
             updatedAt: {
               oneOf: [
@@ -3715,6 +3726,12 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               format: 'date-time',
             },
             createdAt: { type: 'string', format: 'date-time' },
+            lastActivityAt: {
+              type: 'string',
+              format: 'date-time',
+              readOnly: true,
+              description: '最近一次任务内容、重要性或状态变化的时间。整理清单、标签、排序和排期不改变此值。旧记录或旧回执缺失时按 updatedAt 处理。',
+            },
             updatedAt: { type: 'string', format: 'date-time' },
             deletedAt: {
               type: ['string', 'null'],

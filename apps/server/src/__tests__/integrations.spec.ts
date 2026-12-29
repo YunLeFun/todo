@@ -27,7 +27,11 @@ const MIGRATION_0012 = readFileSync(
   fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href),
   'utf8',
 )
-const FULL_MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0012}`
+const MIGRATION_0013 = readFileSync(
+  fileURLToPath(new URL('../../migrations/0013_todo_last_activity.sql', import.meta.url).href),
+  'utf8',
+)
+const FULL_MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0012}\n\n${MIGRATION_0013}`
 
 function makeIntegrationTestApp(
   driver: 'node-sqlite' | 'd1',

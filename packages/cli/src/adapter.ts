@@ -224,6 +224,9 @@ export function toPersonalPresentation(task: PersonalTaskRecord, listTitle?: str
     ...(task.updatedAt
       ? { updatedAt: task.updatedAt }
       : {}),
+    ...(task.lastActivityAt
+      ? { lastActivityAt: task.lastActivityAt }
+      : {}),
     ...(primaryReminder
       ? {
           isReminderOn: true,
@@ -306,6 +309,9 @@ export function toSharedPresentation(
     ...(task.updatedAt
       ? { updatedAt: task.updatedAt }
       : {}),
+    ...(task.lastActivityAt
+      ? { lastActivityAt: task.lastActivityAt }
+      : {}),
     ...(v?.body?.content
       ? { bodyContent: v.body.content }
       : {}),
@@ -366,6 +372,9 @@ export function toCompactTaskItem(task: UnifiedTaskPresentation): CompactTaskIte
       : {}),
     ...(task.updatedAt
       ? { updatedAt: task.updatedAt }
+      : {}),
+    ...(task.lastActivityAt
+      ? { lastActivityAt: task.lastActivityAt }
       : {}),
     ...(stepProgress
       ? { stepProgress }

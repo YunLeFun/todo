@@ -33,6 +33,7 @@ import {
   resolveEffectiveSharedTaskValue,
   subtractDaysIso,
 } from './shared-sql-common.js'
+import { NEXT_TASK_ACTIVITY_SQL } from './sql-common.js'
 
 export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
   db: D1DatabaseLike<S>,
@@ -508,7 +509,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             db
               .prepare(
                 `UPDATE shared_tasks
-                 SET value_json = ?, version = version + 1, updated_by_uid = ?, updated_at = ?, attempt_id = ?
+                 SET value_json = ?, version = version + 1, updated_by_uid = ?, last_activity_at = COALESCE(last_activity_at, updated_at), updated_at = ?, attempt_id = ?
                  WHERE list_id = ? AND id = ? AND deleted_at IS NULL AND version = ?
                    AND EXISTS (SELECT 1 FROM shared_lists l WHERE l.id = shared_tasks.list_id AND l.attempt_id = ?)`,
               )
@@ -946,6 +947,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
               `UPDATE shared_tasks
                SET version = version + 1,
                    ${updateValueSql},
+                   last_activity_at = ${NEXT_TASK_ACTIVITY_SQL},
                    updated_by_uid = ?,
                    completed_by_uid = CASE
                      WHEN ? = 'completed' THEN
@@ -978,6 +980,8 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             )
             .bind(
               ...valueBindings,
+              input.nowIso,
+              valueJson,
               input.actorUid,
               nextStatus,
               input.actorUid,
@@ -1031,6 +1035,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                    'completedAt', t.completed_at,
                    'createdAt', t.created_at,
                    'updatedAt', t.updated_at,
+                   'lastActivityAt', COALESCE(t.last_activity_at, t.updated_at),
                    'deletedAt', t.deleted_at
                  ),
                  'listRevision', CAST(l.list_revision AS TEXT)

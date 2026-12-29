@@ -136,7 +136,8 @@ export function verifyImport(mutations, destination) {
     if (record.kind !== mutation.kind || record.deletedAt
       || JSON.stringify(canonical(record.value)) !== JSON.stringify(canonical(mutation.value))
       || !sameOptionalTimestamp(mutation.createdAt, record.createdAt)
-      || !sameOptionalTimestamp(mutation.updatedAt, record.updatedAt)) {
+      || !sameOptionalTimestamp(mutation.updatedAt, record.updatedAt)
+      || !sameOptionalTimestamp(mutation.lastActivityAt, record.lastActivityAt ?? record.updatedAt)) {
       mismatched++
       continue
     }
@@ -331,6 +332,9 @@ export function makeImport(backup) {
     seen.add(id)
     const createdAt = normalizeBackupTimestamp(record.createdAt)
     const updatedAt = normalizeBackupTimestamp(record.updatedAt)
+    const lastActivityAt = record.kind === 'task'
+      ? normalizeBackupTimestamp(record.lastActivityAt)
+      : null
     return {
       mutationId: stableId([backup.format, id, normalized]),
       id,
@@ -339,6 +343,9 @@ export function makeImport(backup) {
       value: normalized,
       ...(createdAt !== null
         ? { createdAt }
+        : {}),
+      ...(lastActivityAt !== null
+        ? { lastActivityAt }
         : {}),
       ...(updatedAt !== null
         ? { updatedAt }

@@ -47,6 +47,7 @@ export interface TodoRecord {
   version: number
   value: TodoListValue | TodoTaskValue | null
   createdAt: string | null
+  lastActivityAt?: string
   updatedAt: string
   deletedAt: string | null
 }
@@ -92,6 +93,7 @@ export interface ValidatedImportRecord {
   requestHash: string
   createdAt?: string | null
   updatedAt?: string | null
+  lastActivityAt?: string | null
 }
 
 export interface TodoTimestampRepairItem {

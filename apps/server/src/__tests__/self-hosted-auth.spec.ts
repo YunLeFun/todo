@@ -16,6 +16,9 @@ const MIGRATION_SQL = `${readFileSync(
 )}\n\n${readFileSync(
   fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href),
   'utf8',
+)}\n\n${readFileSync(
+  fileURLToPath(new URL('../../migrations/0013_todo_last_activity.sql', import.meta.url).href),
+  'utf8',
 )}`
 
 function extractHiddenFields(html: string): Record<string, string> {

@@ -36,7 +36,9 @@ const MIGRATION_GROUP_TAGS_SQL = readFileSync(
 )
 const ADMIN_SQL = readFileSync(fileURLToPath(new URL('../../migrations/0010_shared_list_admin.sql', import.meta.url).href), 'utf8')
 const CREATED_AT_SQL = readFileSync(fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href), 'utf8')
-const FULL_MIGRATION_SQL = `${MIGRATION_INIT_SQL}\n\n${MIGRATION_SHARED_SQL}\n\n${MIGRATION_SHARED_COLLAB_DELETE_SQL}\n\n${MIGRATION_SHARED_AVATAR_SQL}\n\n${MIGRATION_RENAME_TAGS_SQL}\n\n${MIGRATION_GROUP_TAGS_SQL}\n${ADMIN_SQL}\n${CREATED_AT_SQL}`
+const ACTIVITY_SQL = readFileSync(fileURLToPath(new URL('../../migrations/0013_todo_last_activity.sql', import.meta.url).href), 'utf8')
+const SHARED_ACTIVITY_SQL = readFileSync(fileURLToPath(new URL('../../migrations/0014_shared_task_last_activity.sql', import.meta.url).href), 'utf8')
+const FULL_MIGRATION_SQL = `${MIGRATION_INIT_SQL}\n\n${MIGRATION_SHARED_SQL}\n\n${MIGRATION_SHARED_COLLAB_DELETE_SQL}\n\n${MIGRATION_SHARED_AVATAR_SQL}\n\n${MIGRATION_RENAME_TAGS_SQL}\n\n${MIGRATION_GROUP_TAGS_SQL}\n${ADMIN_SQL}\n${CREATED_AT_SQL}\n${ACTIVITY_SQL}\n${SHARED_ACTIVITY_SQL}`
 
 interface TestAppOptions {
   driver: 'node-sqlite' | 'd1'
@@ -1939,7 +1941,7 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
   })
 
   it.each(['node-sqlite', 'd1'] as const)('[%s] supports groupTags updates by editors/owners and atomic tag rename/merge with revision bumps', async (driver) => {
-    const { app, cleanup } = makeSharedTestApp({ driver })
+    const { app, cleanup, advanceMs } = makeSharedTestApp({ driver })
     try {
       const owner = 'uid-owner-group-tags'
       const editor = 'uid-editor-group-tags'
@@ -2018,6 +2020,7 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
       await createTask(editor, joined.list.membershipInstanceId, task2Id, 'Task 2', ['IOS', 'WEB'])
       await createTask(owner, created.list.membershipInstanceId, task3Id, 'Task 3', ['Android'])
 
+      advanceMs(60_000)
       // Case-only rename (`ios` -> `iOS`) allowed and updates both groupTags and affected tasks
       const caseRenameRes = await app.request(`/v1/shared-lists/${created.list.id}/tags/rename`, {
         method: 'POST',
@@ -2051,6 +2054,10 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
         }),
       })
       expect(addDesktopToTask2.status).toBe(200)
+      const tagEdit = await addDesktopToTask2.json() as { task: { createdAt: string, updatedAt: string, lastActivityAt: string } }
+      expect(tagEdit.task.updatedAt).not.toBe(tagEdit.task.createdAt)
+      expect(tagEdit.task.lastActivityAt).toBe(tagEdit.task.createdAt)
+      advanceMs(60_000)
 
       const mergeRes = await app.request(`/v1/shared-lists/${created.list.id}/tags/rename`, {
         method: 'POST',
@@ -2073,6 +2080,7 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
         list: { groupTags: string[] }
         tasks: Array<{ id: string, version: number, value: { tags?: string[] } }>
       }
+      expect(snap.tasks.find(t => t.id === task2Id)).toMatchObject({ lastActivityAt: tagEdit.task.createdAt })
       expect(snap.list.groupTags).toEqual(['iOS', 'WEB'])
       expect(snap.tasks.find(t => t.id === task1Id)?.value.tags).toEqual(['iOS', 'WEB'])
       expect(snap.tasks.find(t => t.id === task1Id)?.version).toBe(3)

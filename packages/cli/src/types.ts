@@ -122,6 +122,7 @@ export interface PersonalTaskRecord {
   version: number
   value: PersonalTaskValue | null
   createdAt?: string | null
+  lastActivityAt?: string
   updatedAt: string
   deletedAt: string | null
 }
@@ -246,6 +247,7 @@ export interface SharedTaskRecord {
   completedByUid: string | null
   completedAt: string | null
   createdAt: string
+  lastActivityAt?: string
   updatedAt: string
   deletedAt: string | null
   canDelete?: boolean
@@ -474,6 +476,7 @@ export interface CompactTaskItem {
   myDayDate?: string
   dueDateTime?: string
   updatedAt?: string
+  lastActivityAt?: string
   stepProgress?: string
   linkCount?: number
   attachmentCount?: number
@@ -499,6 +502,7 @@ export interface UnifiedTaskPresentation {
   completedTimeZone?: string
   createdAt?: string | null
   updatedAt?: string
+  lastActivityAt?: string
   isReminderOn?: boolean
   reminderDateTime?: string
   reminderTimeZone?: string

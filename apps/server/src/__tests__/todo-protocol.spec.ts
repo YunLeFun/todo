@@ -9,6 +9,7 @@ import { createD1Store } from '../storage/d1-store.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sqlite-store.js'
 import { ExportSnapshotConflictError } from '../todo/store.js'
 import { createD1TestDatabase } from './d1-shim.js'
+import { verifyTaskActivity } from './task-activity.js'
 
 const MIGRATION_SQL = `${readFileSync(
   fileURLToPath(new URL('../../migrations/0001_init.sql', import.meta.url).href),
@@ -18,6 +19,9 @@ const MIGRATION_SQL = `${readFileSync(
   'utf8',
 )}\n\n${readFileSync(
   fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href),
+  'utf8',
+)}\n\n${readFileSync(
+  fileURLToPath(new URL('../../migrations/0013_todo_last_activity.sql', import.meta.url).href),
   'utf8',
 )}`
 
@@ -66,6 +70,16 @@ function makeTestApp(driver: 'node-sqlite' | 'd1') {
 }
 
 describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', (driver) => {
+  it('preserves lastActivityAt through organization, imports, replays and conflict responses', async () => {
+    const { store, cleanup } = makeTestApp(driver)
+    try {
+      await verifyTaskActivity(store)
+    }
+    finally {
+      cleanup()
+    }
+  })
+
   it('keeps an idle SSE stream alive through a 15-second proxy timeout and cleans up on abort', async () => {
     const { app, cleanup } = makeTestApp(driver)
     const controller = new AbortController()
@@ -801,6 +815,9 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
         id: taskId,
         kind: 'task',
         version: 0,
+        createdAt: '2022-02-01T12:00:00Z',
+        lastActivityAt: '2022-02-01T20:00:00.123+08:00',
+        updatedAt: '2022-02-01T12:00:01Z',
         value: {
           title: 'Imported Task',
           status: 'notStarted',
@@ -874,6 +891,20 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
           { id: deletedTaskId, status: 'deleted' },
         ],
       })
+
+      expect((await store.exportLiveRecords('u-imp')).find(record => record.id === taskId)?.lastActivityAt)
+        .toBe('2022-02-01T12:00:00.123Z')
+      const invalidActivity = await app.request('/v1/todos/import/preview', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutations: [
+            { ...taskMutation, lastActivityAt: 'not-a-date' },
+          ],
+        }),
+      })
+      expect(invalidActivity.status).toBe(400)
+      expect(await invalidActivity.json()).toMatchObject({ error: 'invalid_timestamp' })
 
       // 3. Re-running import recognizes identical values as 'existing' and changed values as 'conflict'.
       const rerunRes = await app.request('/v1/todos/import/preview', {
@@ -1801,6 +1832,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       expect(afterRepair.records[0].version).toBe(1)
       expect(afterRepair.records[0].createdAt).toBe(tBackfillCreated)
       expect(afterRepair.records[0].updatedAt).toBe(tBackfillUpdated)
+      expect(afterRepair.records[0].lastActivityAt).toBe(tBackfillUpdated)
 
       // Replaying same-version mutation receipt returns fresh repaired timestamps (not stale receipt).
       const replay = await store.applyMutation(uid, {

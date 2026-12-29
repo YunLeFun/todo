@@ -9,6 +9,7 @@ import { createServerApp } from '../app.js'
 import { resolveServerConfig } from '../config.js'
 import { buildPgPoolConfig, createPostgresTodoStore } from '../storage/postgres-store.js'
 import { StoreBadRequestError } from '../todo/store.js'
+import { verifyTaskActivity } from './task-activity.js'
 
 function createFakePgPool() {
   const client: PgClientLike = {
@@ -1303,6 +1304,9 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
         }),
       })
       expect(createRenameTaskRes.status).toBe(200)
+      const beforeRename = await createRenameTaskRes.json() as { task: { lastActivityAt: string, updatedAt: string } }
+      expect(beforeRename.task.lastActivityAt).toBeTruthy()
+      expect(beforeRename.task.lastActivityAt).toBe(beforeRename.task.updatedAt)
 
       const pgRenameRes = await app.request(`/v1/shared-lists/${listId}/tags/rename`, {
         method: 'POST',
@@ -1316,6 +1320,10 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
       }
       expect(pgRenameBody.list.groupTags).toEqual(['Alpha'])
       expect(pgRenameBody.updatedTaskCount).toBe(1)
+      const afterRename = await (await app.request(`/v1/shared-lists/${listId}/snapshot`, {
+        headers: { Authorization: `Bearer ${editor}` },
+      })).json() as { tasks: { id: string, lastActivityAt: string }[] }
+      expect(afterRename.tasks.find(t => t.id === renameTaskId)?.lastActivityAt).toBe(beforeRename.task.lastActivityAt)
 
       // Remove editor -> delete list -> verify child purge as owner role
       const remRes = await app.request(`/v1/shared-lists/${listId}/members/${editor}`, {
@@ -1660,6 +1668,7 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
     const isoUtcRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
     try {
+      await verifyTaskActivity(store)
       // 1. Historical import preserves canonical UTC createdAt / updatedAt
       const importListId = '11111111-1111-4111-8111-111111111101'
       const importListMutId = '22222222-2222-4222-8222-222222222201'

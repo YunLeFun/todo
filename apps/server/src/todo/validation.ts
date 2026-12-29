@@ -689,6 +689,9 @@ export async function validateImportRequest(
 
     let itemCreatedAt = normalizeOptionalImportTimestamp(item.createdAt, 'createdAt', nowMs)
     const itemUpdatedAt = normalizeOptionalImportTimestamp(item.updatedAt, 'updatedAt', nowMs)
+    const lastActivityAt = kind === 'task'
+      ? normalizeOptionalImportTimestamp(item.lastActivityAt, 'lastActivityAt', nowMs)
+      : null
     if (itemCreatedAt !== null && itemUpdatedAt !== null && Date.parse(itemCreatedAt) > Date.parse(itemUpdatedAt))
       itemCreatedAt = itemUpdatedAt
 
@@ -714,6 +717,9 @@ export async function validateImportRequest(
       requestHash,
       ...(itemCreatedAt !== null
         ? { createdAt: itemCreatedAt }
+        : {}),
+      ...(lastActivityAt
+        ? { lastActivityAt }
         : {}),
       ...(itemUpdatedAt !== null
         ? { updatedAt: itemUpdatedAt }

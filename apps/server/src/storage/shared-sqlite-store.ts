@@ -31,6 +31,7 @@ import {
   resolveEffectiveSharedTaskValue,
   subtractDaysIso,
 } from './shared-sql-common.js'
+import { NEXT_TASK_ACTIVITY_SQL } from './sql-common.js'
 
 export function createNodeSqliteSharedStore(
   db: DatabaseSync,
@@ -401,7 +402,7 @@ export function createNodeSqliteSharedStore(
 
         const updateTaskStmt = db.prepare(
           `UPDATE shared_tasks
-           SET value_json = ?, version = version + 1, updated_by_uid = ?, updated_at = ?
+           SET value_json = ?, version = version + 1, updated_by_uid = ?, last_activity_at = COALESCE(last_activity_at, updated_at), updated_at = ?
            WHERE list_id = ? AND id = ? AND deleted_at IS NULL`,
         )
         for (const update of pendingTaskUpdates)
@@ -706,12 +707,15 @@ export function createNodeSqliteSharedStore(
               `UPDATE shared_tasks
                SET version = version + 1,
                    value_json = ?,
+                   last_activity_at = ${NEXT_TASK_ACTIVITY_SQL},
                    updated_by_uid = ?,
                    completed_by_uid = ?,
                    completed_at = ?,
                    updated_at = ?
                WHERE list_id = ? AND id = ?`,
             ).run(
+              valueJson,
+              input.nowIso,
               valueJson,
               input.actorUid,
               nextCompletedBy,

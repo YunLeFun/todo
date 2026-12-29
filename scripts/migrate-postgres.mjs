@@ -49,7 +49,7 @@ function printHelpAndExit(code) {
 
 Options:
   --dry-run             List ordered migrations (or pending migrations if DB URL is set) without applying
-  --only <filename>     Select a single migration file (e.g. 20261208170000_todo_entitlements_limit.sql)
+  --only <filename>     Select a single migration file (e.g. 20261229010000_task_last_activity.sql)
   --track               Record and skip applied files in todo_sync.schema_migrations
   --baseline            Record selected migrations in todo_sync.schema_migrations without executing SQL
   --url <dsn>           PostgreSQL connection URL (defaults to TODO_SYNC_DATABASE_URL / DATABASE_URL)
