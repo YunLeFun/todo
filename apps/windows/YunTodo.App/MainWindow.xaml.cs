@@ -8305,7 +8305,28 @@ public sealed partial class MainWindow : Window
                 && IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
                 && _activeSharedSnapshot?.List.MembershipInstanceId == membershipInstanceId)
             {
-                CompletionSound.Play();
+                var isSuperseded = false;
+                var snapshotRevision = ParseSharedRevision(_activeSharedSnapshot.List.ListRevision);
+                var outcomeRevision = ParseSharedRevision(outcome.ListRevision);
+                var current = _activeSharedSnapshot.Tasks.FirstOrDefault(t => t.Id == taskId);
+                if (snapshotRevision.HasValue && outcomeRevision.HasValue)
+                {
+                    if (snapshotRevision.Value >= outcomeRevision.Value)
+                    {
+                        isSuperseded = current is null
+                            || current.DeletedAt is not null
+                            || current.Version > outcome.Task.Version
+                            || !current.IsCompleted;
+                    }
+                }
+                else if (current is not null)
+                {
+                    isSuperseded = current.DeletedAt is not null
+                        || current.Version > outcome.Task.Version
+                        || !current.IsCompleted;
+                }
+                if (!isSuperseded)
+                    CompletionSound.Play();
             }
             return new SharedMutationResult(true, outcome.Task?.Version, false);
         }

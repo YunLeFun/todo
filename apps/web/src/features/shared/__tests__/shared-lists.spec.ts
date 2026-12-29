@@ -591,6 +591,116 @@ describe('useSharedListsStore', () => {
     expect(sharedStore.lists).toHaveLength(0)
   })
 
+  it('suppresses delayed completion chime when a newer snapshot deleted the task', async () => {
+    const listId = 'aaaaaaaa-1111-4111-8111-111111111112'
+    const taskId = 'bbbbbbbb-2222-4222-8222-222222222223'
+    const m1 = 'cccccccc-3333-4333-8333-333333333334'
+    const currentAuth = { status: 'authenticated' as const, uid: 'u-1', sessionId: 's-1' } as ReturnType<typeof import('@/features/auth').sharedTokenManager.getSnapshot>
+    const summary: SharedListSummary = {
+      id: listId,
+      title: 'Delete Race List',
+      ownerUid: 'u-1',
+      role: 'owner',
+      membershipInstanceId: m1,
+      listRevision: '1',
+      activeTaskCount: 1,
+      completedTaskCount: 0,
+      memberCount: 1,
+      membersPreview: [],
+      updatedAt: '2026-12-14T00:00:00Z',
+    }
+    const snapV1: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'Delete Race List',
+        ownerUid: 'u-1',
+        role: 'owner',
+        membershipInstanceId: m1,
+        listRevision: '1',
+        updatedAt: '2026-12-14T00:00:00Z',
+      },
+      members: [],
+      tasks: [
+        {
+          id: taskId,
+          version: 1,
+          value: { title: 'V1', status: 'notStarted' },
+          createdByUid: 'u-1',
+          updatedByUid: 'u-1',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T00:00:00Z',
+          updatedAt: '2026-12-14T00:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }
+    const snapDeleted: SharedListSnapshot = {
+      list: {
+        ...snapV1.list,
+        listRevision: '9',
+        updatedAt: '2026-12-14T00:02:00Z',
+      },
+      members: [],
+      tasks: [],
+    }
+
+    let resolveDelayedMut!: (res: { task: SharedTaskRecord, listRevision: string }) => void
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn<SharedApiClient['listSharedLists']>().mockResolvedValueOnce([summary]),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn<SharedApiClient['getSnapshot']>()
+        .mockResolvedValueOnce({ status: 'ok', snapshot: snapV1 })
+        .mockResolvedValueOnce({ status: 'ok', snapshot: snapDeleted }),
+      mutateTask: vi.fn<SharedApiClient['mutateTask']>(() => new Promise((resolve) => {
+        resolveDelayedMut = resolve
+      })),
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => currentAuth,
+      getDeploymentId: () => 'dep-delete-race',
+      isOnline: () => true,
+    })
+
+    await sharedStore.refreshInventory()
+    await sharedStore.selectSharedList(listId)
+
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+    const delayedMutPromise = sharedStore.mutateTask(listId, {
+      taskId,
+      expectedVersion: 1,
+      value: { title: 'Delayed V2', status: 'completed' },
+    })
+    await sharedStore.refreshSnapshot(listId, { force: true })
+    expect(sharedStore.snapshotsByListId.get(listId)?.tasks).toHaveLength(0)
+
+    resolveDelayedMut({
+      task: {
+        ...snapV1.tasks[0]!,
+        version: 2,
+        value: { title: 'Delayed V2', status: 'completed' },
+      },
+      listRevision: '5',
+    })
+    await delayedMutPromise
+    expect(play).not.toHaveBeenCalled()
+    expect(sharedStore.snapshotsByListId.get(listId)?.tasks).toHaveLength(0)
+    play.mockRestore()
+  })
+
   it('prevents replay-after-deletion resurrection, delayed snapshot rollback, uncached first-read restoration, and late 403 wipe after rejoin', async () => {
     const listId = 'eeeeeeee-1111-4111-8111-111111111111'
     const deletedTaskId = 'ffffffff-2222-4222-8222-222222222222'

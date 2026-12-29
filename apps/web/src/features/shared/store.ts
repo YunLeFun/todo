@@ -853,7 +853,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     }
 
     const existing = snap.tasks.find(item => item.id === task.id)
-    if (existing && task.version < existing.version)
+    if (existing && (task.version < existing.version || existing.deletedAt !== null))
       return false
 
     if (context?.listRevision) {
@@ -894,7 +894,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
           updatedAt: task.updatedAt,
         }
       : item))
-    return existing?.value != null && existing.value.status !== 'completed' && task.value?.status === 'completed' && !task.deletedAt
+    return true
   }
 
   async function mutateTask(
@@ -965,10 +965,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       if (currentSummary && currentSummary.membershipInstanceId !== membershipInstanceId)
         return null
 
-      const latestBeforeApply = snapshotsByListId.value.get(listId)?.tasks.find(item => item.id === input.taskId)
-      const isSuperseded = latestBeforeApply != null && (latestBeforeApply.version > result.task.version || latestBeforeApply.deletedAt !== null)
-
-      applyLocalTaskIntoSnapshot(listId, result.task, {
+      const applied = applyLocalTaskIntoSnapshot(listId, result.task, {
         expectedEpoch: startEpoch,
         expectedMembershipInstanceId: membershipInstanceId,
         listRevision: result.listRevision,
@@ -983,7 +980,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
 
       if (
         initiatedCompletion
-        && !isSuperseded
+        && applied
         && getListEpoch(listId) === startEpoch
         && result.task.deletedAt === null
         && result.task.value?.status === 'completed'
@@ -996,7 +993,14 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
             if (oldest !== undefined)
               playedCompletionKeys.delete(oldest)
           }
-          playCompletionSound()
+          playCompletionSound(undefined, {
+            isCurrent: () => {
+              if (currentScope()?.key !== scope.key || getListEpoch(listId) !== startEpoch)
+                return false
+              const latestSummary = lists.value.find(l => l.id === listId)
+              return !latestSummary || latestSummary.membershipInstanceId === membershipInstanceId
+            },
+          })
         }
       }
       return result.task

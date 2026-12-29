@@ -602,8 +602,8 @@ final class SharedListsStore {
                    listEpochByListId[listId, default: 0] == startEpoch,
                    currentMembershipInstanceId(for: listId) == membershipInstanceId
                 {
-                    let retryInitiatedCompletion = serverTask.value?.isCompleted == false && nextValue.isCompleted
                     nextValue.status = desiredStatus
+                    let retryInitiatedCompletion = serverTask.value?.isCompleted == false && nextValue.isCompleted
                     let retryOutcome = try await apiClient.mutateTask(
                         listId: listId,
                         mutationId: UUID().uuidString.lowercased(),
@@ -878,24 +878,16 @@ final class SharedListsStore {
               currentMembershipInstanceId(for: listId) == startMembershipId
         else { return }
 
-        let existingBeforeApply = snapshotsByListId[listId]?.tasks.first(where: { $0.id == taskId })
-        let isSuperseded = existingBeforeApply.map { existing in
-            if let task = outcome.task {
-                return existing.version > task.version || existing.deletedAt != nil
-            }
-            return true
-        } ?? false
-
-        if initiatedCompletion,
-           !isSuperseded,
-           let task = outcome.task,
-           task.deletedAt == nil,
-           task.value?.isCompleted == true
-        {
+        let playIfCompleted = {
+            guard initiatedCompletion,
+                  let task = outcome.task,
+                  task.deletedAt == nil,
+                  task.value?.isCompleted == true
+            else { return }
             let completionKey = "\(uid)|\(sessionId ?? "")|\(listId)|\(taskId)|\(task.version)"
-            if !playedCompletionKeys.contains(completionKey) {
-                playedCompletionKeys.insert(completionKey)
-                onTaskCompleted()
+            if !self.playedCompletionKeys.contains(completionKey) {
+                self.playedCompletionKeys.insert(completionKey)
+                self.onTaskCompleted()
             }
         }
 
@@ -906,6 +898,7 @@ final class SharedListsStore {
                 return
             }
             appliedMutationRevisionByListId[listId] = outcome.listRevision
+            playIfCompleted()
             return
         }
 
@@ -920,7 +913,7 @@ final class SharedListsStore {
 
         if let task = outcome.task {
             if let existingIdx = snap.tasks.firstIndex(where: { $0.id == task.id }) {
-                if task.version < snap.tasks[existingIdx].version {
+                if task.version < snap.tasks[existingIdx].version || snap.tasks[existingIdx].deletedAt != nil {
                     return
                 }
                 if task.deletedAt != nil || task.value == nil {
@@ -942,6 +935,7 @@ final class SharedListsStore {
         }
         snapshotsByListId[listId] = snap
         reconcileSummaryWithSnapshot(snap)
+        playIfCompleted()
     }
 
     private func applyConflictServerTask(

@@ -26,6 +26,7 @@ internal class CompletionSound(context: Context, private val play: (() -> Unit)?
     }
 
     private class AsyncSoundPool(app: Context) {
+        private val appContext = app.applicationContext
         private val executor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "todo-completion-sound").apply { isDaemon = true }
         }
@@ -33,15 +34,46 @@ internal class CompletionSound(context: Context, private val play: (() -> Unit)?
         private var soundPool: SoundPool? = null
         private var soundId: Int = 0
         private var loaded = false
+        private var loading = false
         private var pendingPlay = false
 
         init {
             executor.execute {
-                ensureLoaded(app)
+                ensureLoaded()
             }
         }
 
-        private fun ensureLoaded(app: Context) {
+        private fun resetFailedPool(failedPool: SoundPool?) {
+            val toRelease = synchronized(lock) {
+                if (failedPool == null || soundPool === failedPool) {
+                    val current = soundPool
+                    soundPool = null
+                    soundId = 0
+                    loaded = false
+                    loading = false
+                    pendingPlay = false
+                    current ?: failedPool
+                } else {
+                    failedPool
+                }
+            }
+            try {
+                toRelease?.release()
+            } catch (_: RuntimeException) {}
+        }
+
+        private fun ensureLoaded() {
+            val shouldStart = synchronized(lock) {
+                if (soundPool != null || loading) {
+                    false
+                } else {
+                    loading = true
+                    true
+                }
+            }
+            if (!shouldStart) return
+
+            var createdPool: SoundPool? = null
             try {
                 val attributes = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
@@ -51,11 +83,13 @@ internal class CompletionSound(context: Context, private val play: (() -> Unit)?
                     .setMaxStreams(2)
                     .setAudioAttributes(attributes)
                     .build()
+                createdPool = pool
                 pool.setOnLoadCompleteListener { loadedPool, sampleId, status ->
                     if (status == 0) {
                         val shouldPlay = synchronized(lock) {
-                            if (sampleId == soundId) {
+                            if (soundPool === loadedPool && sampleId == soundId) {
                                 loaded = true
+                                loading = false
                                 val deferred = pendingPlay
                                 pendingPlay = false
                                 deferred
@@ -69,34 +103,44 @@ internal class CompletionSound(context: Context, private val play: (() -> Unit)?
                             } catch (_: RuntimeException) {}
                         }
                     } else {
-                        synchronized(lock) {
-                            pendingPlay = false
-                        }
+                        resetFailedPool(loadedPool)
                     }
                 }
-                synchronized(lock) {
-                    val id = pool.load(app, R.raw.completion, 1)
-                    soundPool = pool
-                    soundId = id
+                val loadFailed = synchronized(lock) {
+                    val id = pool.load(appContext, R.raw.completion, 1)
+                    if (id == 0) {
+                        true
+                    } else {
+                        soundPool = pool
+                        soundId = id
+                        false
+                    }
+                }
+                if (loadFailed) {
+                    resetFailedPool(pool)
                 }
             } catch (_: RuntimeException) {
-                // Headless or audio-less environments should silently skip sound playback.
+                resetFailedPool(createdPool)
             }
         }
 
         fun play() {
             executor.execute {
-                val (pool, id, isReady) = synchronized(lock) {
+                val (pool, id, isReady, shouldRetryLoad) = synchronized(lock) {
                     val p = soundPool
                     if (p == null || soundId == 0) {
                         pendingPlay = true
-                        Triple(null, 0, false)
+                        PlayAction(null, 0, false, !loading)
                     } else if (!loaded) {
                         pendingPlay = true
-                        Triple(p, soundId, false)
+                        PlayAction(p, soundId, false, false)
                     } else {
-                        Triple(p, soundId, true)
+                        PlayAction(p, soundId, true, false)
                     }
+                }
+                if (shouldRetryLoad) {
+                    ensureLoaded()
+                    return@execute
                 }
                 if (isReady && pool != null) {
                     try {
@@ -105,6 +149,13 @@ internal class CompletionSound(context: Context, private val play: (() -> Unit)?
                 }
             }
         }
+
+        private data class PlayAction(
+            val pool: SoundPool?,
+            val id: Int,
+            val isReady: Boolean,
+            val shouldRetryLoad: Boolean,
+        )
     }
 
     companion object {

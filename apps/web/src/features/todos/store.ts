@@ -1467,9 +1467,16 @@ export const useTodoStore = defineStore('todo', () => {
   }
 
   function playForCurrentSession(uid: string, sessionId?: string | null) {
-    const auth = getAuth()
-    if ((auth.uid ?? GUEST_PARTITION) === uid && auth.sessionId === sessionId)
-      playCompletionSound()
+    const expectedEpoch = partitionEpoch
+    const isCurrent = () => {
+      const auth = getAuth()
+      return partitionEpoch === expectedEpoch
+        && activeUid.value === uid
+        && (auth.uid ?? GUEST_PARTITION) === uid
+        && auth.sessionId === sessionId
+    }
+    if (isCurrent())
+      playCompletionSound(undefined, { isCurrent })
   }
 
   async function commitTaskMutationWithRecurrence(

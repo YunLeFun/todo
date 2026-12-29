@@ -814,14 +814,13 @@ class SharedListsRepository(
             return
         }
 
-        val completedTask = outcome.task
-        val existingBeforeApply = s.snapshotsByListId[listId]?.tasks?.firstOrNull { it.id == taskId }
-        val isSuperseded = completedTask != null && existingBeforeApply != null &&
-            (existingBeforeApply.version > completedTask.version || existingBeforeApply.deletedAt != null)
-        if (initiatedCompletion && !isSuperseded && completedTask != null && completedTask.deletedAt == null && completedTask.value?.isCompleted == true) {
-            val completionKey = "$uid|${sessionId ?: ""}|$listId|$taskId|${completedTask.version}"
-            if (playedCompletionKeys.add(completionKey)) {
-                onTaskCompleted()
+        fun notifyIfCompleted() {
+            val completedTask = outcome.task ?: return
+            if (initiatedCompletion && completedTask.deletedAt == null && completedTask.value?.isCompleted == true) {
+                val completionKey = "$uid|${sessionId ?: ""}|$listId|$taskId|${completedTask.version}"
+                if (playedCompletionKeys.add(completionKey)) {
+                    onTaskCompleted()
+                }
             }
         }
 
@@ -830,6 +829,7 @@ class SharedListsRepository(
             val curApplied = appliedMutationRevisionByListId[listId]
             if (curApplied == null || compareRevisions(outcome.listRevision, curApplied) >= 0) {
                 appliedMutationRevisionByListId[listId] = outcome.listRevision
+                notifyIfCompleted()
             }
             return
         }
@@ -844,7 +844,7 @@ class SharedListsRepository(
         if (task != null) {
             val idx = nextTasks.indexOfFirst { it.id == task.id }
             if (idx >= 0) {
-                if (task.version < nextTasks[idx].version) {
+                if (task.version < nextTasks[idx].version || nextTasks[idx].deletedAt != null) {
                     return
                 }
                 if (task.deletedAt != null || task.value == null) {
@@ -869,6 +869,7 @@ class SharedListsRepository(
             lists = nextLists,
             snapshotsByListId = s.snapshotsByListId + (listId to nextSnap),
         )
+        notifyIfCompleted()
     }
 
     private fun applyConflictServerTaskLocked(

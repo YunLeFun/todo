@@ -19,6 +19,7 @@ const chime = prepareChime()
 let audioContext: AudioContext | null = null
 let decodedBuffer: AudioBuffer | null = null
 let decodingPromise: Promise<void> | null = null
+let resumePromise: Promise<void> | null = null
 
 function ensureAudioContext(): AudioContext | null {
   if (typeof window === 'undefined')
@@ -66,8 +67,13 @@ export function unlockCompletionSound() {
   if (!ctx)
     return
   try {
-    if (ctx.state === 'suspended')
-      void ctx.resume().catch(() => {})
+    if (ctx.state === 'suspended' && !resumePromise) {
+      resumePromise = ctx.resume()
+        .catch(() => {})
+        .finally(() => {
+          resumePromise = null
+        })
+    }
     loadDecodedBuffer(ctx)
   }
   catch {
@@ -85,8 +91,21 @@ function playBuffer(ctx: AudioContext, buffer: AudioBuffer) {
   source.start(0)
 }
 
-export function playCompletionSound(player?: HTMLAudioElement | null) {
-  if (!completionSoundEnabled.value)
+function playFallbackAudio() {
+  if (!chime)
+    return
+  try {
+    chime.currentTime = 0
+    void chime.play().catch(() => {})
+  }
+  catch {
+    // Audio availability and autoplay policy must never affect a saved task.
+  }
+}
+
+export function playCompletionSound(player?: HTMLAudioElement | null, options?: { isCurrent?: () => boolean }) {
+  const canPlay = () => completionSoundEnabled.value && (options?.isCurrent?.() ?? true)
+  if (!canPlay())
     return
   if (player !== undefined) {
     if (!player)
@@ -100,8 +119,8 @@ export function playCompletionSound(player?: HTMLAudioElement | null) {
     }
     return
   }
-  if (audioContext && audioContext.state === 'running') {
-    if (decodedBuffer) {
+  if (audioContext) {
+    if (audioContext.state === 'running' && decodedBuffer) {
       try {
         playBuffer(audioContext, decodedBuffer)
         return
@@ -110,27 +129,28 @@ export function playCompletionSound(player?: HTMLAudioElement | null) {
         // Fall through to HTMLAudioElement fallback.
       }
     }
-    else if (decodingPromise) {
-      void decodingPromise.then(() => {
-        if (completionSoundEnabled.value && audioContext && decodedBuffer && audioContext.state === 'running') {
+    else if (resumePromise || decodingPromise) {
+      const pending: Promise<void>[] = []
+      if (resumePromise)
+        pending.push(resumePromise)
+      if (decodingPromise)
+        pending.push(decodingPromise)
+      void Promise.allSettled(pending).then(() => {
+        if (!canPlay())
+          return
+        if (audioContext && audioContext.state === 'running' && decodedBuffer) {
           try {
             playBuffer(audioContext, decodedBuffer)
+            return
           }
           catch {
-            // Ignore playback failures after async decode.
+            // Fall through to HTMLAudioElement fallback.
           }
         }
+        playFallbackAudio()
       })
       return
     }
   }
-  if (!chime)
-    return
-  try {
-    chime.currentTime = 0
-    void chime.play().catch(() => {})
-  }
-  catch {
-    // Audio availability and autoplay policy must never affect a saved task.
-  }
+  playFallbackAudio()
 }
