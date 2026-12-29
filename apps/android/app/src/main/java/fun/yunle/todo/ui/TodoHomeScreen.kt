@@ -174,6 +174,7 @@ import `fun`.yunle.todo.widget.monitorPinWidgetOutcome
 import `fun`.yunle.todo.widget.openWidgetPermissionSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -197,6 +198,83 @@ sealed interface TodoFilter {
     data class SharedList(val listId: String) : TodoFilter
 }
 
+internal data class TaskDetailDismissResult(
+    val nextDetailEntry: TaskDetailEntry?,
+    val nextPendingWidgetReturnEntry: TaskDetailEntry?,
+)
+
+internal fun resolveTaskDetailDismiss(
+    currentDetailEntry: TaskDetailEntry?,
+    currentPendingWidgetReturnEntry: TaskDetailEntry?,
+    activeEntry: TaskDetailEntry,
+    isSameSession: Boolean,
+    mode: TaskDetailDismissMode,
+    onReturnToWidget: () -> Boolean,
+): TaskDetailDismissResult {
+    if (currentDetailEntry != activeEntry || !isSameSession) {
+        return TaskDetailDismissResult(
+            nextDetailEntry = currentDetailEntry,
+            nextPendingWidgetReturnEntry = currentPendingWidgetReturnEntry,
+        )
+    }
+    return when (mode) {
+        TaskDetailDismissMode.STAY_IN_APP -> TaskDetailDismissResult(
+            nextDetailEntry = null,
+            nextPendingWidgetReturnEntry = null,
+        )
+        TaskDetailDismissMode.RETURN_TO_SOURCE -> {
+            if (activeEntry.fromWidget) {
+                onReturnToWidget().let {}
+            }
+            TaskDetailDismissResult(
+                nextDetailEntry = null,
+                nextPendingWidgetReturnEntry = null,
+            )
+        }
+        TaskDetailDismissMode.RETURN_TO_SOURCE_IMMEDIATE -> {
+            if (!activeEntry.fromWidget) {
+                TaskDetailDismissResult(
+                    nextDetailEntry = null,
+                    nextPendingWidgetReturnEntry = null,
+                )
+            } else if (currentPendingWidgetReturnEntry == activeEntry) {
+                TaskDetailDismissResult(
+                    nextDetailEntry = activeEntry,
+                    nextPendingWidgetReturnEntry = activeEntry,
+                )
+            } else if (onReturnToWidget()) {
+                // Keep the sheet visible until ON_STOP so moveTaskToBack(true) transitions
+                // directly back to the launcher without flashing the underlying list.
+                TaskDetailDismissResult(
+                    nextDetailEntry = activeEntry,
+                    nextPendingWidgetReturnEntry = activeEntry,
+                )
+            } else {
+                TaskDetailDismissResult(
+                    nextDetailEntry = null,
+                    nextPendingWidgetReturnEntry = null,
+                )
+            }
+        }
+    }
+}
+
+internal fun clearPendingWidgetReturn(
+    currentDetailEntry: TaskDetailEntry?,
+    pendingWidgetReturnEntry: TaskDetailEntry?,
+): TaskDetailDismissResult {
+    if (pendingWidgetReturnEntry == null) {
+        return TaskDetailDismissResult(
+            nextDetailEntry = currentDetailEntry,
+            nextPendingWidgetReturnEntry = null,
+        )
+    }
+    return TaskDetailDismissResult(
+        nextDetailEntry = if (currentDetailEntry == pendingWidgetReturnEntry) null else currentDetailEntry,
+        nextPendingWidgetReturnEntry = null,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TodoHomeScreen(
@@ -209,7 +287,7 @@ fun TodoHomeScreen(
     pendingGuestMigrationPrompt: StateFlow<GuestMigrationPrompt?>? = null,
     initialTask: TaskDetailEntry? = null,
     onConsumedInitialTask: () -> Unit = {},
-    onReturnToWidget: () -> Unit = {},
+    onReturnToWidget: () -> Boolean = { false },
     initialFilterKey: String? = null,
     onConsumedInitialFilter: () -> Unit = {},
     initialSharedInviteInput: String? = null,
@@ -299,9 +377,15 @@ fun TodoHomeScreen(
         mutableStateOf(TodoTagHelper.TaskViewMode.fromWire(viewModePrefs.getString(viewModeStorageKey, null)))
     }
     var detailEntry by rememberSaveable { mutableStateOf<TaskDetailEntry?>(null) }
+    var pendingWidgetReturnEntry by rememberSaveable { mutableStateOf<TaskDetailEntry?>(null) }
+    fun openTaskDetail(entry: TaskDetailEntry) {
+        pendingWidgetReturnEntry = null
+        detailEntry = entry
+    }
     fun switchFilter(key: String) {
         if (key != filterKey) {
             detailEntry = null
+            pendingWidgetReturnEntry = null
             filterKey = key
         }
     }
@@ -443,6 +527,7 @@ fun TodoHomeScreen(
                 isAuthenticated = authSnapshot.status == AuthStatus.AUTHENTICATED,
             )
             detailEntry = null
+            pendingWidgetReturnEntry = null
             pendingDeleteListId = null
             pendingDeleteOriginUid = null
             managingListId = null
@@ -478,20 +563,50 @@ fun TodoHomeScreen(
     var today by remember { mutableStateOf(LocalDate.now()) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                val nowDate = LocalDate.now()
-                if (nowDate != today) {
-                    today = nowDate
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    val nowDate = LocalDate.now()
+                    if (nowDate != today) {
+                        today = nowDate
+                    }
+                    if (pendingWidgetReturnEntry != null) {
+                        val cleared = clearPendingWidgetReturn(detailEntry, pendingWidgetReturnEntry)
+                        detailEntry = cleared.nextDetailEntry
+                        pendingWidgetReturnEntry = cleared.nextPendingWidgetReturnEntry
+                    }
                 }
+                Lifecycle.Event.ON_START,
+                Lifecycle.Event.ON_STOP,
+                -> {
+                    if (pendingWidgetReturnEntry != null) {
+                        val cleared = clearPendingWidgetReturn(detailEntry, pendingWidgetReturnEntry)
+                        detailEntry = cleared.nextDetailEntry
+                        pendingWidgetReturnEntry = cleared.nextPendingWidgetReturnEntry
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    LaunchedEffect(pendingWidgetReturnEntry) {
+        val pending = pendingWidgetReturnEntry ?: return@LaunchedEffect
+        delay(500L)
+        if (pendingWidgetReturnEntry == pending &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) {
+            val cleared = clearPendingWidgetReturn(detailEntry, pendingWidgetReturnEntry)
+            detailEntry = cleared.nextDetailEntry
+            pendingWidgetReturnEntry = cleared.nextPendingWidgetReturnEntry
+        }
+    }
+
     LaunchedEffect(initialTask, initialFilterKey) {
         if (!initialFilterKey.isNullOrBlank()) {
             pendingStartupSharedListId = null
+            pendingWidgetReturnEntry = null
             detailEntry = null
             switchFilter(initialFilterKey)
             isShowingListsOverview = false
@@ -504,7 +619,7 @@ fun TodoHomeScreen(
             if (initialFilterKey.isNullOrBlank()) {
                 switchFilter("all")
             }
-            detailEntry = initialTask
+            openTaskDetail(initialTask)
             isShowingListsOverview = false
             onConsumedInitialTask()
         }
@@ -890,7 +1005,7 @@ fun TodoHomeScreen(
                         onOpenSyncSheet = { showSyncSheet = true },
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
-                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
+                        onClickTask = { taskId -> openTaskDetail(TaskDetailEntry(taskId)) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -1068,7 +1183,7 @@ fun TodoHomeScreen(
                             repository.deleteTask(task.id)
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
-                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
+                        onClickTask = { taskId -> openTaskDetail(TaskDetailEntry(taskId)) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -1155,7 +1270,7 @@ fun TodoHomeScreen(
                         onOpenSyncSheet = { showSyncSheet = true },
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
-                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
+                        onClickTask = { taskId -> openTaskDetail(TaskDetailEntry(taskId)) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -1326,7 +1441,7 @@ fun TodoHomeScreen(
                             repository.deleteTask(task.id)
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
-                        onClickTask = { taskId -> detailEntry = TaskDetailEntry(taskId) },
+                        onClickTask = { taskId -> openTaskDetail(TaskDetailEntry(taskId)) },
                         onLongClickTask = { task ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             actionMenuTaskId = task.id
@@ -1376,11 +1491,18 @@ fun TodoHomeScreen(
                 task = editingTask,
                 lists = snapshot.lists,
                 availableTags = availableTags,
-                onDismiss = { returnToSource ->
-                    if (detailEntry == entry && repository.activeUid == sheetUid) {
-                        detailEntry = null
-                        if (returnToSource && entry.fromWidget) onReturnToWidget()
-                    }
+                returnToSourceOnBack = entry.fromWidget,
+                onDismiss = { mode ->
+                    val next = resolveTaskDetailDismiss(
+                        currentDetailEntry = detailEntry,
+                        currentPendingWidgetReturnEntry = pendingWidgetReturnEntry,
+                        activeEntry = entry,
+                        isSameSession = repository.activeUid == sheetUid,
+                        mode = mode,
+                        onReturnToWidget = onReturnToWidget,
+                    )
+                    detailEntry = next.nextDetailEntry
+                    pendingWidgetReturnEntry = next.nextPendingWidgetReturnEntry
                 },
                 onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, reminders, recurrence, myDayDate, tags, noteText, checklistItems, checklistChanges ->
                     if (repository.activeUid != sheetUid) {
@@ -1415,6 +1537,7 @@ fun TodoHomeScreen(
                         repository.deleteTask(editingTask.id)
                     }
                     detailEntry = null
+                    pendingWidgetReturnEntry = null
                 },
                 attachmentManager = attachmentManager,
                 canUploadAttachments = canUploadAttachments,

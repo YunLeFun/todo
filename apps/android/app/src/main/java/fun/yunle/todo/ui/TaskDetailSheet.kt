@@ -9,6 +9,7 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,6 +51,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -294,13 +296,20 @@ internal object TaskDetailDraftStore {
     }
 }
 
+enum class TaskDetailDismissMode {
+    STAY_IN_APP,
+    RETURN_TO_SOURCE,
+    RETURN_TO_SOURCE_IMMEDIATE,
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TaskDetailSheet(
     task: TodoTaskItem,
     lists: List<TodoListItem>,
     availableTags: List<String> = emptyList(),
-    onDismiss: (returnToSource: Boolean) -> Unit,
+    returnToSourceOnBack: Boolean = false,
+    onDismiss: (TaskDetailDismissMode) -> Unit,
     onSave: (
         title: String?,
         completed: Boolean?,
@@ -440,6 +449,7 @@ fun TaskDetailSheet(
         val next = transform(draft)
         draft = next
         TaskDetailDraftStore.put(draftKey, next)
+        didFlushOnClose = false
         if (clearError) {
             saveError = null
         }
@@ -775,16 +785,18 @@ fun TaskDetailSheet(
         applyNormalizedReminders(nextList)
     }
 
-    fun dismissAndFlush(returnToSource: Boolean) {
+    fun dismissAndFlush(mode: TaskDetailDismissMode) {
         if (!didDelete && !didFlushOnClose) {
             if (!flushPendingEdits()) {
-                coroutineScope.launch { sheetState.show() }
+                if (mode != TaskDetailDismissMode.RETURN_TO_SOURCE_IMMEDIATE) {
+                    coroutineScope.launch { sheetState.show() }
+                }
                 return
             }
             didFlushOnClose = true
         }
         TaskDetailDraftStore.remove(draftKey)
-        onDismiss(returnToSource)
+        onDismiss(mode)
     }
 
     fun deleteAndClear() {
@@ -816,10 +828,16 @@ fun TaskDetailSheet(
     }
 
     ModalBottomSheet(
-        onDismissRequest = { dismissAndFlush(returnToSource = true) },
+        onDismissRequest = { dismissAndFlush(TaskDetailDismissMode.RETURN_TO_SOURCE) },
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
+        properties = ModalBottomSheetProperties(
+            shouldDismissOnBackPress = !returnToSourceOnBack,
+        ),
     ) {
+        BackHandler(enabled = returnToSourceOnBack) {
+            dismissAndFlush(TaskDetailDismissMode.RETURN_TO_SOURCE_IMMEDIATE)
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -885,7 +903,7 @@ fun TaskDetailSheet(
                         )
                     }
                     IconButton(
-                        onClick = { dismissAndFlush(returnToSource = false) },
+                        onClick = { dismissAndFlush(TaskDetailDismissMode.STAY_IN_APP) },
                         modifier = Modifier.testTag("task_detail_close_button"),
                     ) {
                         Icon(
@@ -914,7 +932,7 @@ fun TaskDetailSheet(
                         onClick = {
                             didFlushOnClose = true
                             TaskDetailDraftStore.remove(draftKey)
-                            onDismiss(false)
+                            onDismiss(TaskDetailDismissMode.STAY_IN_APP)
                         },
                     ) {
                         Text("放弃修改并关闭")
