@@ -1,13 +1,18 @@
+import type { PgPoolLike } from '../storage/postgres-store.js'
 import { createHash, createHmac, randomUUID } from 'node:crypto'
 import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
+import { PGlite } from '@electric-sql/pglite'
 import { describe, expect, it } from 'vitest'
 import { createServerApp } from '../app.js'
 import { resolveServerConfig } from '../config.js'
+import { deterministicUuidFromSeed } from '../domain/todo-domain.js'
 import { createEntitlementResolver } from '../entitlements/resolver.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sqlite-store.js'
+import { createPostgresTodoStore } from '../storage/postgres-store.js'
+import { createTodoEventHub } from '../todo/events.js'
 import { validateMutationRequest } from '../todo/validation.js'
 
 const DELEGATION_SECRET = 'bot-todo-delegation-secret-at-least-32-chars!!'
@@ -22,6 +27,87 @@ function createSqliteTodoStore() {
     .join('\n\n')
   initNodeSqliteSchema(db, migrationSql)
   return createNodeSqliteStore(db)
+}
+
+function createSqliteTodoAndSharedStore() {
+  return createSqliteTodoStore()
+}
+
+async function createPgliteTodoAndSharedStore() {
+  const pg = new PGlite()
+  const migDir = fileURLToPath(new URL('../../migrations/postgres', import.meta.url).href)
+  const files = readdirSync(migDir).filter(f => f.endsWith('.sql')).sort()
+  await pg.exec('CREATE ROLE todo_sync_owner SUPERUSER; CREATE ROLE todo_sync_api; SET ROLE todo_sync_owner;')
+  for (const file of files)
+    await pg.exec(readFileSync(path.join(migDir, file), 'utf8'))
+
+  const pool: PgPoolLike = {
+    async connect() {
+      return {
+        async query<T = Record<string, unknown>>(sql: string, values?: unknown[]) {
+          const res = await pg.query(sql, values)
+          return { rows: res.rows as T[], rowCount: res.affectedRows ?? res.rows.length }
+        },
+        release() {},
+      }
+    },
+    async end() {
+      await pg.close()
+    },
+    on() {},
+  }
+  const store = createPostgresTodoStore({ pool })
+  return {
+    store,
+    pg,
+  }
+}
+
+async function callSignedMcp(
+  app: ReturnType<typeof createServerApp>,
+  uid: string,
+  rpcBody: unknown,
+  timestampSec: number,
+) {
+  const fullPath = '/internal/bot/todos/mcp'
+  const bodyText = JSON.stringify(rpcBody)
+  return app.request(fullPath, {
+    method: 'POST',
+    headers: signDelegationHeaders({
+      path: fullPath,
+      uid,
+      bodyText,
+      timestampSec,
+    }),
+    body: bodyText,
+  })
+}
+
+async function callSignedMcpTool(
+  app: ReturnType<typeof createServerApp>,
+  uid: string,
+  name: string,
+  args: Record<string, unknown>,
+  timestampSec: number,
+) {
+  const res = await callSignedMcp(app, uid, {
+    jsonrpc: '2.0',
+    id: randomUUID(),
+    method: 'tools/call',
+    params: {
+      name,
+      arguments: args,
+    },
+  }, timestampSec)
+  expect(res.status).toBe(200)
+  const envelope = await res.json() as {
+    result: {
+      isError: boolean
+      content: Array<{ type: string, text: string }>
+      structuredContent: Record<string, unknown>
+    }
+  }
+  return envelope.result
 }
 
 function signDelegationHeaders(input: {
@@ -408,5 +494,651 @@ describe('first-party YunBot delegation routes (/internal/bot/todos/*)', () => {
       body: '{}',
     })
     expect(res.status).toBe(404)
+  })
+
+  it('supports v2 lists, scoped search, task disambiguation, and strict personal/shared create on SQLite', async () => {
+    const store = createSqliteTodoAndSharedStore()
+    const fixedNowMs = Date.parse('2026-12-29T08:00:00Z')
+    const nowSec = Math.floor(fixedNowMs / 1000)
+    const nowIso = new Date(fixedNowMs).toISOString()
+    const limits = {
+      maxOwnedLists: 10,
+      maxJoinedLists: 20,
+      maxMembersPerList: 10,
+      maxTasksPerList: 2,
+      maxActiveInvitesPerList: 5,
+    }
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      EXTERNAL_AUTH_ISSUER: 'https://auth.yunle.fun/api/auth',
+      TODO_RESOURCE: 'https://todo-api.yunle.fun',
+      EXTERNAL_REQUIRE_STATUS_CHECK: 'true',
+      ALLOWED_SUBJECTS: 'uid-alice,uid-bob,uid-outsider',
+      REQUIRE_SUBJECT_ALLOWLIST: 'true',
+      TODO_BOT_DELEGATION_SECRET: DELEGATION_SECRET,
+      ENFORCE_MEMBERSHIP: 'true',
+      FREE_MAX_TASKS: '5',
+      TODO_SHARED_MAX_TASKS_PER_LIST: '2',
+    })
+    const eventHub = createTodoEventHub()
+    const receivedEvents: Array<{ uid: string, type: string }> = []
+    const unsubAlice = eventHub.subscribe('uid-alice', event => receivedEvents.push({ uid: 'uid-alice', type: event.type }))
+    const unsubBob = eventHub.subscribe('uid-bob', event => receivedEvents.push({ uid: 'uid-bob', type: event.type }))
+
+    const app = createServerApp({
+      config,
+      store,
+      now: () => fixedNowMs,
+      checkAccountStatus: async () => 'allow',
+      entitlementResolver: createEntitlementResolver({
+        enforceMembership: true,
+        freeMaxTasks: 5,
+        resolveMembershipStatus: async () => 'inactive',
+        now: () => fixedNowMs,
+      }),
+    })
+
+    // Replace internal eventHub observation using direct route app for SSE spy
+    const { createBotDelegationRoutes } = await import('../integrations/bot-delegation-routes.js')
+    const { Hono } = await import('hono')
+    const spyApp = new Hono()
+    spyApp.route('/internal/bot/todos', createBotDelegationRoutes({
+      store,
+      sharedStore: store,
+      sharedLimits: limits,
+      secret: DELEGATION_SECRET,
+      allowedSubjects: ['uid-alice', 'uid-bob', 'uid-outsider'],
+      requireSubjectAllowlist: true,
+      requireAccountStatusCheck: true,
+      checkAccountStatus: async () => 'allow',
+      eventHub,
+      now: () => fixedNowMs,
+    }))
+
+    // Seed personal list with group
+    const personalListId = randomUUID()
+    const listMutation = await validateMutationRequest({
+      mutationId: randomUUID(),
+      id: personalListId,
+      kind: 'list',
+      version: 0,
+      value: {
+        title: 'AI 自动化',
+        group: { id: 'grp-1', name: '开源社区' },
+      },
+    }, { isWebClient: false, dialect: store.dialect })
+    await store.applyMutation('uid-alice', listMutation)
+
+    // Seed shared list with Alice (owner) and Bob (editor)
+    const sharedListId = randomUUID()
+    const aliceMembership = randomUUID()
+    const bobMembership = randomUUID()
+    await store.createSharedList({
+      id: sharedListId,
+      ownerUid: 'uid-alice',
+      title: '一起做项目！',
+      ownerDisplayName: 'Alice',
+      membershipInstanceId: aliceMembership,
+      nowIso,
+      limits,
+    })
+    const inviteTokenHash = createHash('sha256').update('invite-token-for-bob-12345').digest('hex')
+    await store.createSharedInvite({
+      listId: sharedListId,
+      actorUid: 'uid-alice',
+      inviteId: randomUUID(),
+      tokenHash: inviteTokenHash,
+      expiresAt: new Date(fixedNowMs + 3600_000).toISOString(),
+      maxUses: 5,
+      nowIso,
+      limits,
+    })
+    await store.joinSharedInvite({
+      uid: 'uid-bob',
+      tokenHash: inviteTokenHash,
+      displayName: 'Bob',
+      membershipInstanceId: bobMembership,
+      nowIso,
+      limits,
+    })
+
+    // Confirm bespoke /v2/* internal routes are removed
+    for (const removedPath of ['/internal/bot/todos/v2/lists', '/internal/bot/todos/v2/create']) {
+      const removedRes = await app.request(removedPath, {
+        method: 'POST',
+        headers: signDelegationHeaders({
+          path: removedPath,
+          uid: 'uid-alice',
+          bodyText: '{}',
+          timestampSec: nowSec,
+        }),
+        body: '{}',
+      })
+      expect(removedRes.status).toBe(404)
+    }
+
+    // Confirm MCP initialize, ping, and tools/list over signed delegation
+    const initRes = await callSignedMcp(app, 'uid-alice', {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-03-26',
+        clientInfo: { name: 'yunbot-test', version: '1.0.0' },
+      },
+    }, nowSec)
+    expect(initRes.status).toBe(200)
+    expect(await initRes.json()).toMatchObject({
+      result: {
+        protocolVersion: '2025-03-26',
+        serverInfo: { name: 'yunlefun-todo' },
+      },
+    })
+    const pingRes = await callSignedMcp(app, 'uid-alice', {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'ping',
+    }, nowSec)
+    expect(pingRes.status).toBe(200)
+    expect(await pingRes.json()).toMatchObject({ result: {} })
+
+    const toolsListRes = await callSignedMcp(app, 'uid-alice', {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/list',
+    }, nowSec)
+    expect(toolsListRes.status).toBe(200)
+    const toolsPayload = await toolsListRes.json() as { result: { tools: Array<{ name: string }> } }
+    expect(toolsPayload.result.tools.map(t => t.name)).toEqual([
+      'todo_list_lists',
+      'todo_search_tasks',
+      'todo_get_task',
+      'todo_create_task',
+    ])
+
+    // 1. todo_list_lists returns inbox, personal lists with group, and shared lists with membershipInstanceId
+    const listsCall = await callSignedMcpTool(app, 'uid-alice', 'todo_list_lists', {}, nowSec)
+    expect(listsCall.isError).toBe(false)
+    const listsData = listsCall.structuredContent as {
+      inbox: { activeTaskCount: number, completedTaskCount: number }
+      personalLists: Array<{ id: string, title: string, group?: { id: string, name: string } }>
+      sharedLists: Array<{ id: string, title: string, role: string, membershipInstanceId: string }>
+      sharedListsAvailable: boolean
+    }
+    expect(listsData.sharedListsAvailable).toBe(true)
+    expect(listsData.inbox).toEqual({ activeTaskCount: 0, completedTaskCount: 0 })
+    expect(listsData.personalLists).toEqual([
+      expect.objectContaining({
+        id: personalListId,
+        title: 'AI 自动化',
+        group: { id: 'grp-1', name: '开源社区' },
+      }),
+    ])
+    expect(listsData.sharedLists).toEqual([
+      expect.objectContaining({
+        id: sharedListId,
+        title: '一起做项目！',
+        role: 'owner',
+        membershipInstanceId: aliceMembership,
+      }),
+    ])
+
+    // 2. todo_create_task personal: missing listId rejected, nonexistent listId -> list_not_found (NO inbox fallback!)
+    const missingKeyCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      scope: 'personal',
+      taskId: randomUUID(),
+      mutationId: randomUUID(),
+      title: '缺少 listId',
+    }, nowSec)
+    expect(missingKeyCall.isError).toBe(true)
+    expect(missingKeyCall.structuredContent).toMatchObject({ statusCode: 400, error: 'invalid_list_id' })
+
+    const missingListCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      scope: 'personal',
+      taskId: randomUUID(),
+      mutationId: randomUUID(),
+      listId: randomUUID(),
+      title: '不存在清单',
+    }, nowSec)
+    expect(missingListCall.isError).toBe(true)
+    expect(missingListCall.structuredContent).toMatchObject({ statusCode: 409, error: 'list_not_found' })
+
+    const rejectedSharedFieldCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      scope: 'personal',
+      taskId: randomUUID(),
+      mutationId: randomUUID(),
+      listId: null,
+      membershipInstanceId: aliceMembership,
+      title: '混入共享字段',
+    }, nowSec)
+    expect(rejectedSharedFieldCall.isError).toBe(true)
+    expect(rejectedSharedFieldCall.structuredContent).toMatchObject({ statusCode: 400, error: 'invalid_value' })
+
+    // Verify inbox is still empty after failed writes
+    const checkListsAfterErrors = (await callSignedMcpTool(app, 'uid-alice', 'todo_list_lists', {}, nowSec)).structuredContent as {
+      inbox: { activeTaskCount: number, completedTaskCount: number }
+    }
+    expect(checkListsAfterErrors.inbox).toEqual({ activeTaskCount: 0, completedTaskCount: 0 })
+
+    // 3. todo_create_task personal with SAME UUID later reused in shared list!
+    const sharedUuid = randomUUID()
+    const personalMutationId = randomUUID()
+    const personalPayload = {
+      scope: 'personal',
+      taskId: sharedUuid,
+      mutationId: personalMutationId,
+      listId: personalListId,
+      title: '个人同 UUID 任务',
+      notes: '个人备注：含关键字导出进度',
+      dueDate: '2026-12-30',
+      myDayDate: '2026-12-29',
+      importance: 'high',
+      tags: ['#ylf-todo', 'AI', 'ai'],
+      checklistItems: [
+        { displayName: '第一步设计' },
+        { displayName: '第二步实现', isChecked: true },
+      ],
+      linkedResources: [
+        { webUrl: 'https://todo.yunle.fun/spec', displayName: '设计稿' },
+      ],
+    }
+    const pCreate1 = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', personalPayload, nowSec)
+    expect(pCreate1.isError).toBe(false)
+    const pCreated1 = pCreate1.structuredContent as {
+      scope: string
+      listId: string
+      taskId: string
+      version: number
+      task: { tags: string[], checklistItems: Array<{ id: string, displayName: string, isChecked: boolean }>, myDayDate: string }
+    }
+    expect(pCreated1).toMatchObject({
+      scope: 'personal',
+      listId: personalListId,
+      taskId: sharedUuid,
+      version: 1,
+      task: {
+        tags: ['ylf-todo', 'AI'],
+        myDayDate: '2026-12-29',
+      },
+    })
+    expect(pCreated1.task.checklistItems).toHaveLength(2)
+    expect(pCreated1.task.checklistItems[0]?.id).toMatch(/^[0-9a-f-]{36}$/)
+
+    // Idempotent replay produces identical step IDs
+    const pCreate2 = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', personalPayload, nowSec)
+    expect(pCreate2.isError).toBe(false)
+    const pCreated2 = pCreate2.structuredContent as typeof pCreated1
+    expect(pCreated2.task.checklistItems).toEqual(pCreated1.task.checklistItems)
+
+    // Mutated payload with same mutationId -> mutation_reused
+    const pReuse = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      ...personalPayload,
+      notes: '被篡改的备注',
+    }, nowSec)
+    expect(pReuse.isError).toBe(true)
+    expect(pReuse.structuredContent).toMatchObject({ statusCode: 409, error: 'mutation_reused' })
+
+    // Explicit inbox task (listId: null)
+    const inboxTaskCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      scope: 'personal',
+      taskId: randomUUID(),
+      mutationId: randomUUID(),
+      listId: null,
+      title: '收件箱速记',
+      tags: ['inbox'],
+    }, nowSec)
+    expect(inboxTaskCall.isError).toBe(false)
+    expect(inboxTaskCall.structuredContent).toMatchObject({ scope: 'personal', listId: null })
+
+    // 4. todo_create_task shared with the SAME taskId UUID, verify SSE eventHub push & strict rejections
+    const sharedPayload = {
+      scope: 'shared',
+      taskId: sharedUuid,
+      mutationId: randomUUID(),
+      listId: sharedListId,
+      membershipInstanceId: aliceMembership,
+      title: '共享同 UUID 任务',
+      notes: '协作者可见需求摘要',
+      dueDate: '2026-12-31',
+      tags: ['saier', 'ai'],
+      checklistItems: [
+        { displayName: '补齐导出进度条' },
+      ],
+      linkedResources: [
+        { webUrl: 'https://github.com/YunYouJun/saier', displayName: 'Saier 仓库' },
+      ],
+      assigneeUid: 'uid-bob',
+    }
+    const sPersonalFieldCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      ...sharedPayload,
+      myDayDate: '2026-12-29',
+    }, nowSec)
+    expect(sPersonalFieldCall.isError).toBe(true)
+    expect(sPersonalFieldCall.structuredContent).toMatchObject({ statusCode: 400, error: 'invalid_value' })
+
+    const sReminderFieldCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      ...sharedPayload,
+      reminderAt: '2026-12-30T09:00:00Z',
+    }, nowSec)
+    expect(sReminderFieldCall.isError).toBe(true)
+    expect(sReminderFieldCall.structuredContent).toMatchObject({ statusCode: 400, error: 'invalid_value' })
+
+    const sNullListCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      ...sharedPayload,
+      listId: null,
+    }, nowSec)
+    expect(sNullListCall.isError).toBe(true)
+    expect(sNullListCall.structuredContent).toMatchObject({ statusCode: 400, error: 'invalid_list_id' })
+
+    const sOutsiderCall = await callSignedMcpTool(app, 'uid-outsider', 'todo_create_task', sharedPayload, nowSec)
+    expect(sOutsiderCall.isError).toBe(true)
+    expect(sOutsiderCall.structuredContent).toMatchObject({ statusCode: 403, error: 'not_a_member' })
+
+    const sBadAssigneeCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      ...sharedPayload,
+      mutationId: randomUUID(),
+      assigneeUid: 'uid-outsider',
+    }, nowSec)
+    expect(sBadAssigneeCall.isError).toBe(true)
+    expect(sBadAssigneeCall.structuredContent).toMatchObject({ statusCode: 409, error: 'invalid_assignee' })
+
+    const sCreateCall = await callSignedMcpTool(spyApp as unknown as ReturnType<typeof createServerApp>, 'uid-alice', 'todo_create_task', sharedPayload, nowSec)
+    expect(sCreateCall.isError).toBe(false)
+    const sCreated = sCreateCall.structuredContent as {
+      scope: string
+      listId: string
+      taskId: string
+      version: number
+      listRevision: string
+      membershipInstanceId: string
+      task: { title: string, assigneeUid: string }
+    }
+    expect(sCreated).toMatchObject({
+      scope: 'shared',
+      listId: sharedListId,
+      taskId: sharedUuid,
+      version: 1,
+      membershipInstanceId: aliceMembership,
+      task: { title: '共享同 UUID 任务', assigneeUid: 'uid-bob' },
+    })
+    expect('notifyUids' in sCreated).toBe(false)
+    expect(receivedEvents.some(e => e.uid === 'uid-bob' && e.type === 'shared_lists_changed')).toBe(true)
+
+    // Replay shared mutation idempotently; changed payload -> mutation_reused
+    expect((await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', sharedPayload, nowSec)).isError).toBe(false)
+    const sReuseCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      ...sharedPayload,
+      title: '冲突标题',
+    }, nowSec)
+    expect(sReuseCall.isError).toBe(true)
+    expect(sReuseCall.structuredContent).toMatchObject({ statusCode: 409, error: 'mutation_reused' })
+
+    // Shared task limit reached (maxTasksPerList = 2)
+    expect((await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      scope: 'shared',
+      taskId: randomUUID(),
+      mutationId: randomUUID(),
+      listId: sharedListId,
+      membershipInstanceId: aliceMembership,
+      title: '第二条共享任务',
+    }, nowSec)).isError).toBe(false)
+    const sLimitCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      scope: 'shared',
+      taskId: randomUUID(),
+      mutationId: randomUUID(),
+      listId: sharedListId,
+      membershipInstanceId: aliceMembership,
+      title: '第三条超限共享任务',
+    }, nowSec)
+    expect(sLimitCall.isError).toBe(true)
+    expect(sLimitCall.structuredContent).toMatchObject({ statusCode: 409, error: 'list_task_limit_reached' })
+
+    // Membership changed after leave + rejoin
+    const removeRes = await store.removeSharedMember('uid-bob', sharedListId, 'uid-bob', nowIso)
+    expect(removeRes.status).toBe('ok')
+    const bobRejoinMembership = randomUUID()
+    const rejoinRes = await store.joinSharedInvite({
+      uid: 'uid-bob',
+      tokenHash: inviteTokenHash,
+      displayName: 'Bob',
+      membershipInstanceId: bobRejoinMembership,
+      nowIso,
+      limits,
+    })
+    expect(rejoinRes.status).toBe('joined')
+    const sStaleMemberCall = await callSignedMcpTool(app, 'uid-bob', 'todo_create_task', {
+      scope: 'shared',
+      taskId: randomUUID(),
+      mutationId: randomUUID(),
+      listId: sharedListId,
+      membershipInstanceId: bobMembership,
+      title: '旧成员实例写入',
+    }, nowSec)
+    expect(sStaleMemberCall.isError).toBe(true)
+    expect(sStaleMemberCall.structuredContent).toMatchObject({ statusCode: 409, error: 'membership_changed' })
+
+    // 5. todo_get_task disambiguates identical UUID across personal vs shared
+    const pDetailCall = await callSignedMcpTool(app, 'uid-alice', 'todo_get_task', {
+      scope: 'personal',
+      taskId: sharedUuid,
+      listId: personalListId,
+    }, nowSec)
+    expect(pDetailCall.isError).toBe(false)
+    expect(pDetailCall.structuredContent).toMatchObject({
+      task: { scope: 'personal', title: '个人同 UUID 任务', listId: personalListId },
+    })
+
+    const pMismatchCall = await callSignedMcpTool(app, 'uid-alice', 'todo_get_task', {
+      scope: 'personal',
+      taskId: sharedUuid,
+      listId: null,
+    }, nowSec)
+    expect(pMismatchCall.isError).toBe(true)
+    expect(pMismatchCall.structuredContent).toMatchObject({ statusCode: 404, error: 'task_not_found' })
+
+    const sDetailCall = await callSignedMcpTool(app, 'uid-alice', 'todo_get_task', {
+      scope: 'shared',
+      taskId: sharedUuid,
+      listId: sharedListId,
+    }, nowSec)
+    expect(sDetailCall.isError).toBe(false)
+    expect(sDetailCall.structuredContent).toMatchObject({
+      task: {
+        scope: 'shared',
+        title: '共享同 UUID 任务',
+        listId: sharedListId,
+        membershipInstanceId: aliceMembership,
+      },
+    })
+
+    // 6. todo_search_tasks scoping, tag AND filtering, query matching, truncation, and rejections
+    const tagSearchCall = await callSignedMcpTool(app, 'uid-alice', 'todo_search_tasks', {
+      scope: 'shared',
+      listId: sharedListId,
+      tags: ['#SAIER', 'ai'],
+    }, nowSec)
+    expect(tagSearchCall.isError).toBe(false)
+    expect(tagSearchCall.structuredContent).toMatchObject({
+      totalCount: 1,
+      returnedCount: 1,
+      truncated: false,
+      items: [
+        expect.objectContaining({ title: '共享同 UUID 任务', stepProgress: '0/1', linkCount: 1 }),
+      ],
+    })
+
+    const inboxSearchCall = await callSignedMcpTool(app, 'uid-alice', 'todo_search_tasks', {
+      scope: 'personal',
+      inbox: true,
+    }, nowSec)
+    expect(inboxSearchCall.isError).toBe(false)
+    expect(inboxSearchCall.structuredContent).toMatchObject({
+      totalCount: 1,
+      items: [
+        expect.objectContaining({ title: '收件箱速记', listId: null, listTitle: '收件箱' }),
+      ],
+    })
+
+    const truncSearchCall = await callSignedMcpTool(app, 'uid-alice', 'todo_search_tasks', {
+      scope: 'all',
+      limit: 2,
+    }, nowSec)
+    expect(truncSearchCall.isError).toBe(false)
+    expect(truncSearchCall.structuredContent).toMatchObject({
+      totalCount: 4,
+      returnedCount: 2,
+      truncated: true,
+    })
+
+    const notesQueryCall = await callSignedMcpTool(app, 'uid-alice', 'todo_search_tasks', {
+      scope: 'personal',
+      query: '导出进度',
+    }, nowSec)
+    expect(notesQueryCall.isError).toBe(false)
+    expect(notesQueryCall.structuredContent).toMatchObject({
+      totalCount: 1,
+      items: [
+        expect.objectContaining({ title: '个人同 UUID 任务', stepProgress: '1/2' }),
+      ],
+    })
+
+    expect((await callSignedMcpTool(app, 'uid-alice', 'todo_search_tasks', { scope: 'all', listId: sharedListId }, nowSec)).structuredContent).toMatchObject({ statusCode: 400 })
+    expect((await callSignedMcpTool(app, 'uid-alice', 'todo_search_tasks', { scope: 'shared', listId: null }, nowSec)).structuredContent).toMatchObject({ statusCode: 400 })
+    expect((await callSignedMcpTool(app, 'uid-outsider', 'todo_search_tasks', { scope: 'shared', listId: sharedListId }, nowSec)).structuredContent).toMatchObject({ statusCode: 403, error: 'not_a_member' })
+    expect((await callSignedMcpTool(app, 'uid-alice', 'todo_search_tasks', {
+      scope: 'personal',
+      listId: randomUUID(),
+    }, nowSec)).structuredContent).toMatchObject({ statusCode: 404, error: 'list_not_found' })
+
+    // 7. Personal maxTasks limit (402)
+    for (let i = 0; i < 3; i += 1) {
+      expect((await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+        scope: 'personal',
+        taskId: randomUUID(),
+        mutationId: randomUUID(),
+        listId: null,
+        title: `配额任务 ${i}`,
+      }, nowSec)).isError).toBe(false)
+    }
+    const overQuotaCall = await callSignedMcpTool(app, 'uid-alice', 'todo_create_task', {
+      scope: 'personal',
+      taskId: randomUUID(),
+      mutationId: randomUUID(),
+      listId: null,
+      title: '超额个人任务',
+    }, nowSec)
+    expect(overQuotaCall.isError).toBe(true)
+    expect(overQuotaCall.structuredContent).toMatchObject({ statusCode: 402, error: 'task_limit_exceeded', limit: 5 })
+
+    unsubAlice()
+    unsubBob()
+  })
+
+  it('rejects missing/non-UUID personal listId and supports v2 create/search on PGlite PostgreSQL', async () => {
+    const { store, pg } = await createPgliteTodoAndSharedStore()
+    try {
+      const fixedNowMs = Date.parse('2026-12-29T08:00:00Z')
+      const nowSec = Math.floor(fixedNowMs / 1000)
+      const nowIso = new Date(fixedNowMs).toISOString()
+      const config = resolveServerConfig({
+        AUTH_MODE: 'external',
+        EXTERNAL_AUTH_ISSUER: 'https://auth.yunle.fun/api/auth',
+        TODO_RESOURCE: 'https://todo-api.yunle.fun',
+        EXTERNAL_REQUIRE_STATUS_CHECK: 'true',
+        ALLOWED_SUBJECTS: 'uid-pg-alice',
+        REQUIRE_SUBJECT_ALLOWLIST: 'true',
+        TODO_BOT_DELEGATION_SECRET: DELEGATION_SECRET,
+        ENFORCE_MEMBERSHIP: 'false',
+      })
+      const app = createServerApp({
+        config,
+        store,
+        now: () => fixedNowMs,
+        checkAccountStatus: async () => 'allow',
+      })
+
+      const badListCall = await callSignedMcpTool(app, 'uid-pg-alice', 'todo_create_task', {
+        scope: 'personal',
+        taskId: randomUUID(),
+        mutationId: randomUUID(),
+        listId: 'not-a-uuid',
+        title: '非法 listId',
+      }, nowSec)
+      expect(badListCall.isError).toBe(true)
+      expect(badListCall.structuredContent).toMatchObject({ statusCode: 400, error: 'invalid_list_id' })
+
+      const missingListCall = await callSignedMcpTool(app, 'uid-pg-alice', 'todo_create_task', {
+        scope: 'personal',
+        taskId: randomUUID(),
+        mutationId: randomUUID(),
+        title: '缺少 listId',
+      }, nowSec)
+      expect(missingListCall.isError).toBe(true)
+      expect(missingListCall.structuredContent).toMatchObject({ statusCode: 400, error: 'invalid_list_id' })
+
+      const sharedListId = randomUUID()
+      const membershipId = randomUUID()
+      await store.createSharedList({
+        id: sharedListId,
+        ownerUid: 'uid-pg-alice',
+        title: 'PG 共享项目',
+        ownerDisplayName: 'Alice',
+        membershipInstanceId: membershipId,
+        nowIso,
+        limits: {
+          maxOwnedLists: 10,
+          maxJoinedLists: 20,
+          maxMembersPerList: 10,
+          maxTasksPerList: 50,
+          maxActiveInvitesPerList: 5,
+        },
+      })
+
+      const createdCall = await callSignedMcpTool(app, 'uid-pg-alice', 'todo_create_task', {
+        scope: 'shared',
+        taskId: randomUUID(),
+        mutationId: randomUUID(),
+        listId: sharedListId,
+        membershipInstanceId: membershipId,
+        title: 'PG 共享任务',
+        tags: ['ylf-todo', 'ai'],
+        checklistItems: [
+          { displayName: '验证 PG 路径' },
+        ],
+      }, nowSec)
+      expect(createdCall.isError).toBe(false)
+      expect(createdCall.structuredContent).toMatchObject({
+        scope: 'shared',
+        listId: sharedListId,
+        membershipInstanceId: membershipId,
+      })
+
+      const searchCall = await callSignedMcpTool(app, 'uid-pg-alice', 'todo_search_tasks', {
+        scope: 'shared',
+        listId: sharedListId,
+        tags: ['ylf-todo', 'ai'],
+      }, nowSec)
+      expect(searchCall.isError).toBe(false)
+      expect(searchCall.structuredContent).toMatchObject({
+        totalCount: 1,
+        items: [
+          expect.objectContaining({ title: 'PG 共享任务' }),
+        ],
+      })
+    }
+    finally {
+      await pg.close()
+    }
+  }, 20_000)
+
+  it('keeps deterministicUuidFromSeed byte-for-byte compatible with @yunlefun/todo/domain', async () => {
+    const { deterministicUuid } = await import('../../../../packages/cli/src/domain.js')
+    for (const seed of [
+      'yunle-todo-bot-step-v1:12345678-1234-4234-8234-1234567890ab:0:第一步',
+      'hello-world-seed',
+      'yunle-todo:中文:🚀',
+    ]) {
+      expect(await deterministicUuidFromSeed(seed)).toBe(deterministicUuid(seed))
+    }
   })
 })

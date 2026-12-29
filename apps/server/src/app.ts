@@ -25,6 +25,7 @@ import { createBotDelegationRoutes } from './integrations/bot-delegation-routes.
 import { createIntegrationDispatcher } from './integrations/dispatcher.js'
 import { createMicrosoftTodoRoutes } from './integrations/microsoft-todo-routes.js'
 import { createIntegrationRoutes } from './integrations/routes.js'
+import { createTodoMcpRoutes } from './mcp/todo-mcp.js'
 import { buildOpenApiSpec, renderScalarDocsHtml, SCALAR_SCRIPT_URL } from './openapi.js'
 import { createSharedRoutes } from './shared/routes.js'
 import { isLoopbackOrigin } from './shared/validation.js'
@@ -515,18 +516,36 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   })
   app.route('/v1/todos', attachmentRoutes)
 
+  const sharedLimits = {
+    maxOwnedLists: config.sharedListsMaxOwned,
+    maxJoinedLists: config.sharedListsMaxJoined,
+    maxMembersPerList: config.sharedListsMaxMembersPerList,
+    maxTasksPerList: config.sharedListsMaxTasksPerList,
+    maxActiveInvitesPerList: config.sharedListsMaxActiveInvitesPerList,
+  }
+
+  const todoMcpRoutes = createTodoMcpRoutes({
+    store,
+    sharedStore: isSharedListStore(store)
+      ? store
+      : undefined,
+    sharedLimits,
+    authVerifier,
+    entitlementResolver: resolvedEntitlementResolver,
+    eventHub,
+    onTodosChanged: integrationDispatcher
+      ? (uid, waitUntil) => integrationDispatcher.schedulePushForUser(uid, waitUntil)
+      : undefined,
+    now: options.now,
+  })
+  app.route('/v1/todo/mcp', todoMcpRoutes)
+
   if (isSharedListStore(store)) {
     const sharedRoutes = createSharedRoutes({
       store,
       authVerifier,
       authStore: store,
-      limits: {
-        maxOwnedLists: config.sharedListsMaxOwned,
-        maxJoinedLists: config.sharedListsMaxJoined,
-        maxMembersPerList: config.sharedListsMaxMembersPerList,
-        maxTasksPerList: config.sharedListsMaxTasksPerList,
-        maxActiveInvitesPerList: config.sharedListsMaxActiveInvitesPerList,
-      },
+      limits: sharedLimits,
       eventHub,
       allowLoopbackAvatarHttp: isLoopbackOrigin(config.publicOrigin) || isLoopbackOrigin(config.externalAuthIssuer),
       now: options.now,
@@ -562,6 +581,10 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   if (config.authMode === 'external' && config.botDelegationSecret) {
     const botDelegationRoutes = createBotDelegationRoutes({
       store,
+      sharedStore: isSharedListStore(store)
+        ? store
+        : undefined,
+      sharedLimits,
       secret: config.botDelegationSecret,
       allowedClients: config.botDelegationAllowedClients,
       allowedSubjects: config.allowedSubjects,

@@ -48,6 +48,35 @@ export { createSelfHostedAuthVerifier, type SelfHostedAuthVerifierOptions } from
 export { type AuthPrincipal, AuthVerificationError, type AuthVerifier } from './auth/types.js'
 export { type AuthMode, DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS, type OAuthClientRegistration, resolveServerConfig, type ServerConfig } from './config.js'
 export {
+  type BotCompactTask,
+  type BotCreateTaskV2Outcome,
+  BotDomainError,
+  type BotInboxSummary,
+  type BotListsDirectoryResult,
+  type BotPersonalListSummary,
+  type BotSearchTasksResult,
+  type BotTaskChecklistItem,
+  type BotTaskDetail,
+  type BotTaskImportance,
+  type BotTaskLinkedResource,
+  type BotTodoScope,
+  type BotTodoSearchScope,
+  createTodoDomainService,
+  deterministicBotStepId,
+  deterministicUuidFromSeed,
+  normalizeBotDueDateTime,
+  normalizeChecklistInput,
+  normalizeLinkedResourcesInput,
+  normalizePersonalTagsInput,
+  projectPersonalCompactTask,
+  projectPersonalListDirectory,
+  projectPersonalTaskDetail,
+  projectSharedCompactTask,
+  projectSharedTaskDetail,
+  type TodoDomainServiceDeps,
+  validateStrictDateKey,
+} from './domain/todo-domain.js'
+export {
   createMembershipAuthorityChecker,
   createStorageMembershipAuthorityChecker,
   MEMBERSHIP_AUTHORITY_CONTRACT,
@@ -119,6 +148,18 @@ export {
   type SanitizedIntegrationView,
   type StoredIntegration,
 } from './integrations/types.js'
+export {
+  createTodoMcpRoutes,
+  type CreateTodoMcpRoutesOptions,
+  handleTodoMcpJsonRpc,
+  MAX_TODO_MCP_BATCH_SIZE,
+  MAX_TODO_MCP_BODY_BYTES,
+  TODO_MCP_PROTOCOL_VERSION,
+  TODO_MCP_SERVER_INFO,
+  type TodoMcpContext,
+  type TodoMcpHandlerDeps,
+  type TodoMcpHttpResponse,
+} from './mcp/todo-mcp.js'
 export { buildOpenApiSpec, type BuildOpenApiSpecOptions, renderScalarDocsHtml, type RenderScalarDocsHtmlOptions } from './openapi.js'
 export { createSharedRoutes, type CreateSharedRoutesOptions } from './shared/routes.js'
 export {

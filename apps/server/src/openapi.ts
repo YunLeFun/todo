@@ -91,6 +91,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
       { name: 'Import', description: '批量迁移导入（预览与原子写入）' },
       { name: 'Integrations', description: '外部设备推送（如 Dot. 墨水屏）与第三方待办集成（Microsoft To Do）' },
       { name: 'SharedLists', description: '多人协作共享项目清单（独立分区与快照协议）' },
+      { name: 'MCP', description: 'Remote MCP Streamable HTTP 协议入口（OAuth2 Bearer）' },
     ],
     paths: {
       '/health': {
@@ -2425,6 +2426,99 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               },
             },
             ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/todo/mcp': {
+        post: {
+          tags: ['MCP'],
+          summary: '无状态 Streamable HTTP MCP（JSON-RPC 2.0）入口',
+          description: '通过 OAuth2 Bearer 访问令牌暴露云待办领域工具：仅含 `todos:read` 时可见 `todo_list_lists` / `todo_search_tasks` / `todo_get_task`，包含 `todos:write` 时额外开放幂等创建工具 `todo_create_task`（显式区分 `personal` 与 `shared` 作用域）。支持单条或最多 20 条批处理 JSON-RPC 2.0 请求；通知返回 HTTP `202`。',
+          operationId: 'postTodoMcp',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:read'],
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  oneOf: [
+                    { type: 'object' },
+                    {
+                      type: 'array',
+                      items: { type: 'object' },
+                      maxItems: 20,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: 'JSON-RPC 2.0 响应（工具业务错误以 `isError: true` 与结构化 `structuredContent.error` 返回）',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: {
+                    oneOf: [
+                      { type: 'object' },
+                      {
+                        type: 'array',
+                        items: { type: 'object' },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            202: {
+              description: 'JSON-RPC 2.0 通知已接收（无响应体）',
+              headers: subjectHeaderRef,
+            },
+            400: {
+              description: '无效 JSON-RPC 请求或 JSON 解析失败（`-32700` / `-32600`）',
+              content: {
+                'application/json': {
+                  schema: { type: 'object' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+        get: {
+          tags: ['MCP'],
+          summary: '不支持 SSE 持久会话（仅支持 POST JSON-RPC）',
+          operationId: 'getTodoMcp',
+          responses: {
+            405: {
+              description: '无状态 Streamable HTTP 端点仅允许 POST',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+          },
+        },
+        delete: {
+          tags: ['MCP'],
+          summary: '不支持会话销毁（仅支持 POST JSON-RPC）',
+          operationId: 'deleteTodoMcp',
+          responses: {
+            405: {
+              description: '无状态 Streamable HTTP 端点仅允许 POST',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
           },
         },
       },

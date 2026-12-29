@@ -75,7 +75,7 @@ pnpm docs:openapi
 
 - **官方环境（`https://auth.yunle.fun` + `https://todo-api.yunle.fun`）**：
   - 官方待办服务严格遵循**单一入口域名 `https://todo-api.yunle.fun`**（不使用 `api.yunle.fun` 转发或双域名调用），对应 JWT 的单一受众 `resource`。
-  - 未显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS` 且未满足动态委托前提时，默认静态客户端白名单为内置 8 个客户端 ID：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`、`todo-macos`、`todo-windows`、`todo-cli`（若显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS`，始终优先采用所配置的列表）。
+  - 未显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS` 且未满足动态委托前提时，默认静态客户端白名单为内置 9 个客户端 ID：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`、`todo-macos`、`todo-windows`、`todo-cli`、`bot-server`（若显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS`，始终优先采用所配置的列表）。
   - **动态客户端准入委托**：仅当未显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS`、显式声明 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true`，且同时满足官方发行方（`EXTERNAL_AUTH_ISSUER=https://auth.yunle.fun/api/auth`）、官方资源标识（`TODO_RESOURCE=https://todo-api.yunle.fun`）、启用实时状态校验（`EXTERNAL_REQUIRE_STATUS_CHECK=true` 且配置了具备客户端级准入/吊销能力的 `EXTERNAL_ACCOUNT_STATUS_URL` + `EXTERNAL_ACCOUNT_STATUS_SECRET`）以及 `EXTERNAL_REQUIRE_AZP_MATCH=true` 时，待办服务端才会将客户端准入委托给所配置的状态校验端点（`['*']`），允许通过开放平台审批的新应用（如 `craft-hub-macos`）无需修改待办代码即可接入；管理员仍可随时设置 `EXTERNAL_ALLOWED_CLIENT_IDS` 显式锁定固定白名单。
   - **吊销与故障隔离**：实时状态端点返回 HTTP `400`（未登记或已吊销客户端）或 `{ active: false }` 时按当前请求拒绝（`403`）；响应中的 `clientId` / `uid` 不匹配或状态字段无效时返回 `503`；以上情况均不会触发共享故障冷却。其余任意非 `2xx` HTTP 状态（含 `401`/`403`/`404`/`429`/`5xx`）、请求超时、网络异常或非合法 JSON 响应均会返回 `503` 并进入 1 秒短时冷却保护。
   - 仅支持账号级检查而未按 `(uid, clientId)` 校验客户端授权的自建状态服务，禁止开启 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true`，应继续保留静态客户端白名单。
@@ -250,3 +250,17 @@ iOS 开启「同步到系统日历」并授权后，保存或同步到本机的�
 创建者自动拥有全部权限。仅创建者能调用 `PATCH /v1/shared-lists/{listId}/members/{targetUid}`（`todos:write`），提交 `{"isAdmin":true,"listRevision":"当前清单版本"}` 授权，传 false 撤销。返回 409 时请刷新后重新确认。管理员保留 `role=editor`，另有 `isAdmin=true`，可管理邀请、移除普通成员和删除任意待办。退出后重新加入恢复普通成员身份。授权、解散及清单设置仍由创建者管理。
 
 所有有效成员均可修改待办。普通成员默认只能删除自己创建的待办，创建者可以开放全员删除。共享快照中每项待办的 `canDelete` 表示当前账号的删除权限，提交时服务端会再次校验。
+
+---
+
+## Remote MCP 协议入口（`/v1/todo/mcp`）
+
+`POST /v1/todo/mcp` 提供无状态 Streamable HTTP MCP（JSON-RPC 2.0，协议版本 `2025-03-26`）接口，兼容官方 OAuth2（含 `bot-server`、`todo-cli` 及开放平台客户端）与自建模式；`GET` / `DELETE` 返回 `405` 并携带 `Allow: POST`。内部第一方免登委托入口 `POST /internal/bot/todos/mcp` 复用同一套处理器。
+
+- **Scope 分级**：
+  - `todos:read`：开放只读工具 `todo_list_lists`、`todo_search_tasks`、`todo_get_task`。
+  - `todos:write`：额外开放幂等创建工具 `todo_create_task`（缺少写权限时在 `tools/list` 隐藏，直接调用返回 JSON-RPC `-32602`）。
+- **契约与边界**：
+  - `todo_create_task` 显式区分 `scope: "personal" | "shared"`：`personal` 必须传 `listId`（收件箱传 `null`，清单不存在直接返回 `list_not_found`，不退回收件箱）；`shared` 必填 `listId` 与 `membershipInstanceId`，拒绝 `myDayDate` / `reminderAt` 等个人专属字段。
+  - 工具业务与并发冲突统一通过 `isError: true` 和 `structuredContent.error`（如 `version_conflict`、`membership_changed`、`mutation_reused`、`list_task_limit_reached`、`task_limit_exceeded`）返回。
+  - 支持单条及最多 20 条批处理 JSON-RPC 请求；通知请求返回 HTTP `202`。

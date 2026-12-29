@@ -7,4 +7,5 @@ export const DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS = [
   'todo-macos',
   'todo-windows',
   'todo-cli',
+  'bot-server',
 ] as const
