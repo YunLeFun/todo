@@ -165,7 +165,7 @@ class TodoWidgetTest {
             },
         )
         assertEquals(1, returnCalls)
-        assertEquals(TaskDetailDismissResult(widgetEntry, widgetEntry), firstBack)
+        assertEquals(TaskDetailDismissResult(widgetEntry, widgetEntry, 0L), firstBack)
 
         // A second rapid Back press during the exit transition must not prematurely unmount the sheet.
         val secondBack = resolveTaskDetailDismiss(
@@ -180,7 +180,7 @@ class TodoWidgetTest {
             },
         )
         assertEquals(1, returnCalls)
-        assertEquals(TaskDetailDismissResult(widgetEntry, widgetEntry), secondBack)
+        assertEquals(TaskDetailDismissResult(widgetEntry, widgetEntry, 0L), secondBack)
 
         // An overlapping animated dismiss callback (e.g. scrim tap/swipe then Back) must also deduplicate.
         val overlappingDismiss = resolveTaskDetailDismiss(
@@ -195,7 +195,7 @@ class TodoWidgetTest {
             },
         )
         assertEquals(1, returnCalls)
-        assertEquals(TaskDetailDismissResult(widgetEntry, widgetEntry), overlappingDismiss)
+        assertEquals(TaskDetailDismissResult(widgetEntry, widgetEntry, 0L), overlappingDismiss)
 
         // Once the activity reaches ON_STOP, clear the deferred sheet cleanly.
         val afterStop = clearPendingWidgetReturn(
@@ -211,6 +211,64 @@ class TodoWidgetTest {
             pendingWidgetReturnEntry = widgetEntry,
         )
         assertEquals(TaskDetailDismissResult(newerEntry, null), preservedNewer)
+    }
+
+    @Test
+    fun widgetDetailDismissRecoversWhenMoveTaskToBackNeverTriggersLifecycleChange() {
+        val widgetEntry = TaskDetailEntry("row-id", fromWidget = true)
+        var returnCalls = 0
+
+        val initial = resolveTaskDetailDismiss(
+            currentDetailEntry = widgetEntry,
+            currentPendingWidgetReturnEntry = null,
+            activeEntry = widgetEntry,
+            isSameSession = true,
+            mode = TaskDetailDismissMode.RETURN_TO_SOURCE_IMMEDIATE,
+            onReturnToWidget = {
+                returnCalls += 1
+                true
+            },
+            nowMs = 1_000L,
+            dedupWindowMs = 1_500L,
+        )
+        assertEquals(1, returnCalls)
+        assertEquals(TaskDetailDismissResult(widgetEntry, widgetEntry, 1_000L), initial)
+
+        // Within dedupWindowMs, both immediate and animated dismiss stay mounted without calling return again.
+        val withinWindow = resolveTaskDetailDismiss(
+            currentDetailEntry = initial.nextDetailEntry,
+            currentPendingWidgetReturnEntry = initial.nextPendingWidgetReturnEntry,
+            activeEntry = widgetEntry,
+            isSameSession = true,
+            mode = TaskDetailDismissMode.RETURN_TO_SOURCE,
+            onReturnToWidget = {
+                returnCalls += 1
+                true
+            },
+            currentPendingWidgetReturnAtMs = initial.nextPendingWidgetReturnAtMs,
+            nowMs = 2_000L,
+            dedupWindowMs = 1_500L,
+        )
+        assertEquals(1, returnCalls)
+        assertEquals(TaskDetailDismissResult(widgetEntry, widgetEntry, 1_000L), withinWindow)
+
+        // After dedupWindowMs with no ON_STOP, recover by clearing the sheet without re-calling moveTaskToBack.
+        val recovered = resolveTaskDetailDismiss(
+            currentDetailEntry = withinWindow.nextDetailEntry,
+            currentPendingWidgetReturnEntry = withinWindow.nextPendingWidgetReturnEntry,
+            activeEntry = widgetEntry,
+            isSameSession = true,
+            mode = TaskDetailDismissMode.RETURN_TO_SOURCE_IMMEDIATE,
+            onReturnToWidget = {
+                returnCalls += 1
+                true
+            },
+            currentPendingWidgetReturnAtMs = withinWindow.nextPendingWidgetReturnAtMs,
+            nowMs = 2_600L,
+            dedupWindowMs = 1_500L,
+        )
+        assertEquals(1, returnCalls)
+        assertEquals(TaskDetailDismissResult(null, null, null), recovered)
     }
 
     @Test

@@ -174,6 +174,7 @@ import `fun`.yunle.todo.widget.monitorPinWidgetOutcome
 import `fun`.yunle.todo.widget.openWidgetPermissionSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -200,6 +201,7 @@ sealed interface TodoFilter {
 internal data class TaskDetailDismissResult(
     val nextDetailEntry: TaskDetailEntry?,
     val nextPendingWidgetReturnEntry: TaskDetailEntry?,
+    val nextPendingWidgetReturnAtMs: Long? = null,
 )
 
 internal fun resolveTaskDetailDismiss(
@@ -209,24 +211,39 @@ internal fun resolveTaskDetailDismiss(
     isSameSession: Boolean,
     mode: TaskDetailDismissMode,
     onReturnToWidget: () -> Boolean,
+    currentPendingWidgetReturnAtMs: Long? = null,
+    nowMs: Long = 0L,
+    dedupWindowMs: Long = 1500L,
 ): TaskDetailDismissResult {
     if (currentDetailEntry != activeEntry || !isSameSession) {
         return TaskDetailDismissResult(
             nextDetailEntry = currentDetailEntry,
             nextPendingWidgetReturnEntry = currentPendingWidgetReturnEntry,
+            nextPendingWidgetReturnAtMs = currentPendingWidgetReturnAtMs,
         )
     }
     return when (mode) {
         TaskDetailDismissMode.STAY_IN_APP -> TaskDetailDismissResult(
             nextDetailEntry = null,
             nextPendingWidgetReturnEntry = null,
+            nextPendingWidgetReturnAtMs = null,
         )
         TaskDetailDismissMode.RETURN_TO_SOURCE -> {
             if (activeEntry.fromWidget && currentPendingWidgetReturnEntry == activeEntry) {
-                TaskDetailDismissResult(
-                    nextDetailEntry = activeEntry,
-                    nextPendingWidgetReturnEntry = activeEntry,
-                )
+                val stalled = currentPendingWidgetReturnAtMs != null && nowMs - currentPendingWidgetReturnAtMs >= dedupWindowMs
+                if (stalled) {
+                    TaskDetailDismissResult(
+                        nextDetailEntry = null,
+                        nextPendingWidgetReturnEntry = null,
+                        nextPendingWidgetReturnAtMs = null,
+                    )
+                } else {
+                    TaskDetailDismissResult(
+                        nextDetailEntry = activeEntry,
+                        nextPendingWidgetReturnEntry = activeEntry,
+                        nextPendingWidgetReturnAtMs = currentPendingWidgetReturnAtMs ?: nowMs,
+                    )
+                }
             } else {
                 if (activeEntry.fromWidget) {
                     onReturnToWidget().let {}
@@ -234,6 +251,7 @@ internal fun resolveTaskDetailDismiss(
                 TaskDetailDismissResult(
                     nextDetailEntry = null,
                     nextPendingWidgetReturnEntry = null,
+                    nextPendingWidgetReturnAtMs = null,
                 )
             }
         }
@@ -242,23 +260,36 @@ internal fun resolveTaskDetailDismiss(
                 TaskDetailDismissResult(
                     nextDetailEntry = null,
                     nextPendingWidgetReturnEntry = null,
+                    nextPendingWidgetReturnAtMs = null,
                 )
             } else if (currentPendingWidgetReturnEntry == activeEntry) {
-                TaskDetailDismissResult(
-                    nextDetailEntry = activeEntry,
-                    nextPendingWidgetReturnEntry = activeEntry,
-                )
+                val stalled = currentPendingWidgetReturnAtMs != null && nowMs - currentPendingWidgetReturnAtMs >= dedupWindowMs
+                if (stalled) {
+                    TaskDetailDismissResult(
+                        nextDetailEntry = null,
+                        nextPendingWidgetReturnEntry = null,
+                        nextPendingWidgetReturnAtMs = null,
+                    )
+                } else {
+                    TaskDetailDismissResult(
+                        nextDetailEntry = activeEntry,
+                        nextPendingWidgetReturnEntry = activeEntry,
+                        nextPendingWidgetReturnAtMs = currentPendingWidgetReturnAtMs ?: nowMs,
+                    )
+                }
             } else if (onReturnToWidget()) {
                 // Keep the sheet visible until ON_STOP so moveTaskToBack(true) transitions
                 // directly back to the launcher without flashing the underlying list.
                 TaskDetailDismissResult(
                     nextDetailEntry = activeEntry,
                     nextPendingWidgetReturnEntry = activeEntry,
+                    nextPendingWidgetReturnAtMs = nowMs,
                 )
             } else {
                 TaskDetailDismissResult(
                     nextDetailEntry = null,
                     nextPendingWidgetReturnEntry = null,
+                    nextPendingWidgetReturnAtMs = null,
                 )
             }
         }
@@ -384,14 +415,17 @@ fun TodoHomeScreen(
     }
     var detailEntry by rememberSaveable { mutableStateOf<TaskDetailEntry?>(null) }
     var pendingWidgetReturnEntry by rememberSaveable { mutableStateOf<TaskDetailEntry?>(null) }
+    var pendingWidgetReturnAtMs by rememberSaveable { mutableStateOf<Long?>(null) }
     fun openTaskDetail(entry: TaskDetailEntry) {
         pendingWidgetReturnEntry = null
+        pendingWidgetReturnAtMs = null
         detailEntry = entry
     }
     fun switchFilter(key: String) {
         if (key != filterKey) {
             detailEntry = null
             pendingWidgetReturnEntry = null
+            pendingWidgetReturnAtMs = null
             filterKey = key
         }
     }
@@ -534,6 +568,7 @@ fun TodoHomeScreen(
             )
             detailEntry = null
             pendingWidgetReturnEntry = null
+            pendingWidgetReturnAtMs = null
             pendingDeleteListId = null
             pendingDeleteOriginUid = null
             managingListId = null
@@ -579,6 +614,7 @@ fun TodoHomeScreen(
                         val cleared = clearPendingWidgetReturn(detailEntry, pendingWidgetReturnEntry)
                         detailEntry = cleared.nextDetailEntry
                         pendingWidgetReturnEntry = cleared.nextPendingWidgetReturnEntry
+                        pendingWidgetReturnAtMs = cleared.nextPendingWidgetReturnAtMs
                     }
                 }
                 Lifecycle.Event.ON_START,
@@ -588,6 +624,7 @@ fun TodoHomeScreen(
                         val cleared = clearPendingWidgetReturn(detailEntry, pendingWidgetReturnEntry)
                         detailEntry = cleared.nextDetailEntry
                         pendingWidgetReturnEntry = cleared.nextPendingWidgetReturnEntry
+                        pendingWidgetReturnAtMs = cleared.nextPendingWidgetReturnAtMs
                     }
                 }
                 else -> Unit
@@ -597,10 +634,25 @@ fun TodoHomeScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    LaunchedEffect(pendingWidgetReturnEntry) {
+        val pending = pendingWidgetReturnEntry ?: return@LaunchedEffect
+        // Conservative recovery net if Android accepts moveTaskToBack(true) and aborts without ON_STOP.
+        delay(2500L)
+        if (pendingWidgetReturnEntry == pending &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) {
+            val cleared = clearPendingWidgetReturn(detailEntry, pendingWidgetReturnEntry)
+            detailEntry = cleared.nextDetailEntry
+            pendingWidgetReturnEntry = cleared.nextPendingWidgetReturnEntry
+            pendingWidgetReturnAtMs = cleared.nextPendingWidgetReturnAtMs
+        }
+    }
+
     LaunchedEffect(initialTask, initialFilterKey) {
         if (!initialFilterKey.isNullOrBlank()) {
             pendingStartupSharedListId = null
             pendingWidgetReturnEntry = null
+            pendingWidgetReturnAtMs = null
             detailEntry = null
             switchFilter(initialFilterKey)
             isShowingListsOverview = false
@@ -1494,9 +1546,12 @@ fun TodoHomeScreen(
                         isSameSession = repository.activeUid == sheetUid,
                         mode = mode,
                         onReturnToWidget = onReturnToWidget,
+                        currentPendingWidgetReturnAtMs = pendingWidgetReturnAtMs,
+                        nowMs = android.os.SystemClock.elapsedRealtime(),
                     )
                     detailEntry = next.nextDetailEntry
                     pendingWidgetReturnEntry = next.nextPendingWidgetReturnEntry
+                    pendingWidgetReturnAtMs = next.nextPendingWidgetReturnAtMs
                 },
                 onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, reminders, recurrence, myDayDate, tags, noteText, checklistItems, checklistChanges ->
                     if (repository.activeUid != sheetUid) {
@@ -1532,6 +1587,7 @@ fun TodoHomeScreen(
                     }
                     detailEntry = null
                     pendingWidgetReturnEntry = null
+                    pendingWidgetReturnAtMs = null
                 },
                 attachmentManager = attachmentManager,
                 canUploadAttachments = canUploadAttachments,
