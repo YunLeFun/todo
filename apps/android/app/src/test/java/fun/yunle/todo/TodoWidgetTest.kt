@@ -182,10 +182,25 @@ class TodoWidgetTest {
         assertEquals(1, returnCalls)
         assertEquals(TaskDetailDismissResult(widgetEntry, widgetEntry), secondBack)
 
+        // An overlapping animated dismiss callback (e.g. scrim tap/swipe then Back) must also deduplicate.
+        val overlappingDismiss = resolveTaskDetailDismiss(
+            currentDetailEntry = secondBack.nextDetailEntry,
+            currentPendingWidgetReturnEntry = secondBack.nextPendingWidgetReturnEntry,
+            activeEntry = widgetEntry,
+            isSameSession = true,
+            mode = TaskDetailDismissMode.RETURN_TO_SOURCE,
+            onReturnToWidget = {
+                returnCalls += 1
+                true
+            },
+        )
+        assertEquals(1, returnCalls)
+        assertEquals(TaskDetailDismissResult(widgetEntry, widgetEntry), overlappingDismiss)
+
         // Once the activity reaches ON_STOP, clear the deferred sheet cleanly.
         val afterStop = clearPendingWidgetReturn(
-            currentDetailEntry = secondBack.nextDetailEntry,
-            pendingWidgetReturnEntry = secondBack.nextPendingWidgetReturnEntry,
+            currentDetailEntry = overlappingDismiss.nextDetailEntry,
+            pendingWidgetReturnEntry = overlappingDismiss.nextPendingWidgetReturnEntry,
         )
         assertEquals(TaskDetailDismissResult(null, null), afterStop)
 

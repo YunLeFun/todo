@@ -174,7 +174,6 @@ import `fun`.yunle.todo.widget.monitorPinWidgetOutcome
 import `fun`.yunle.todo.widget.openWidgetPermissionSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -223,13 +222,20 @@ internal fun resolveTaskDetailDismiss(
             nextPendingWidgetReturnEntry = null,
         )
         TaskDetailDismissMode.RETURN_TO_SOURCE -> {
-            if (activeEntry.fromWidget) {
-                onReturnToWidget().let {}
+            if (activeEntry.fromWidget && currentPendingWidgetReturnEntry == activeEntry) {
+                TaskDetailDismissResult(
+                    nextDetailEntry = activeEntry,
+                    nextPendingWidgetReturnEntry = activeEntry,
+                )
+            } else {
+                if (activeEntry.fromWidget) {
+                    onReturnToWidget().let {}
+                }
+                TaskDetailDismissResult(
+                    nextDetailEntry = null,
+                    nextPendingWidgetReturnEntry = null,
+                )
             }
-            TaskDetailDismissResult(
-                nextDetailEntry = null,
-                nextPendingWidgetReturnEntry = null,
-            )
         }
         TaskDetailDismissMode.RETURN_TO_SOURCE_IMMEDIATE -> {
             if (!activeEntry.fromWidget) {
@@ -589,18 +595,6 @@ fun TodoHomeScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    LaunchedEffect(pendingWidgetReturnEntry) {
-        val pending = pendingWidgetReturnEntry ?: return@LaunchedEffect
-        delay(500L)
-        if (pendingWidgetReturnEntry == pending &&
-            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-        ) {
-            val cleared = clearPendingWidgetReturn(detailEntry, pendingWidgetReturnEntry)
-            detailEntry = cleared.nextDetailEntry
-            pendingWidgetReturnEntry = cleared.nextPendingWidgetReturnEntry
-        }
     }
 
     LaunchedEffect(initialTask, initialFilterKey) {
