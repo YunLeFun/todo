@@ -98,6 +98,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -4555,7 +4557,9 @@ private fun SyncInfoSheet(
                         sound.enabled = it
                         soundEnabled = it
                     },
-                    modifier = Modifier.testTag("settings_completion_sound"),
+                    modifier = Modifier
+                        .semantics { contentDescription = "完成待办提示音" }
+                        .testTag("settings_completion_sound"),
                 )
             }
 

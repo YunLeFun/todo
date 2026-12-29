@@ -16,13 +16,119 @@ function prepareChime() {
 }
 
 const chime = prepareChime()
+let audioContext: AudioContext | null = null
+let decodedBuffer: AudioBuffer | null = null
+let decodingPromise: Promise<void> | null = null
 
-export function playCompletionSound(player = chime) {
-  if (!completionSoundEnabled.value || !player)
+function ensureAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined')
+    return null
+  const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  if (!Ctor)
+    return null
+  try {
+    audioContext ??= new Ctor()
+    return audioContext
+  }
+  catch {
+    return null
+  }
+}
+
+function loadDecodedBuffer(ctx: AudioContext) {
+  if (decodedBuffer || decodingPromise || typeof fetch !== 'function')
+    return
+  decodingPromise = fetch(chimeUrl)
+    .then(res => (res.ok
+      ? res.arrayBuffer()
+      : null))
+    .then(data => (data
+      ? ctx.decodeAudioData(data)
+      : null))
+    .then((buffer) => {
+      if (buffer)
+        decodedBuffer = buffer
+    })
+    .catch(() => {})
+    .finally(() => {
+      decodingPromise = null
+    })
+}
+
+/**
+ * Call synchronously inside the initiating user gesture so Safari/WebKit unlocks
+ * audio playback before asynchronous IndexedDB or HTTP mutations finish.
+ */
+export function unlockCompletionSound() {
+  if (!completionSoundEnabled.value)
+    return
+  const ctx = ensureAudioContext()
+  if (!ctx)
     return
   try {
-    player.currentTime = 0
-    void player.play().catch(() => {})
+    if (ctx.state === 'suspended')
+      void ctx.resume().catch(() => {})
+    loadDecodedBuffer(ctx)
+  }
+  catch {
+    // Ignore autoplay or device audio restrictions.
+  }
+}
+
+function playBuffer(ctx: AudioContext, buffer: AudioBuffer) {
+  const source = ctx.createBufferSource()
+  const gain = ctx.createGain()
+  source.buffer = buffer
+  gain.gain.value = 0.65
+  source.connect(gain)
+  gain.connect(ctx.destination)
+  source.start(0)
+}
+
+export function playCompletionSound(player?: HTMLAudioElement | null) {
+  if (!completionSoundEnabled.value)
+    return
+  if (player !== undefined) {
+    if (!player)
+      return
+    try {
+      player.currentTime = 0
+      void player.play().catch(() => {})
+    }
+    catch {
+      // Audio availability and autoplay policy must never affect a saved task.
+    }
+    return
+  }
+  if (audioContext && audioContext.state === 'running') {
+    if (decodedBuffer) {
+      try {
+        playBuffer(audioContext, decodedBuffer)
+        return
+      }
+      catch {
+        // Fall through to HTMLAudioElement fallback.
+      }
+    }
+    else if (decodingPromise) {
+      void decodingPromise.then(() => {
+        if (completionSoundEnabled.value && audioContext && decodedBuffer && audioContext.state === 'running') {
+          try {
+            playBuffer(audioContext, decodedBuffer)
+          }
+          catch {
+            // Ignore playback failures after async decode.
+          }
+        }
+      })
+      return
+    }
+  }
+  if (!chime)
+    return
+  try {
+    chime.currentTime = 0
+    void chime.play().catch(() => {})
   }
   catch {
     // Audio availability and autoplay policy must never affect a saved task.

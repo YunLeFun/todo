@@ -977,12 +977,9 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         var generation = _repository.PartitionGeneration;
         var modified = await _repository.MarkTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);
-        if (modified)
-        {
-            await ReloadSnapshotAsync(cancellationToken);
-            if (generation == _repository.PartitionGeneration)
-                _playCompletionSound?.Invoke();
-        }
+        await ReloadSnapshotAsync(cancellationToken);
+        if (modified && generation == _repository.PartitionGeneration)
+            _playCompletionSound?.Invoke();
         return modified;
     }
 

@@ -15,7 +15,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { getDeploymentId, getTodoConfig } from '@/config/env'
 import { sharedTokenManager } from '@/features/auth'
-import { playCompletionSound } from '@/features/completion-sound'
+import { playCompletionSound, unlockCompletionSound } from '@/features/completion-sound'
 import { extractTagCounts, matchesTagSearch, normalizeGroupTags, readTaskValueTags, tagLookupKey } from '@/features/sync'
 import { useTodoStore } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
@@ -139,6 +139,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
   const snapshotRequestSeqByListId = new Map<string, number>()
   const appliedSnapshotSeqByListId = new Map<string, number>()
   const appliedMutationRevisionByListId = new Map<string, string>()
+  const playedCompletionKeys = new Set<string>()
 
   function maxRevision(a: string | null | undefined, b: string | null | undefined): string | null {
     if (!a)
@@ -186,6 +187,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     snapshotRequestSeqByListId.clear()
     appliedSnapshotSeqByListId.clear()
     appliedMutationRevisionByListId.clear()
+    playedCompletionKeys.clear()
   }
 
   function currentSessionScope(): { key: string, uid: string, sessionId: string } | null {
@@ -935,6 +937,10 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     }
 
     const startEpoch = getListEpoch(listId)
+    const initiatedCompletion = input.value?.status === 'completed'
+      && snap?.tasks.some(item => item.id === input.taskId && item.version === input.expectedVersion && !item.deletedAt && item.value?.status !== 'completed') === true
+    if (initiatedCompletion)
+      unlockCompletionSound()
     const mutationId = input.mutationId ?? crypto.randomUUID()
     try {
       const result = await getClient().mutateTask(
@@ -959,7 +965,10 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       if (currentSummary && currentSummary.membershipInstanceId !== membershipInstanceId)
         return null
 
-      const completed = applyLocalTaskIntoSnapshot(listId, result.task, {
+      const latestBeforeApply = snapshotsByListId.value.get(listId)?.tasks.find(item => item.id === input.taskId)
+      const isSuperseded = latestBeforeApply != null && (latestBeforeApply.version > result.task.version || latestBeforeApply.deletedAt !== null)
+
+      applyLocalTaskIntoSnapshot(listId, result.task, {
         expectedEpoch: startEpoch,
         expectedMembershipInstanceId: membershipInstanceId,
         listRevision: result.listRevision,
@@ -972,8 +981,24 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
         conflictState.value = null
       }
 
-      if (completed && input.value?.status === 'completed')
-        playCompletionSound()
+      if (
+        initiatedCompletion
+        && !isSuperseded
+        && getListEpoch(listId) === startEpoch
+        && result.task.deletedAt === null
+        && result.task.value?.status === 'completed'
+      ) {
+        const completionKey = `${listId}:${input.taskId}:${result.task.version}`
+        if (!playedCompletionKeys.has(completionKey)) {
+          playedCompletionKeys.add(completionKey)
+          if (playedCompletionKeys.size > 200) {
+            const oldest = playedCompletionKeys.values().next().value
+            if (oldest !== undefined)
+              playedCompletionKeys.delete(oldest)
+          }
+          playCompletionSound()
+        }
+      }
       return result.task
     }
     catch (error) {

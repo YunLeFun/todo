@@ -8301,10 +8301,9 @@ public sealed partial class MainWindow : Window
                 subject);
             if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
                 await LoadSharedSnapshotAsync(listId, forceRefresh: true);
-            if (completing && outcome.Task is { IsCompleted: true, DeletedAt: null } saved
+            if (completing && outcome.Task is { IsCompleted: true, DeletedAt: null }
                 && IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
-                && _activeSharedSnapshot?.List.MembershipInstanceId == membershipInstanceId
-                && _activeSharedSnapshot.Tasks.Any(t => t.Id == taskId && t.Version >= saved.Version && t.IsCompleted))
+                && _activeSharedSnapshot?.List.MembershipInstanceId == membershipInstanceId)
             {
                 CompletionSound.Play();
             }

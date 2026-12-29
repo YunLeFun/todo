@@ -121,11 +121,13 @@ enum TodoFeedbackPreferences {
     static let soundDefaults: UserDefaults = {
         #if os(iOS)
         let shared = TodoConfig.sharedDefaults
-        // Retain the original app preference when moving it into the widget's app group.
-        if shared.object(forKey: soundEnabledKey) == nil,
-           let previous = UserDefaults.standard.object(forKey: soundEnabledKey) as? Bool {
-            shared.set(previous, forKey: soundEnabledKey)
+        #if !TODO_WIDGET
+        // Migrate and explicitly persist in the containing app so the widget never overrides a pre-upgrade opt-out.
+        if shared.object(forKey: soundEnabledKey) == nil {
+            let previous = UserDefaults.standard.object(forKey: soundEnabledKey) as? Bool
+            shared.set(previous ?? true, forKey: soundEnabledKey)
         }
+        #endif
         return shared
         #else
         return .standard
@@ -134,7 +136,11 @@ enum TodoFeedbackPreferences {
 
     static func isSoundEnabled(defaults: UserDefaults = soundDefaults) -> Bool {
         guard defaults.object(forKey: soundEnabledKey) != nil else {
+            #if TODO_WIDGET
+            return false
+            #else
             return true
+            #endif
         }
         return defaults.bool(forKey: soundEnabledKey)
     }

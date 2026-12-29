@@ -28,7 +28,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { getDeploymentStorageSuffix, getTodoConfig } from '@/config/env'
 import { ReauthRequiredError, sharedTokenManager } from '@/features/auth'
-import { playCompletionSound } from '@/features/completion-sound'
+import { playCompletionSound, unlockCompletionSound } from '@/features/completion-sound'
 import {
   buildUpdatedTaskValue,
   computeNextOccurrence,
@@ -1477,7 +1477,7 @@ export const useTodoStore = defineStore('todo', () => {
     targetUid: string,
     targetEpoch: number,
     applyPatch: (task: TodoTaskValue) => TodoTaskValue | undefined,
-    options?: { deferPublish?: boolean, deferSync?: boolean },
+    options?: { deferPublish?: boolean, deferSync?: boolean, sessionId?: string | null },
   ): Promise<{
     ok: boolean
     record?: TodoRecord
@@ -1489,7 +1489,9 @@ export const useTodoStore = defineStore('todo', () => {
     parentSeq?: number
     childSeq?: number
   }> {
-    const sessionId = getAuth().sessionId
+    const sessionId = options?.sessionId !== undefined
+      ? options.sessionId
+      : getAuth().sessionId
     const localOnly = targetUid === GUEST_PARTITION
 
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1681,6 +1683,9 @@ export const useTodoStore = defineStore('todo', () => {
   }
 
   async function updateTask(taskId: string, patch: TaskUpdatePatch): Promise<boolean> {
+    const initiatingSessionId = getAuth().sessionId
+    if (patch.status === 'completed')
+      unlockCompletionSound()
     const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
       const current = getTaskById(taskId)
       if (!current)
@@ -1693,6 +1698,7 @@ export const useTodoStore = defineStore('todo', () => {
         targetUid,
         targetEpoch,
         task => buildUpdatedTaskValue(task, patch),
+        { sessionId: initiatingSessionId },
       )
       return res.ok
     })
@@ -1928,6 +1934,8 @@ export const useTodoStore = defineStore('todo', () => {
   }
 
   async function completeTask(taskId: string): Promise<{ previousStatus: TodoStatus, seq: number, spawnedChildId?: string } | null> {
+    const initiatingSessionId = getAuth().sessionId
+    unlockCompletionSound()
     const result = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
       const current = getTaskById(taskId)
       if (!current || current.value.status === 'completed')
@@ -1943,6 +1951,7 @@ export const useTodoStore = defineStore('todo', () => {
           previousStatus = task.status
           return buildUpdatedTaskValue(task, { status: 'completed' })
         },
+        { sessionId: initiatingSessionId },
       )
       if (!res.ok || !res.record)
         return null
@@ -2048,7 +2057,10 @@ export const useTodoStore = defineStore('todo', () => {
   }
 
   async function toggleTaskComplete(taskId: string): Promise<boolean> {
+    const initiatingSessionId = getAuth().sessionId
     const wasCompleted = getTaskById(taskId)?.value.status === 'completed'
+    if (!wasCompleted)
+      unlockCompletionSound()
     const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
       const current = getTaskById(taskId)
       if (!current)
@@ -2066,6 +2078,7 @@ export const useTodoStore = defineStore('todo', () => {
             : 'completed'
           return buildUpdatedTaskValue(task, { status: nextStatus })
         },
+        { sessionId: initiatingSessionId },
       )
       return res.ok
     })
@@ -2871,6 +2884,8 @@ export const useTodoStore = defineStore('todo', () => {
     ]
     if (!uniqueIds.length)
       return 0
+    if (completed)
+      unlockCompletionSound()
     const targetUid = activeUid.value
     const sessionId = getAuth().sessionId
     const targetEpoch = partitionEpoch
