@@ -11,12 +11,13 @@ import { savePendingInvite } from '@/features/shared/pending-invite'
 import { useSharedListsStore } from '@/features/shared/store'
 import { createReminderScheduler, createTodoRealtimeClient, getNotificationPermission } from '@/features/sync'
 import { activateTagColors } from '../sync/tags'
-import { parseActionDeepLink, parseSharedTaskLink, stripActionDeepLinkQuery } from './action-deep-link'
+import { parseActionDeepLink, parseSharedTaskLink, stripActionDeepLinkQuery, stripTaskLinkQuery } from './action-deep-link'
 import AppSidebar from './AppSidebar.vue'
 import MobileTabBar from './MobileTabBar.vue'
 import { GUEST_PARTITION, useTodoStore } from './store'
 import TaskListPane from './TaskListPane.vue'
 import TodoToast from './TodoToast.vue'
+import { usePersonalTaskLink } from './use-personal-task-link'
 import { useToast } from './use-toast'
 
 const TaskDetailDrawer = defineAsyncComponent(() => import('./TaskDetailDrawer.vue'))
@@ -51,7 +52,9 @@ const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
 const router = useRouter()
 const store = useTodoStore()
 const sharedStore = useSharedListsStore()
-const { status: authStatus, uid, sessionId, displayName, avatarUrl, isAuthenticated, needsReauth, refreshProfile, trySilentLogin, startLogin } = useAuth()
+const personalLink = usePersonalTaskLink(store)
+const auth = useAuth(personalLink.getReturnTo)
+const { status: authStatus, uid, sessionId, displayName, avatarUrl, isAuthenticated, needsReauth, refreshProfile, trySilentLogin, startLogin } = auth
 const { showToast, dismissToast } = useToast()
 
 async function refreshMicrosoftServerStatus(options?: { force?: boolean }) {
@@ -374,25 +377,48 @@ async function applyPendingStartupSharedList(expectedUid: string) {
     await sharedStore.selectSharedList(targetId)
 }
 
+let unmounted = false
+
 onMounted(async () => {
   scrubLegacyMsRefreshTokens()
   stopExternalGroupSync = store.subscribeExternalGroupChanges()
   reminderScheduler.reconcile(store.tasks)
   flushMicrosoftFlashToast(store.activeUid)
-  handleServerMicrosoftCallbackQuery()
   const url = new URL(window.location.href)
-  const sharedRequest = url.searchParams.getAll('scope').includes('shared')
+  const scopes = url.searchParams.getAll('scope')
+  const personalRequest = scopes.includes('personal')
+    ? personalLink.open(url.searchParams, auth, initialPartitionPromise)
+    : null
+  const sharedRequest = !personalRequest && scopes.includes('shared')
   const link = parseSharedTaskLink(url.searchParams)
   const initialUid = uid.value
   const initialSession = sessionId.value
-  if (sharedRequest) {
-    for (const key of ['scope', 'listId', 'taskId'])
-      url.searchParams.delete(key)
-    window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash)
+  const initialAuthenticated = isAuthenticated.value
+  const sameInitialSession = () => !unmounted
+    && uid.value === initialUid
+    && sessionId.value === initialSession
+    && isAuthenticated.value === initialAuthenticated
+  if (personalRequest || sharedRequest) {
+    await router.replace(stripTaskLinkQuery(url))
+    if (!sameInitialSession())
+      return
   }
-  const hadActionDeepLink = sharedRequest || handleActionDeepLinkQuery()
+  handleServerMicrosoftCallbackQuery()
+  const hadActionDeepLink = !!personalRequest || sharedRequest || handleActionDeepLinkQuery()
   syncRealtimeState()
+  if (personalRequest) {
+    void personalRequest.then((result) => {
+      if (unmounted || !result)
+        return
+      if (result === 'login')
+        showToast({ message: '请登录后查看此待办', tone: 'warning' })
+      if (result === 'unavailable')
+        showToast({ message: '待办不可用，请检查链接、网络或当前登录账号', tone: 'warning' })
+    })
+  }
   await initialPartitionPromise
+  if (!sameInitialSession())
+    return
   if (hadActionDeepLink)
     store.clearPendingStartupSharedList()
   if (sharedRequest && !isAuthenticated.value)
@@ -424,6 +450,7 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  unmounted = true
   stopExternalGroupSync?.()
   stopExternalGroupSync = null
   realtimeClient.stop()

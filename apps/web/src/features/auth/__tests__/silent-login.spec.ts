@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createApp, h } from 'vue'
 import { getDeploymentId, getDeploymentStorageSuffix } from '@/config/env'
-import { savePendingAuthFlow } from '../pkce'
+import { consumePendingAuthFlow, savePendingAuthFlow } from '../pkce'
 import { sharedTokenManager, useAuth } from '../use-auth'
 
 describe('hint-based silent auto-login', () => {
@@ -31,6 +32,36 @@ describe('hint-based silent auto-login', () => {
       configurable: true,
       value: originalLocation,
     })
+  })
+
+  it.each(['manual', 'silent'])('keeps a workspace task link through %s login after query cleanup', async (mode) => {
+    const target = '/?scope=personal&taskId=abcd1234-1234-4123-8123-123456789abc'
+    let login!: Promise<unknown>
+    const button = {
+      setup() {
+        if (mode === 'manual')
+          login = useAuth().startLogin()
+        return () => null
+      },
+    }
+    const app = createApp({
+      setup() {
+        const auth = useAuth(() => target)
+        if (mode === 'silent')
+          login = auth.trySilentLogin({ force: true })
+        return () => h(button)
+      },
+    })
+    app.mount(document.createElement('div'))
+    try {
+      await login
+      const state = new URL(assignSpy.mock.calls[0]![0]).searchParams.get('state')!
+      const suffix = getDeploymentStorageSuffix(useAuth().config)
+      expect(consumePendingAuthFlow(state, window.sessionStorage, Date.now(), suffix)?.returnTo).toBe(target)
+    }
+    finally {
+      app.unmount()
+    }
   })
 
   it('skips silent login when ylf_auth_hint cookie is absent', async () => {
@@ -97,6 +128,58 @@ describe('hint-based silent auto-login', () => {
       returnTo: '/important',
     })
     await expect(completeCallback(new URLSearchParams({ error, state }))).rejects.toThrow('授权会话已过期')
+  })
+
+  it('retains sanitized callback returnTo after a retryable callback failure and clears it on signOut', async () => {
+    const { config, completeCallback, callbackRetryReturnTo, signOut } = useAuth()
+    const target = '/?scope=personal&taskId=abcd1234-1234-4123-8123-123456789abc'
+    const state = 'retry-state-1234567890'
+    savePendingAuthFlow({
+      state,
+      nonce: 'retry-nonce-1234567890',
+      codeVerifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+      redirectUri: 'https://todo.yunle.fun/auth/callback',
+      deploymentId: getDeploymentId(config),
+      returnTo: target,
+      createdAt: Date.now(),
+    }, window.sessionStorage, getDeploymentStorageSuffix(config))
+
+    await expect(completeCallback(new URLSearchParams({
+      error: 'access_denied',
+      state,
+    }))).rejects.toThrow('此次授权已取消')
+    expect(callbackRetryReturnTo.value).toBe(target)
+
+    signOut()
+    expect(callbackRetryReturnTo.value).toBeUndefined()
+  })
+
+  it('clears callbackRetryReturnTo on cross-tab session change or logout', async () => {
+    const { config, completeCallback, callbackRetryReturnTo } = useAuth()
+    const target = '/?scope=personal&taskId=abcd1234-1234-4123-8123-123456789abc'
+    const state = 'cross-tab-retry-state'
+    savePendingAuthFlow({
+      state,
+      nonce: 'cross-tab-retry-nonce',
+      codeVerifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+      redirectUri: 'https://todo.yunle.fun/auth/callback',
+      deploymentId: getDeploymentId(config),
+      returnTo: target,
+      createdAt: Date.now(),
+    }, window.sessionStorage, getDeploymentStorageSuffix(config))
+
+    await expect(completeCallback(new URLSearchParams({
+      error: 'access_denied',
+      state,
+    }))).rejects.toThrow('此次授权已取消')
+    expect(callbackRetryReturnTo.value).toBe(target)
+
+    sharedTokenManager.setSession('other-user', {
+      access_token: 'other-access-token-123456',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    expect(callbackRetryReturnTo.value).toBeUndefined()
   })
 
   it('clears local session, sets logged_out flag, and redirects to authOrigin logout on signOutGlobal', async () => {

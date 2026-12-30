@@ -36,3 +36,26 @@ export function parseSharedTaskLink(params: URLSearchParams) {
     taskId: taskId.toLowerCase(),
   }
 }
+
+export function parsePersonalTaskLink(params: URLSearchParams) {
+  const taskId = params.get('taskId')
+  if (params.get('scope') !== 'personal' || params.getAll('scope').length !== 1
+    || params.getAll('taskId').length !== 1 || !taskId || !uuid.test(taskId)
+    || params.has('action') || params.has('ms_sync')) {
+    return null
+  }
+  return {
+    taskId: taskId.toLowerCase(),
+  }
+}
+
+export function personalTaskPath(taskId: string): string {
+  return `/?scope=personal&taskId=${encodeURIComponent(taskId.toLowerCase())}`
+}
+
+export function stripTaskLinkQuery(url: URL): string {
+  const clean = new URL(url)
+  for (const key of ['scope', 'listId', 'taskId', 'action'])
+    clean.searchParams.delete(key)
+  return clean.pathname + clean.search + clean.hash
+}
