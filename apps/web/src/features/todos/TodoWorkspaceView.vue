@@ -376,6 +376,8 @@ async function applyPendingStartupSharedList(expectedUid: string) {
     await sharedStore.selectSharedList(targetId)
 }
 
+let unmounted = false
+
 onMounted(async () => {
   scrubLegacyMsRefreshTokens()
   stopExternalGroupSync = store.subscribeExternalGroupChanges()
@@ -390,14 +392,17 @@ onMounted(async () => {
   const link = parseSharedTaskLink(url.searchParams)
   const initialUid = uid.value
   const initialSession = sessionId.value
-  if (personalRequest || sharedRequest)
-    window.history.replaceState(window.history.state, '', stripTaskLinkQuery(url))
+  if (personalRequest || sharedRequest) {
+    await router.replace(stripTaskLinkQuery(url))
+    if (unmounted)
+      return
+  }
   handleServerMicrosoftCallbackQuery()
   const hadActionDeepLink = !!personalRequest || sharedRequest || handleActionDeepLinkQuery()
   syncRealtimeState()
   if (personalRequest) {
     const result = await personalRequest
-    if (!result)
+    if (unmounted)
       return
     if (result === 'login')
       showToast({ message: '请登录后查看此待办', tone: 'warning' })
@@ -406,6 +411,8 @@ onMounted(async () => {
   }
   else {
     await initialPartitionPromise
+    if (unmounted)
+      return
   }
   if (hadActionDeepLink)
     store.clearPendingStartupSharedList()
@@ -438,6 +445,7 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  unmounted = true
   stopExternalGroupSync?.()
   stopExternalGroupSync = null
   realtimeClient.stop()

@@ -6,7 +6,7 @@ import { readPendingInvite } from '@/features/shared/pending-invite'
 import { AccountAccessDeniedError, PhoneVerificationRequiredError, UpgradeAuthAbortedError, useAuth } from './use-auth'
 
 const router = useRouter()
-const { completeCallback, startLogin, switchAccount, uid } = useAuth()
+const { completeCallback, startLogin, switchAccount, uid, callbackRetryReturnTo } = useAuth()
 const failure = ref<Error>()
 const redirecting = ref(false)
 const bindingUrl = computed(() => failure.value instanceof PhoneVerificationRequiredError
@@ -31,9 +31,12 @@ async function authorize(changeAccount = false) {
     return
   redirecting.value = true
   try {
-    const returnTo = readPendingInvite(getTodoConfig())
-      ? '/join'
-      : '/'
+    const retryTarget = callbackRetryReturnTo.value
+    const returnTo = retryTarget && retryTarget !== '/'
+      ? retryTarget
+      : (readPendingInvite(getTodoConfig())
+          ? '/join'
+          : '/')
     await (changeAccount ? switchAccount : startLogin)({ returnTo })
   }
   catch (error) {

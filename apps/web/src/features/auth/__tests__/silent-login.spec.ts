@@ -130,6 +130,30 @@ describe('hint-based silent auto-login', () => {
     await expect(completeCallback(new URLSearchParams({ error, state }))).rejects.toThrow('授权会话已过期')
   })
 
+  it('retains sanitized callback returnTo after a retryable callback failure and clears it on signOut', async () => {
+    const { config, completeCallback, callbackRetryReturnTo, signOut } = useAuth()
+    const target = '/?scope=personal&taskId=abcd1234-1234-4123-8123-123456789abc'
+    const state = 'retry-state-1234567890'
+    savePendingAuthFlow({
+      state,
+      nonce: 'retry-nonce-1234567890',
+      codeVerifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+      redirectUri: 'https://todo.yunle.fun/auth/callback',
+      deploymentId: getDeploymentId(config),
+      returnTo: target,
+      createdAt: Date.now(),
+    }, window.sessionStorage, getDeploymentStorageSuffix(config))
+
+    await expect(completeCallback(new URLSearchParams({
+      error: 'access_denied',
+      state,
+    }))).rejects.toThrow('此次授权已取消')
+    expect(callbackRetryReturnTo.value).toBe(target)
+
+    signOut()
+    expect(callbackRetryReturnTo.value).toBeUndefined()
+  })
+
   it('clears local session, sets logged_out flag, and redirects to authOrigin logout on signOutGlobal', async () => {
     document.cookie = 'ylf_auth_hint=1; path=/'
     const { config, canGlobalSignOut, signOutGlobal, trySilentLogin } = useAuth()

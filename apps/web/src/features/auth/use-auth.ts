@@ -71,6 +71,7 @@ sharedTokenManager.subscribe((next) => {
 })
 
 const profileRefreshing = ref(false)
+const callbackRetryReturnTo = ref<string>()
 let inFlightProfileRefresh: { key: string, fetchesProfile: boolean, promise: Promise<void> } | null = null
 let lastProfileFailure: { key: string, at: number } | null = null
 
@@ -359,6 +360,7 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
   }
 
   async function completeCallback(searchParams: URLSearchParams): Promise<CallbackResult> {
+    callbackRetryReturnTo.value = undefined
     if (isRuntimeConfigDegraded())
       throw new Error('未能加载服务端运行配置，请刷新页面后重试')
 
@@ -384,17 +386,22 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
       throw new Error('授权会话已过期或状态不匹配，请重新发起登录')
 
     const returnTo = resolveSafeReturnTo(flow.returnTo)
+    callbackRetryReturnTo.value = returnTo
     if (oauthError) {
-      if (flow.silent && (isSilentAuthError(oauthError) || oauthError === 'access_denied'))
+      if (flow.silent && (isSilentAuthError(oauthError) || oauthError === 'access_denied')) {
+        callbackRetryReturnTo.value = undefined
         return { outcome: 'silent_ignored', returnTo }
+      }
       throw new Error(oauthError === 'access_denied'
         ? '此次授权已取消。你可以重新授权或返回待办。'
         : '登录会话未能完成，请重新授权。')
     }
 
     function handleForbidden(error?: OAuthTokenError): CallbackResult {
-      if (flow?.silent)
+      if (flow?.silent) {
+        callbackRetryReturnTo.value = undefined
         return { outcome: 'silent_ignored', returnTo }
+      }
       if (error?.code === 'PHONE_VERIFICATION_REQUIRED')
         throw new PhoneVerificationRequiredError('请在云乐坊绑定中国大陆手机号，完成后回到此页重新授权。')
       if (error?.code === 'ADMISSION_INCONSISTENT')
@@ -439,8 +446,10 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
     if (!subject)
       throw new Error('同步服务未返回 Yunle-Todo-Subject 响应头，请检查服务端 CORS exposedHeaders 配置')
 
-    if (flow.expectedUpgradeUid && flow.expectedUpgradeUid !== subject)
+    if (flow.expectedUpgradeUid && flow.expectedUpgradeUid !== subject) {
+      callbackRetryReturnTo.value = undefined
       throw new UpgradeAuthAbortedError(`当前云乐坊登录账号（${subject}）与待升级账号（${flow.expectedUpgradeUid}）不一致，已取消切换；请返回菜单并使用「切换云乐坊账号」`)
+    }
 
     let resolvedProfile = null
     const jwtScopes = extractJwtScopes(tokens.access_token)
@@ -475,10 +484,12 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
         || active.uid !== flow.expectedUpgradeUid
         || (flow.expectedUpgradeSessionId && active.sessionId !== flow.expectedUpgradeSessionId)
       ) {
+        callbackRetryReturnTo.value = undefined
         throw new UpgradeAuthAbortedError('授权期间当前账号已退出或已在其他标签页切换，已取消本次授权升级')
       }
     }
 
+    callbackRetryReturnTo.value = undefined
     clearAutoLoginFlag()
     lastProfileFailure = null
     const previousStatus = sharedTokenManager.getSnapshot().status
@@ -638,6 +649,7 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
   }
 
   function signOut(): void {
+    callbackRetryReturnTo.value = undefined
     lastProfileFailure = null
     clearPendingGuestMigrationPrompt()
     writeAutoLoginFlag('logged_out')
@@ -645,6 +657,7 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
   }
 
   function signOutGlobal(options?: { postLogoutRedirectUri?: string }): void {
+    callbackRetryReturnTo.value = undefined
     lastProfileFailure = null
     clearPendingGuestMigrationPrompt()
     writeAutoLoginFlag('logged_out')
@@ -676,6 +689,7 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
     needsProfileScopeUpgrade,
     refreshingProfile,
     canGlobalSignOut,
+    callbackRetryReturnTo,
     startLogin,
     trySilentLogin,
     upgradeProfileScope,

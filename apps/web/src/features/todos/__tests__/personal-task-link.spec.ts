@@ -44,6 +44,7 @@ describe('personal task links', () => {
     const uid = ref(guest ? null : 'user')
     const sessionId = ref(guest ? null : 'session')
     const isAuthenticated = ref(!guest)
+    const needsReauth = ref(false)
     store.activeUid = uid.value ?? 'guest'
     const scope = effectScope()
     const link = scope.run(() => usePersonalTaskLink(store))!
@@ -56,13 +57,19 @@ describe('personal task links', () => {
       updatedAt: new Date().toISOString(),
       deletedAt: null,
     })
-    const open = (partition = Promise.resolve()) => scope.run(() => link.open(params, { uid, sessionId, isAuthenticated }, partition))!
+    const open = (partition = Promise.resolve()) => scope.run(() => link.open(params, {
+      uid,
+      sessionId,
+      isAuthenticated,
+      needsReauth,
+    }, partition))!
     return {
       store,
       scope,
       uid,
       sessionId,
       isAuthenticated,
+      needsReauth,
       link,
       sync,
       put,
@@ -150,5 +157,30 @@ describe('personal task links', () => {
     })
     expect(await open()).toBeUndefined()
     expect(store.selectedTaskId).toBeNull()
+  })
+
+  it('preserves the task target on same-session reauth_required and clears it on later logout or navigation', async () => {
+    const first = setup()
+    first.sync.mockImplementation(async () => {
+      first.needsReauth.value = true
+      first.isAuthenticated.value = false
+      return 'synced'
+    })
+    expect(await first.open()).toBeUndefined()
+    expect(first.store.selectedTaskId).toBeNull()
+    expect(first.link.getReturnTo()).toBe(`/?scope=personal&taskId=${id}`)
+    first.uid.value = null
+    expect(first.link.getReturnTo()).toBeUndefined()
+
+    const second = setup()
+    second.sync.mockImplementation(async () => {
+      second.needsReauth.value = true
+      second.isAuthenticated.value = false
+      return 'synced'
+    })
+    expect(await second.open()).toBeUndefined()
+    expect(second.link.getReturnTo()).toBe(`/?scope=personal&taskId=${id}`)
+    second.store.navigationRevision += 1
+    expect(second.link.getReturnTo()).toBeUndefined()
   })
 })
