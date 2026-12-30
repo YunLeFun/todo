@@ -471,20 +471,20 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
         vm.SelectSmartFilter(TodoSmartFilter.All);
 
         vm.SortMode = TodoSortMode.Updated;
-        Assert.Equal(
-            new[] { "d-null-created-newest-updated", "a-tie", "b-tie", "c-newest-created-oldest-updated" },
-            vm.ActiveTasks.Select(t => t.Id));
-
-        Assert.False(vm.IgnoreOrganizing);
-        vm.IgnoreOrganizing = true;
+        Assert.True(vm.IgnoreOrganizing);
         Assert.Equal(
             new[] { "a-tie", "b-tie", "c-newest-created-oldest-updated", "d-null-created-newest-updated" },
             vm.ActiveTasks.Select(t => t.Id));
+
+        vm.IgnoreOrganizing = false;
+        Assert.Equal(
+            new[] { "d-null-created-newest-updated", "a-tie", "b-tie", "c-newest-created-oldest-updated" },
+            vm.ActiveTasks.Select(t => t.Id));
         vm.SelectSmartFilter(TodoSmartFilter.Inbox);
-        Assert.False(vm.IgnoreOrganizing);
+        Assert.True(vm.IgnoreOrganizing);
         Assert.Equal(TodoSortMode.Default, vm.SortMode);
         vm.SelectSmartFilter(TodoSmartFilter.All);
-        Assert.True(vm.IgnoreOrganizing);
+        Assert.False(vm.IgnoreOrganizing);
         Assert.Equal(TodoSortMode.Updated, vm.SortMode);
 
         vm.SortMode = TodoSortMode.Created;
@@ -514,16 +514,17 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
         vm.LoadViewModes(new Dictionary<string, string> { [vm.CurrentViewModeStorageKey] = "ByTag" });
         Assert.Equal(TodoTaskViewMode.ByTag, vm.CurrentViewMode);
         vm.SortMode = TodoSortMode.Updated;
-        vm.IgnoreOrganizing = true;
+        Assert.True(vm.IgnoreOrganizing);
+        vm.IgnoreOrganizing = false;
         var reloaded = new TodoWorkspaceViewModel(repo, () => null);
         reloaded.LoadViewModes(vm.ExportViewModes());
         reloaded.LoadSortOptions(vm.ExportSortOptions());
         reloaded.SelectCustomList(listId);
-        Assert.True(reloaded.IgnoreOrganizing);
-        Assert.Equal(TodoTaskViewMode.ByTag, reloaded.CurrentViewMode);
-        Assert.False(reloaded.GetSortOptions(listId).IgnoreOrganizing);
-        await repo.SwitchPartitionAsync(new TodoPartitionKey("official", "another-user"));
         Assert.False(reloaded.IgnoreOrganizing);
+        Assert.Equal(TodoTaskViewMode.ByTag, reloaded.CurrentViewMode);
+        Assert.True(reloaded.GetSortOptions(listId).IgnoreOrganizing);
+        await repo.SwitchPartitionAsync(new TodoPartitionKey("official", "another-user"));
+        Assert.True(reloaded.IgnoreOrganizing);
         Assert.Equal(TodoTaskViewMode.Flat, reloaded.CurrentViewMode);
     }
 
@@ -536,8 +537,8 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
             new() { Id = "new", UpdatedAt = "2025-01-01T00:00:00Z" },
         ];
         var options = new TodoTaskSortOptions(TodoSortMode.Updated);
-        Assert.Equal("old", options.SortShared(tasks).First().Id);
-        Assert.Equal("new", (options with { IgnoreOrganizing = true }).SortShared(tasks).First().Id);
+        Assert.Equal("new", options.SortShared(tasks).First().Id);
+        Assert.Equal("old", (options with { IgnoreOrganizing = false }).SortShared(tasks).First().Id);
         Assert.Equal("old", (options with { Mode = TodoSortMode.Importance, IgnoreOrganizing = true }).SortShared(tasks).First().Id);
     }
 

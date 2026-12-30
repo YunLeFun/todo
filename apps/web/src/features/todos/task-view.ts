@@ -32,7 +32,7 @@ export function useTaskViewPreferences(scope: () => string, nav: () => string, s
     const cached = cache.get(key)
     if (cached)
       return cached
-    const pref: ViewPreferences = { group: 'flat', sort: 'updated', ignoreOrganizing: false }
+    const pref: ViewPreferences = { group: 'flat', sort: 'updated', ignoreOrganizing: true }
     try {
       const raw = window.localStorage.getItem(key)
       if (raw) {
@@ -42,7 +42,7 @@ export function useTaskViewPreferences(scope: () => string, nav: () => string, s
           : 'flat'
         if (Object.hasOwn(sortLabels, saved.sort) && !(shared && saved.sort === 'manual'))
           pref.sort = saved.sort
-        pref.ignoreOrganizing = saved.ignoreOrganizing === true
+        pref.ignoreOrganizing = saved.ignoreOrganizing !== false
       }
       else {
         const legacy = window.localStorage.getItem(legacyKey)

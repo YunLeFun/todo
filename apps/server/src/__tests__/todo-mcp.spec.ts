@@ -893,19 +893,19 @@ describe('public Streamable HTTP MCP (/v1/todo/mcp)', () => {
         actorUid: uid,
         inviteId: randomUUID(),
         tokenHash,
-        expiresAt: new Date(clock + 3600000).toISOString(),
+        expiresAt: new Date(Math.max(clock, Date.now()) + 3600000).toISOString(),
         maxUses: 5,
         nowIso,
         limits: DEFAULT_SHARED_LIMITS,
       })
-      await store.joinSharedInvite({
+      expect((await store.joinSharedInvite({
         uid: bob,
         tokenHash,
         displayName: 'Bob',
         membershipInstanceId: bobMembership,
         nowIso,
         limits: DEFAULT_SHARED_LIMITS,
-      })
+      })).status).toBe('joined')
       let pushes = 0
       const app = createPublicMcpTestApp({
         store,

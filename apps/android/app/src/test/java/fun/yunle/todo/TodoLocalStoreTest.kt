@@ -17,6 +17,7 @@ import `fun`.yunle.todo.data.model.TodoRecordKind
 import `fun`.yunle.todo.data.model.TodoStatus
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -73,18 +74,18 @@ class TodoLocalStoreTest {
         prefs.edit().putString("personal:one", "byTag").apply()
         val settings = TaskViewState(prefs, "a", "personal:one")
         assertEquals(TodoTagHelper.TaskViewMode.BY_TAG, settings.group)
-        assertEquals(false, settings.ignoreOrganizing)
+        assertTrue(settings.ignoreOrganizing)
         settings.selectGroup(TodoTagHelper.TaskViewMode.BY_TAG)
         settings.selectSort(TodoSortMode.UPDATED)
         settings.toggleIgnoreOrganizing()
         val reloaded = TaskViewState(prefs, "a", "personal:one")
         assertEquals(TodoTagHelper.TaskViewMode.BY_TAG, reloaded.group)
         assertEquals(TodoSortMode.UPDATED, reloaded.sort)
-        assertTrue(reloaded.ignoreOrganizing)
-        assertEquals(false, TaskViewState(prefs, "b", "personal:one").ignoreOrganizing)
+        assertFalse(reloaded.ignoreOrganizing)
+        assertTrue(TaskViewState(prefs, "b", "personal:one").ignoreOrganizing)
         assertEquals(TodoTagHelper.TaskViewMode.FLAT, TaskViewState(prefs, "b", "personal:one").group)
-        assertEquals(false, TaskViewState(prefs, "a", "personal:two").ignoreOrganizing)
-        assertEquals(false, TaskViewState(prefs, "a", "shared:one").ignoreOrganizing)
+        assertTrue(TaskViewState(prefs, "a", "personal:two").ignoreOrganizing)
+        assertTrue(TaskViewState(prefs, "a", "shared:one").ignoreOrganizing)
     }
 
     @Test

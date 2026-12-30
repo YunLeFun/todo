@@ -1845,9 +1845,10 @@ public sealed partial class MainWindow : Window
         SortModeButtonText.Text = sort.Mode == TodoSortMode.Default && !isByTag ? "分组与排序" : sortLabel;
         foreach (var entry in SortModeFlyout.Items)
         {
-            if (entry is MenuFlyoutSeparator)
+            if (entry is MenuFlyoutSeparator sep)
             {
-                entry.Visibility = groupVisibility;
+                if (sep.Tag as string != "IgnoreOrganizingSeparator")
+                    entry.Visibility = groupVisibility;
                 continue;
             }
             if (entry is not ToggleMenuFlyoutItem item || item.Tag is not string tag)
@@ -1859,8 +1860,16 @@ public sealed partial class MainWindow : Window
             }
             else if (tag == "IgnoreOrganizing")
             {
-                item.Visibility = sort.Mode == TodoSortMode.Updated ? Visibility.Visible : Visibility.Collapsed;
+                var isUpdatedSort = sort.Mode == TodoSortMode.Updated;
+                item.Visibility = Visibility.Visible;
+                item.IsEnabled = isUpdatedSort;
                 item.IsChecked = sort.IgnoreOrganizing;
+                item.Text = isUpdatedSort ? "忽略整理操作" : "忽略整理操作（仅最近更新生效）";
+                ToolTipService.SetToolTip(
+                    item,
+                    isUpdatedSort
+                        ? (sharedListId is not null ? "修改标签、指派或日期不影响排序" : "修改清单、标签或日期不影响排序")
+                        : "切换为「最近更新」排序后生效");
             }
             else if (Enum.TryParse<TodoSortMode>(tag, out var mode))
             {

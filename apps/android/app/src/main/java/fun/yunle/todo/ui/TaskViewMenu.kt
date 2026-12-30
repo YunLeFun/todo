@@ -52,7 +52,7 @@ internal class TaskViewState(
             ?: if (shared) TodoSortMode.UPDATED else TodoSortMode.DEFAULT,
     )
         private set
-    var ignoreOrganizing by mutableStateOf(prefs.getBoolean("$key:ignoreOrganizing", false))
+    var ignoreOrganizing by mutableStateOf(prefs.getBoolean("$key:ignoreOrganizing", true))
         private set
 
     fun selectGroup(mode: TaskViewMode) {
@@ -93,8 +93,14 @@ internal fun rememberTaskViewState(uid: String?, route: String): TaskViewState {
 internal fun TaskViewMenu(state: TaskViewState, planned: Boolean = false) {
     var expanded by remember(state) { mutableStateOf(false) }
     val grouped = !planned && state.group == TaskViewMode.BY_TAG
+    val isUpdatedSort = state.sort == TodoSortMode.UPDATED
+    val ignoreHint = if (isUpdatedSort) {
+        if (state.shared) "修改标签、指派或日期不影响排序" else "修改清单、标签或日期不影响排序"
+    } else {
+        "仅「最近更新」排序下生效"
+    }
     val active = grouped || state.sort != (if (state.shared) TodoSortMode.UPDATED else TodoSortMode.DEFAULT) ||
-        (state.sort == TodoSortMode.UPDATED && state.ignoreOrganizing)
+        (isUpdatedSort && !state.ignoreOrganizing)
     Box {
         IconButton(onClick = { expanded = true }, modifier = Modifier.testTag("task_view_menu")) {
             Icon(
@@ -114,27 +120,33 @@ internal fun TaskViewMenu(state: TaskViewState, planned: Boolean = false) {
             MenuHeading(if (planned || grouped) "组内排序" else "排序方式")
             state.modes.forEach { mode ->
                 TaskViewOption(mode.label, "task_sort_${mode.key}", mode == state.sort) { state.selectSort(mode) }
-                if (mode == TodoSortMode.UPDATED && mode == state.sort) {
-                    DropdownMenuItem(
-                        modifier = Modifier.testTag("task_ignore_organizing").semantics {
-                            role = Role.Checkbox
-                            toggleableState = ToggleableState(state.ignoreOrganizing)
-                        },
-                        text = {
-                            Column {
-                                Text("忽略整理操作")
-                                Text(
-                                    if (state.shared) "修改标签、指派或日期不影响排序" else "修改清单、标签或日期不影响排序",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        },
-                        trailingIcon = { Checkbox(checked = state.ignoreOrganizing, onCheckedChange = null) },
-                        onClick = state::toggleIgnoreOrganizing,
-                    )
-                }
             }
+            HorizontalDivider()
+            DropdownMenuItem(
+                enabled = isUpdatedSort,
+                modifier = Modifier.testTag("task_ignore_organizing").semantics {
+                    role = Role.Checkbox
+                    toggleableState = ToggleableState(state.ignoreOrganizing)
+                },
+                text = {
+                    Column {
+                        Text("忽略整理操作")
+                        Text(
+                            ignoreHint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                trailingIcon = {
+                    Checkbox(
+                        checked = state.ignoreOrganizing,
+                        onCheckedChange = null,
+                        enabled = isUpdatedSort,
+                    )
+                },
+                onClick = state::toggleIgnoreOrganizing,
+            )
         }
     }
 }

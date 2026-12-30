@@ -3,7 +3,7 @@ import SwiftUI
 struct TodoTaskViewPreferences: Equatable {
     var group: TodoTaskViewMode = .flat
     var sort: TodoSortMode = .default
-    var ignoreOrganizing = false
+    var ignoreOrganizing = true
 }
 
 struct TodoTaskViewScope: Equatable {
@@ -24,7 +24,7 @@ struct TodoTaskViewScope: Equatable {
             group: (saved?["group"] as? String).flatMap(TodoTaskViewMode.init(rawValue:))
                 ?? TodoTagHelper.viewMode(forKey: route, defaults: defaults),
             sort: sort,
-            ignoreOrganizing: saved?["ignoreOrganizing"] as? Bool ?? false
+            ignoreOrganizing: saved?["ignoreOrganizing"] as? Bool ?? true
         )
     }
 
@@ -59,6 +59,13 @@ struct TodoTaskViewMenu: View {
         TodoSortMode.allCases.filter { !shared || ($0 != .manual && $0 != .default) }
     }
 
+    private var ignoreOrganizingSubtitle: String {
+        if options.sort == .updated {
+            return shared ? "修改标签、指派或日期不影响排序" : "修改清单、标签或日期不影响排序"
+        }
+        return "仅「最近更新」排序下生效"
+    }
+
     var body: some View {
         Menu {
             if !planned {
@@ -84,13 +91,17 @@ struct TodoTaskViewMenu: View {
                     }
                     .accessibilityIdentifier("task_sort_\(mode.rawValue)")
                     .accessibilityAddTraits(mode == options.sort ? .isSelected : [])
-                    if mode == .updated && options.sort == .updated {
-                        Toggle("忽略整理操作", isOn: $options.ignoreOrganizing)
-                            .accessibilityIdentifier("task_ignore_organizing")
-                            .accessibilityHint("修改标签、清单或日期时保留排序位置")
-                            .help("修改标签、清单或日期时保留排序位置")
-                    }
                 }
+            }
+            Section {
+                Toggle(isOn: $options.ignoreOrganizing) {
+                    Text("忽略整理操作")
+                    Text(ignoreOrganizingSubtitle)
+                }
+                .disabled(options.sort != .updated)
+                .accessibilityIdentifier("task_ignore_organizing")
+                .accessibilityHint(ignoreOrganizingSubtitle)
+                .help(ignoreOrganizingSubtitle)
             }
         } label: {
             Label("分组与排序", systemImage: "arrow.up.arrow.down")

@@ -36,7 +36,7 @@ struct TodoTaskListState {
         var snapshot: TodoUiSnapshot
         var filter: TodoFilter
         var sortMode: TodoSortMode
-        var ignoreOrganizing: Bool = false
+        var ignoreOrganizing: Bool = true
         var searchText: String
         var tagFilter: TodoTagFilter
         var viewMode: TodoTaskViewMode

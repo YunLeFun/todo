@@ -57,14 +57,14 @@ nonisolated final class SqliteTodoLocalStoreTests: XCTestCase {
         let scope = TodoTaskViewScope(uid: "a", route: "personal:all")
         TodoTagHelper.setViewMode(.byTag, forKey: scope.route, defaults: defaults)
         XCTAssertEqual(scope.load(defaults: defaults).group, .byTag)
-        XCTAssertFalse(scope.load(defaults: defaults).ignoreOrganizing)
-        let pref = TodoTaskViewPreferences(group: .byTag, sort: .updated, ignoreOrganizing: true)
+        XCTAssertTrue(scope.load(defaults: defaults).ignoreOrganizing)
+        let pref = TodoTaskViewPreferences(group: .byTag, sort: .updated, ignoreOrganizing: false)
         scope.save(pref, defaults: defaults)
         XCTAssertEqual(scope.load(defaults: defaults), pref)
         let other = TodoTaskViewScope(uid: "b", route: scope.route).load(defaults: defaults)
-        XCTAssertFalse(other.ignoreOrganizing)
+        XCTAssertTrue(other.ignoreOrganizing)
         XCTAssertEqual(other.group, .flat)
-        XCTAssertFalse(TodoTaskViewScope(uid: "a", route: "shared:all").load(defaults: defaults).ignoreOrganizing)
+        XCTAssertTrue(TodoTaskViewScope(uid: "a", route: "shared:all").load(defaults: defaults).ignoreOrganizing)
     }
 
     func testPersistsRecordsAcrossTwoConnectionsAndIsolatesPartitionsByUid() throws {

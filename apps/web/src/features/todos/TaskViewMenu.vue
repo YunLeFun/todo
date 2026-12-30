@@ -13,7 +13,11 @@ const hintId = useId()
 const grouped = computed(() => !props.planned && group.value === 'byTag')
 const modes = computed(() => (Object.keys(sortLabels) as TodoSortMode[]).filter(mode => !props.shared || mode !== 'manual'))
 const summary = computed(() => `${grouped.value ? '按标签 · ' : ''}${sortLabels[sort.value]}`)
-const ignoring = computed(() => sort.value === 'updated' && ignoreOrganizing.value)
+const isUpdatedSort = computed(() => sort.value === 'updated')
+const ignoreHint = computed(() => isUpdatedSort.value
+  ? (props.shared ? '修改标签、指派或日期不影响排序' : '修改清单、标签或日期不影响排序')
+  : '仅「最近更新」排序下生效')
+const ignoring = computed(() => isUpdatedSort.value && ignoreOrganizing.value)
 </script>
 
 <template>
@@ -21,9 +25,9 @@ const ignoring = computed(() => sort.value === 'updated' && ignoreOrganizing.val
     <PopoverTrigger
       data-testid="task-view-menu"
       :aria-label="`分组与排序，${summary}${ignoring ? '，忽略整理操作' : ''}`"
-      title="分组与排序"
+      :title="`分组与排序 · ${summary}`"
       class="text-xs rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 data-[state=open]:bg-fg/5 hover:bg-fg/5 sm:w-auto"
-      :class="grouped || ignoring ? 'text-brand font-medium' : 'text-fg-muted hover:text-fg'"
+      :class="grouped || (isUpdatedSort && !ignoreOrganizing) ? 'text-brand font-medium' : 'text-fg-muted hover:text-fg'"
     >
       <span :class="grouped ? 'i-lucide-layers' : 'i-lucide-arrow-up-down'" class="size-3.5" />
       <span class="hidden sm:inline">{{ sortLabels[sort] }}</span>
@@ -66,15 +70,29 @@ const ignoring = computed(() => sort.value === 'updated' && ignoreOrganizing.val
                 <span v-if="sort === mode" class="i-lucide-check size-4" />
               </span>
             </label>
-            <label v-if="mode === 'updated' && sort === mode" class="text-xs mb-1 ml-2 p-2 rounded-lg bg-fg/4 flex gap-2 cursor-pointer items-start hover:bg-fg/7">
-              <input v-model="ignoreOrganizing" type="checkbox" aria-label="忽略整理操作" :aria-describedby="hintId" class="mt-0.5 accent-brand size-3.5 cursor-pointer" data-testid="task-ignore-organizing">
-              <span>
-                忽略整理操作
-                <span :id="hintId" class="text-[11px] text-fg-muted leading-relaxed mt-1 block">{{ shared ? '修改标签、指派或日期' : '修改清单、标签或日期' }}不影响排序</span>
-              </span>
-            </label>
           </template>
         </fieldset>
+        <div class="mt-2 pt-2 border-t border-border">
+          <label
+            class="text-xs px-2 py-2 rounded-lg flex gap-3 transition items-start justify-between"
+            :class="isUpdatedSort ? 'cursor-pointer hover:bg-fg/6' : 'opacity-55 cursor-not-allowed'"
+          >
+            <span class="flex-1 min-w-0">
+              <span class="text-fg font-medium block">忽略整理操作</span>
+              <span :id="hintId" class="text-[11px] text-fg-muted leading-relaxed mt-0.5 block">{{ ignoreHint }}</span>
+            </span>
+            <input
+              v-model="ignoreOrganizing"
+              type="checkbox"
+              :disabled="!isUpdatedSort"
+              aria-label="忽略整理操作"
+              :aria-describedby="hintId"
+              class="mt-0.5 accent-brand shrink-0 size-4"
+              :class="isUpdatedSort ? 'cursor-pointer' : 'cursor-not-allowed'"
+              data-testid="task-ignore-organizing"
+            >
+          </label>
+        </div>
       </PopoverContent>
     </PopoverPortal>
   </PopoverRoot>

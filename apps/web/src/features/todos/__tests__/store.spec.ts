@@ -111,40 +111,43 @@ describe('useTodoStore', () => {
     localStorage.setItem('yunle:todo:view-mode', JSON.stringify({ [`list:${listId}`]: 'byTag' }))
     store.activeNav = nav
     expect(store.currentViewMode).toBe('byTag')
-    expect(store.ignoreOrganizing).toBe(false)
+    expect(store.ignoreOrganizing).toBe(true)
     await store.moveTaskToList(taskId, listId)
     await store.updateTask(taskId, {
       tags: ['蓝色'],
       dueDate: '2027-01-01',
       sortOrder: 5,
     })
-    expect(store.activeTasks.map(t => t.id)).toEqual([taskId, otherId])
-    expect(store.activeTasks[0].lastActivityAt).toBe(old)
-    store.ignoreOrganizing = true
     expect(store.activeTasks.map(t => t.id)).toEqual([otherId, taskId])
+    expect(store.activeTasks[1].lastActivityAt).toBe(old)
+    store.ignoreOrganizing = false
+    expect(store.activeTasks.map(t => t.id)).toEqual([taskId, otherId])
     store.sortMode = 'dueDate'
     expect(store.activeTasks[0].id).toBe(taskId)
     store.activeNav = {
       type: 'list',
       listId: crypto.randomUUID(),
     }
-    expect(store.ignoreOrganizing).toBe(false)
+    expect(store.ignoreOrganizing).toBe(true)
     expect(store.sortMode).toBe('updated')
     store.activeNav = nav
     expect(store.sortMode).toBe('dueDate')
+    expect(store.ignoreOrganizing).toBe(false)
     store.sortMode = 'updated'
+    store.ignoreOrganizing = true
     expect(store.activeTasks[0].id).toBe(otherId)
     await store.updateTask(taskId, { importance: 'high', tags: [] })
     expect(store.activeTasks[0].id).toBe(taskId)
     expect(store.activeTasks[0].lastActivityAt).toBe(store.activeTasks[0].updatedAt)
+    store.ignoreOrganizing = false
     await store.switchPartition('other-user')
     store.activeNav = nav
     expect(store.currentViewMode).toBe('flat')
-    expect(store.ignoreOrganizing).toBe(false)
+    expect(store.ignoreOrganizing).toBe(true)
     setActivePinia(createPinia())
     const reloaded = useTodoStore()
     reloaded.activeNav = nav
-    expect(reloaded.ignoreOrganizing).toBe(true)
+    expect(reloaded.ignoreOrganizing).toBe(false)
     expect(reloaded.currentViewMode).toBe('byTag')
   })
 

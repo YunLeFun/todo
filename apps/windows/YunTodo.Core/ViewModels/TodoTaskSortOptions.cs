@@ -3,7 +3,7 @@ using YunTodo.Core.SharedLists;
 
 namespace YunTodo.Core.ViewModels;
 
-public sealed record TodoTaskSortOptions(TodoSortMode Mode = TodoSortMode.Default, bool IgnoreOrganizing = false)
+public sealed record TodoTaskSortOptions(TodoSortMode Mode = TodoSortMode.Default, bool IgnoreOrganizing = true)
 {
     public long UpdatedKey(string updatedAt, string? lastActivityAt)
     {

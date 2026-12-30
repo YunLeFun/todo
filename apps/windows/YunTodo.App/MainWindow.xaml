@@ -649,14 +649,15 @@
                                         <MenuFlyout x:Name="SortModeFlyout">
                                             <ToggleMenuFlyoutItem Text="平铺" Tag="Flat" AutomationProperties.AutomationId="task_group_flat" Click="OnTaskViewOptionClick" />
                                             <ToggleMenuFlyoutItem Text="按标签分组" Tag="ByTag" AutomationProperties.AutomationId="task_group_by_tag" Click="OnTaskViewOptionClick" />
-                                            <MenuFlyoutSeparator />
+                                            <MenuFlyoutSeparator Tag="GroupSeparator" />
                                             <ToggleMenuFlyoutItem Text="默认排序" Tag="Default" AutomationProperties.AutomationId="task_sort_default" Click="OnTaskViewOptionClick" />
                                             <ToggleMenuFlyoutItem Text="手动排序" Tag="Manual" AutomationProperties.AutomationId="task_sort_manual" Click="OnTaskViewOptionClick" />
                                             <ToggleMenuFlyoutItem Text="按截止日期" Tag="DueDate" AutomationProperties.AutomationId="task_sort_due" Click="OnTaskViewOptionClick" />
                                             <ToggleMenuFlyoutItem Text="按重要性" Tag="Importance" AutomationProperties.AutomationId="task_sort_importance" Click="OnTaskViewOptionClick" />
                                             <ToggleMenuFlyoutItem Text="最近更新" Tag="Updated" AutomationProperties.AutomationId="task_sort_updated" Click="OnTaskViewOptionClick" />
-                                            <ToggleMenuFlyoutItem Text="忽略整理操作" Tag="IgnoreOrganizing" AutomationProperties.AutomationId="task_ignore_organizing" ToolTipService.ToolTip="修改标签、清单或日期时保留排序位置" Click="OnTaskViewOptionClick" />
                                             <ToggleMenuFlyoutItem Text="按创建时间" Tag="Created" AutomationProperties.AutomationId="task_sort_created" Click="OnTaskViewOptionClick" />
+                                            <MenuFlyoutSeparator Tag="IgnoreOrganizingSeparator" />
+                                            <ToggleMenuFlyoutItem Text="忽略整理操作" Tag="IgnoreOrganizing" AutomationProperties.AutomationId="task_ignore_organizing" ToolTipService.ToolTip="修改清单、标签或日期不影响排序" Click="OnTaskViewOptionClick" />
                                         </MenuFlyout>
                                     </Button.Flyout>
                                 </Button>
