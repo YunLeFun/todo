@@ -15,6 +15,13 @@ nonisolated enum ListSidebarItemID: Codable, Hashable, Sendable {
     case group(String)
     case list(String)
 
+    var wireKey: String {
+        switch self {
+        case .group(let id): "group:" + id
+        case .list(let id): "list:" + id
+        }
+    }
+
     var groupID: String? {
         guard case .group(let id) = self else { return nil }
         return id
@@ -27,6 +34,49 @@ nonisolated enum ListSidebarItemID: Codable, Hashable, Sendable {
 }
 
 nonisolated struct ListGroupPreferences: Codable, Equatable, Sendable {
+    var sidebarRevision: Int?
+    var sidebarToken: String?
+    var sidebarMoves: [String]?
+
+    mutating func markMoved(_ keys: [String]) {
+        sidebarToken = UUID().uuidString
+        sidebarMoves = Array(Set((sidebarMoves ?? []) + keys)).sorted()
+    }
+
+    func sidebarBody() throws -> Data? {
+        guard sidebarToken != nil || sidebarRevision == nil else { return nil }
+        var order = [String: [String]]()
+        let roots = rootOrder.isEmpty ? groupOrder.map { "group:" + $0 } + (listOrderByGroup[""] ?? []).map { "list:" + $0 } : rootOrder.map(\.wireKey)
+        if !roots.isEmpty { order["root"] = roots }
+        for (id, lists) in listOrderByGroup where !id.isEmpty && !lists.isEmpty {
+            order["group:" + id] = lists.map { "list:" + $0 }
+        }
+        guard !order.isEmpty else { return nil }
+        let live = Set(order.values.joined())
+        let moved = (sidebarMoves ?? []).filter { live.contains($0) }
+        if sidebarRevision != nil && !moved.isEmpty {
+            let touched = Set(moved)
+            order = order.filter { !touched.isDisjoint(with: $0.value) }
+        }
+        return try JSONSerialization.data(withJSONObject: ["order": order, "moved": moved, "token": sidebarToken ?? UUID().uuidString])
+    }
+
+    mutating func accept(_ remote: SidebarResponse, sent: ListGroupPreferences) {
+        guard sidebarToken == sent.sidebarToken, sidebarRevision == sent.sidebarRevision else { return }
+        sidebarRevision = remote.revision
+        sidebarToken = nil
+        sidebarMoves = nil
+        rootOrder = (remote.order["root"] ?? []).map { key in
+            key.hasPrefix("group:") ? .group(String(key.dropFirst(6))) : .list(String(key.dropFirst(5)))
+        }
+        groupOrder = rootOrder.compactMap(\.groupID)
+        listOrderByGroup = [:]
+        for (key, items) in remote.order {
+            listOrderByGroup[key == "root" ? "" : String(key.dropFirst(6))] =
+                items.filter { $0.hasPrefix("list:") }.map { String($0.dropFirst(5)) }
+        }
+    }
+
     var collapsedGroupIds: [String]
     var groupOrder: [String]
     // Preserve the two legacy projections for clients that render groups separately.
@@ -44,6 +94,9 @@ nonisolated struct ListGroupPreferences: Codable, Equatable, Sendable {
         let collapsed = try container.decodeIfPresent([String].self, forKey: .collapsedGroupIds) ?? []
         let order = try container.decodeIfPresent([String].self, forKey: .groupOrder) ?? []
         self.init(collapsedGroupIds: collapsed, groupOrder: order)
+        sidebarRevision = try container.decodeIfPresent(Int.self, forKey: .sidebarRevision)
+        sidebarToken = try container.decodeIfPresent(String.self, forKey: .sidebarToken)
+        sidebarMoves = try container.decodeIfPresent([String].self, forKey: .sidebarMoves)
         listOrderByGroup = try container.decodeIfPresent([String: [String]].self, forKey: .listOrderByGroup) ?? [:]
         rootOrder = try container.decodeIfPresent([ListSidebarItemID].self, forKey: .rootOrder) ?? []
     }

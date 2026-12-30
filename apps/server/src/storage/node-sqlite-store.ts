@@ -12,6 +12,7 @@ import type {
 import type { TodoUsageSummary } from '../entitlements/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type { SharedListStore } from '../shared/types.js'
+import type { SidebarRow } from '../todo/sidebar.js'
 import type {
   AuthSessionRecord,
   AuthStore,
@@ -51,6 +52,7 @@ import type {
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { SharedStorageNotReadyError } from '../shared/types.js'
+import { readSql, writeSql } from '../todo/sidebar.js'
 import {
   MICROSOFT_COMPLETION_LEASE_PREFIX,
   MICROSOFT_COMPLETION_LEASE_TTL_MS,
@@ -164,6 +166,12 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
   return {
     ...createNodeSqliteSharedStore(db, runImmediate, withSqliteGuard),
     dialect: 'sqlite',
+    async readSidebar(uid, known) {
+      return withSqliteGuard(() => (db.prepare(readSql).get(known, uid) as unknown as SidebarRow | undefined) ?? null)
+    },
+    async writeSidebar(uid, revision, payload) {
+      return withSqliteGuard(() => Number(db.prepare(writeSql).run(uid, payload, revision).changes) === 1)
+    },
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
       return withSqliteGuard(() => {
         const cursorBigInt = BigInt(cursor)

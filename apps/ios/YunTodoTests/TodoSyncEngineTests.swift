@@ -826,7 +826,7 @@ nonisolated final class MockTodoApiClient: TodoApiClientProtocol, @unchecked Sen
         self.onApply = onApply
     }
 
-    func sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?) async throws -> SyncPageResponse {
+    func sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?, sidebar: ListGroupPreferences?) async throws -> SyncPageResponse {
         try await onSync(cursor, limit, expectedUid, expectedSessionId)
     }
 

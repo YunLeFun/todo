@@ -679,7 +679,7 @@ final class TodoAppContainer {
         if repository.syncState.isSyncing || (activeSyncTaskId != nil && !syncTaskIsDebounced) {
             return false
         }
-        if repository.snapshot.pendingMutationCount > 0 || repository.syncState.lastError != nil {
+        if repository.snapshot.pendingMutationCount > 0 || repository.snapshot.groupPreferences.sidebarToken != nil || repository.syncState.lastError != nil {
             return true
         }
         if let lastFinished = lastAutoSyncFinishedAt {
@@ -1375,7 +1375,7 @@ final class TodoAppContainer {
 
         if storageUnavailableError == nil,
            authSnapshot.status == .authenticated,
-           recoveredFromOffline || repository.snapshot.pendingMutationCount > 0 || repository.syncState.lastError != nil
+           recoveredFromOffline || repository.snapshot.pendingMutationCount > 0 || repository.snapshot.groupPreferences.sidebarToken != nil || repository.syncState.lastError != nil
         {
             scheduleSync(debounced: true)
         }

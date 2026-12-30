@@ -39,7 +39,7 @@ nonisolated final class YunTodoMacTests: XCTestCase {
             cursor: String,
             limit: Int,
             expectedUid: String?,
-            expectedSessionId: String?
+            expectedSessionId: String?, sidebar: ListGroupPreferences?
         ) async throws -> SyncPageResponse {
             SyncPageResponse(records: [], cursor: cursor, hasMore: false)
         }

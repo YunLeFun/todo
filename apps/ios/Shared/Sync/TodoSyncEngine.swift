@@ -235,13 +235,13 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
         }!
     }
 
-    func syncPartition(uid: String, expectedSessionId: String? = nil) async throws -> SyncRunResult {
+    func syncPartition(uid: String, expectedSessionId: String? = nil, sidebar: ListGroupPreferences? = nil) async throws -> SyncRunResult {
         try await gate.acquire(uid: uid)
         defer {
             Task { await gate.release(uid: uid) }
         }
 
-        let initialPull = try await pullAll(uid: uid, expectedSessionId: expectedSessionId)
+        let initialPull = try await pullAll(uid: uid, expectedSessionId: expectedSessionId, sidebar: sidebar)
         let flushed = try await flushQueue(uid: uid, expectedSessionId: expectedSessionId)
 
         var afterPull = initialPull
@@ -259,6 +259,7 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
         }
 
         return SyncRunResult(
+            sidebar: initialPull.sidebar,
             pulledCount: totalPulled,
             flushedCount: flushed.flushedCount,
             notices: flushed.notices,
@@ -267,6 +268,7 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
     }
 
     private struct PullResult {
+        let sidebar: SidebarResponse?
         let pulledCount: Int
         let meta: PartitionMeta
     }
@@ -277,7 +279,9 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
         let needsReconcile: Bool
     }
 
-    private func pullAll(uid: String, expectedSessionId: String?) async throws -> PullResult {
+    private func pullAll(uid: String, expectedSessionId: String?, sidebar: ListGroupPreferences? = nil) async throws -> PullResult {
+        var request = sidebar
+        var remote: SidebarResponse?
         var meta = localStore.getMeta(uid: uid)
         var requestCursor = meta.cursor
         var persistedCursor = meta.cursor
@@ -290,8 +294,10 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
                 cursor: requestCursor,
                 limit: 100,
                 expectedUid: uid,
-                expectedSessionId: expectedSessionId
+                expectedSessionId: expectedSessionId, sidebar: request
             )
+            request = nil
+            remote = remote ?? page.sidebar
             // Keep persisted cursor pinned before any skipped record until pending mutations flush and reconcile.
             let applyResult = try localStore.putPulledRecordsSkippingPending(uid: uid, records: page.records)
             pulledCount += applyResult.appliedCount
@@ -311,7 +317,7 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
             if !page.hasMore { break }
         }
 
-        return PullResult(pulledCount: pulledCount, meta: meta)
+        return PullResult(sidebar: remote, pulledCount: pulledCount, meta: meta)
     }
 
     private func flushQueue(uid: String, expectedSessionId: String?) async throws -> FlushResult {

@@ -163,6 +163,60 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
         },
       },
       '/v1/todos/sync': {
+        post: {
+          tags: ['Sync'],
+          summary: '提交个人清单排序并拉取增量',
+          operationId: 'syncSidebar',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:read', 'todos:write'],
+            },
+          ],
+          parameters: ['cursor', 'limit', 'sidebar'].map(name => ({
+            name,
+            in: 'query',
+            schema: { type: 'string', pattern: '^[0-9]+$' },
+          })),
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['token', 'moved', 'order'],
+                  properties: {
+                    token: { type: 'string', pattern: '^[A-Za-z0-9_-]{8,80}$' },
+                    moved: {
+                      type: 'array',
+                      items: { type: 'string' },
+                    },
+                    order: { $ref: '#/components/schemas/SidebarOrder' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '同步结果与权威排序',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/SyncPage' },
+                },
+              },
+            },
+            default: {
+              description: '排序格式、授权或存储错误',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+          },
+        },
         get: {
           tags: ['Sync'],
           summary: '按游标增量拉取清单、待办与墓碑删除记录',
@@ -174,6 +228,12 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             },
           ],
           parameters: [
+            {
+              name: 'sidebar',
+              in: 'query',
+              description: '本地清单排序版本',
+              schema: { type: 'string', pattern: '^[0-9]{1,15}$' },
+            },
             {
               name: 'cursor',
               in: 'query',
@@ -220,7 +280,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
         get: {
           tags: ['Sync'],
           summary: '订阅前台实时变更通知流（Server-Sent Events）',
-          description: '建立单连接 SSE 流，连接成功时先推送 `connected` 事件；同账号其他在线端提交变更或批量导入后推送 `todos_changed` 事件，共享清单成员发生变更时推送无载荷的 `shared_lists_changed` 事件，提示客户端按需拉取最新数据。客户端应在无状态/无事件支持环境下自动退避降级为前景聚焦与定时刷新。',
+          description: '建立单连接 SSE 流，连接成功时先推送 `connected` 事件；同账号其他在线端提交变更或批量导入后推送 `todos_changed` 事件，清单排序变化时推送携带 sidebarRevision 的 `sidebar_changed`，共享清单成员发生变更时推送无载荷的 `shared_lists_changed` 事件，提示客户端按需拉取最新数据。客户端应在无状态/无事件支持环境下自动退避降级为前景聚焦与定时刷新。',
           operationId: 'subscribeTodoEvents',
           security: [
             { bearerAuth: [] },
@@ -230,7 +290,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           ],
           responses: {
             200: {
-              description: 'SSE 实时事件流（`event: connected` / `event: todos_changed` / `event: shared_lists_changed`）。服务端默认每 10 秒发送 `: ping` 心跳注释，客户端应忽略注释。',
+              description: 'SSE 实时事件流（`event: connected` / `event: todos_changed` / `event: sidebar_changed` / `event: shared_lists_changed`）。服务端默认每 10 秒发送 `: ping` 心跳注释，客户端应忽略注释。',
               headers: subjectHeaderRef,
               content: {
                 'text/event-stream': {
@@ -2917,10 +2977,25 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             { $ref: '#/components/schemas/TodoTaskRecord' },
           ],
         },
+        SidebarOrder: {
+          type: 'object',
+          additionalProperties: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+        },
         SyncPage: {
           type: 'object',
           required: ['records', 'cursor', 'hasMore'],
           properties: {
+            sidebar: {
+              type: 'object',
+              required: ['revision', 'order'],
+              properties: {
+                revision: { type: 'integer' },
+                order: { $ref: '#/components/schemas/SidebarOrder' },
+              },
+            },
             records: {
               type: 'array',
               items: { $ref: '#/components/schemas/TodoRecord' },

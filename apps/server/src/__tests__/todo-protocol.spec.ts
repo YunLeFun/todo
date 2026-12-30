@@ -9,6 +9,7 @@ import { createD1Store } from '../storage/d1-store.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sqlite-store.js'
 import { ExportSnapshotConflictError } from '../todo/store.js'
 import { createD1TestDatabase } from './d1-shim.js'
+import { verifySidebar } from './sidebar.js'
 import { verifyTaskActivity } from './task-activity.js'
 
 const MIGRATION_SQL = `${readFileSync(
@@ -23,7 +24,7 @@ const MIGRATION_SQL = `${readFileSync(
 )}\n\n${readFileSync(
   fileURLToPath(new URL('../../migrations/0013_todo_last_activity.sql', import.meta.url).href),
   'utf8',
-)}`
+)}${readFileSync(fileURLToPath(new URL('../../migrations/0015_sidebar.sql', import.meta.url).href), 'utf8')}`
 
 function makeTestApp(driver: 'node-sqlite' | 'd1') {
   const config = resolveServerConfig({
@@ -70,9 +71,61 @@ function makeTestApp(driver: 'node-sqlite' | 'd1') {
 }
 
 describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', (driver) => {
+  it('resolves simultaneous first-device migrations without replacing the winner', async () => {
+    const { app, cleanup } = makeTestApp(driver)
+    try {
+      const migrate = async (root: string[]) => {
+        const response = await app.request('/v1/todos/sync?sidebar=0', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer sidebar-upgrade-tester', 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            token: crypto.randomUUID(),
+            order: { root },
+            moved: [],
+          }),
+        })
+        expect(response.status).toBe(200)
+        return response.json()
+      }
+      const [first, second] = await Promise.all([
+        migrate(['list:a', 'group:g']),
+        migrate(['group:g', 'list:a']),
+      ])
+      expect(first).toEqual(second)
+      expect(first).toHaveProperty('sidebar.revision', 1)
+    }
+    finally { cleanup() }
+  })
+  it('exchanges order only on the first opted-in sync page, keeping legacy payloads intact', async () => {
+    const { app, cleanup } = makeTestApp(driver)
+    const headers = { 'Authorization': 'Bearer sidebar-test-user.todo-web', 'Content-Type': 'application/json' }
+    const url = '/v1/todos/sync?cursor=0'
+    try {
+      const order = {
+        'root': ['group:x', 'list:x'],
+        'group:x': ['list:z'],
+      }
+      const post = (moved: string[]) => app.request(`${url}&sidebar=0`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ order, moved, token: 'request-1' }),
+      })
+      expect((await post(['list:missing'])).status).toBe(400)
+      expect(await (await post([])).json()).toMatchObject({
+        sidebar: { revision: 1, order },
+        records: [],
+        cursor: '0',
+      })
+      expect(await (await app.request(url, { headers })).json()).not.toHaveProperty('sidebar')
+      expect(await (await app.request(`${url}&sidebar=1`, { headers })).json()).not.toHaveProperty('sidebar')
+      expect(await (await app.request(`${url}&sidebar=0`, { headers })).json()).toHaveProperty('sidebar.order', order)
+    }
+    finally { cleanup() }
+  })
   it('preserves lastActivityAt through organization, imports, replays and conflict responses', async () => {
     const { store, cleanup } = makeTestApp(driver)
     try {
+      await verifySidebar(store)
       await verifyTaskActivity(store)
     }
     finally {

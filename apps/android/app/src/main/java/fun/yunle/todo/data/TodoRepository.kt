@@ -51,6 +51,9 @@ data class TodoUiSnapshot(
     val deferredTaskErrors: Map<String, String> = emptyMap(),
     val lastSyncedAt: Long? = null,
 ) {
+    val hasPendingSync: Boolean
+        get() = pendingMutationCount > 0 || groupPreferences.sidebarToken != null
+
     fun listTitleById(listId: String?): String? {
         if (listId.isNullOrBlank()) return null
         return lists.firstOrNull { it.id == listId }?.value?.title
@@ -98,6 +101,7 @@ class TodoRepository(
     private val syncEngine: TodoSyncEngine,
     private val onDataChanged: () -> Unit = {},
     private val onSyncRequested: () -> Unit = {},
+    private val onSidebarSyncRequested: () -> Unit = onSyncRequested,
     private val onReauthRequired: (message: String?, uid: String, sessionId: String?) -> Unit = { _, _, _ -> },
     private val apiClient: TodoApiClient? = null,
     private val onTaskCompleted: () -> Unit = {},
@@ -400,9 +404,14 @@ class TodoRepository(
         }
         _syncState.value = _syncState.value.copy(isSyncing = true, lastError = null)
         return try {
-            val result = syncEngine.syncPartition(uid, sessionId)
+            val sent = synchronized(lock) { loadGroupPreferencesLocked(uid) }
+            val result = syncEngine.syncPartition(uid, sessionId, sent)
             val stillSamePartition = synchronized(lock) {
                 if (activeUid == uid && activeSessionId == sessionId) {
+                    result.sidebar?.let {
+                        val latest = loadGroupPreferencesLocked(uid)
+                        localStore.putListGroupPrefsJson(uid, latest.accept(it, sent).toJson())
+                    }
                     _snapshot.value = buildSnapshot(uid)
                     true
                 } else {
@@ -415,8 +424,10 @@ class TodoRepository(
                     lastError = null,
                     notices = result.notices,
                 )
-                onDataChanged()
-                refreshEntitlements(force = true)
+                if (result.sidebar == null || result.pulledCount > 0 || result.flushedCount > 0 || result.notices.isNotEmpty()) {
+                    onDataChanged()
+                    refreshEntitlements(force = true)
+                }
             }
             Result.success(result)
         } catch (e: SyncRunFailure) {
@@ -1314,12 +1325,12 @@ class TodoRepository(
                 current
             }
             // Publish membership and the new position together so a list never flashes at the end.
-            val prefs = next.groupPreferences.withSidebarOrder(order, target.groupId, next.lists)
+            val prefs = next.groupPreferences.withSidebarOrder(order, target.groupId, next.lists).markMoved(listOf(item.key))
             localStore.putListGroupPrefsJson(expectedUid, prefs.toJson())
             _snapshot.value = next.copy(groupPreferences = prefs)
             changed
         }
-        if (membershipChanged) notifyMutated()
+        if (membershipChanged) notifyMutated() else if (!isLocalOnly) onSidebarSyncRequested()
         return true
     }
 
@@ -1448,11 +1459,12 @@ class TodoRepository(
             val currentOrderedIds = ListGroupPreferences.buildBuckets(_snapshot.value.lists, current)
                 .map { it.group.id }
             val updated = current.moving(groupId, delta, currentOrderedIds)
-            if (updated != current) {
-                localStore.putListGroupPrefsJson(uid, updated.toJson())
-                _snapshot.value = _snapshot.value.copy(groupPreferences = updated)
-            }
+            if (updated == current) return
+            val pending = updated.markMoved(listOf("group:$groupId"))
+            localStore.putListGroupPrefsJson(uid, pending.toJson())
+            _snapshot.value = _snapshot.value.copy(groupPreferences = pending)
         }
+        if (!isLocalOnly) onSidebarSyncRequested()
     }
 
     fun reorderListGroups(orderedIds: List<String>) {
@@ -1464,11 +1476,12 @@ class TodoRepository(
             val incomingSet = orderedIds.toHashSet()
             val merged = orderedIds + currentOrderedIds.filterNot { incomingSet.contains(it) }
             val updated = current.reordering(merged)
-            if (updated != current) {
-                localStore.putListGroupPrefsJson(uid, updated.toJson())
-                _snapshot.value = _snapshot.value.copy(groupPreferences = updated)
-            }
+            if (updated == current) return
+            val pending = updated.markMoved(merged.map { "group:$it" })
+            localStore.putListGroupPrefsJson(uid, pending.toJson())
+            _snapshot.value = _snapshot.value.copy(groupPreferences = pending)
         }
+        if (!isLocalOnly) onSidebarSyncRequested()
     }
 
     private fun loadGroupPreferencesLocked(uid: String): ListGroupPreferences =

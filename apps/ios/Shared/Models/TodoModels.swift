@@ -1010,7 +1010,13 @@ nonisolated struct PartitionMeta: Equatable, Hashable, Sendable {
     var lastSyncedAt: Int64?
 }
 
+nonisolated struct SidebarResponse: Decodable, Equatable, Sendable {
+    var revision: Int
+    var order: [String: [String]]
+}
+
 nonisolated struct SyncPageResponse: Equatable, Sendable {
+    var sidebar: SidebarResponse? = nil
     var records: [TodoRecord]
     var cursor: String
     var hasMore: Bool
@@ -1032,6 +1038,7 @@ nonisolated struct SyncNotice: Equatable, Hashable, Sendable, Identifiable {
 }
 
 nonisolated struct SyncRunResult: Equatable, Sendable {
+    var sidebar: SidebarResponse? = nil
     var pulledCount: Int
     var flushedCount: Int
     var notices: [SyncNotice]

@@ -42,6 +42,10 @@ public interface ITodoApiClient
         string expectedSubject,
         CancellationToken cancellationToken = default);
 
+    Task<SyncResponse> SyncSidebarAsync(string cursor, int limit, string expectedSubject,
+        ListGroupPreferences sidebar, CancellationToken cancellationToken) =>
+        SyncPageAsync(cursor, limit, expectedSubject, cancellationToken);
+
     Task<MutationResponse> ApplyMutationAsync(
         OutboxMutation mutation,
         string expectedSubject,
@@ -112,19 +116,38 @@ public sealed class HttpTodoApiClient : ITodoApiClient
         });
     }
 
-    public async Task<SyncResponse> SyncPageAsync(
+    public async Task<SyncResponse> SyncSidebarAsync(string cursor, int limit, string expectedSubject,
+        ListGroupPreferences sidebar, CancellationToken cancellationToken)
+    {
+        var body = sidebar.SidebarBody();
+        try
+        {
+            return await PullAsync(cursor, limit, expectedSubject, cancellationToken, sidebar.SidebarRevision ?? 0, body);
+        }
+        catch (TodoApiException ex) when (body is not null && ex.StatusCode is 404 or 405)
+        {
+            return await SyncPageAsync(cursor, limit, expectedSubject, cancellationToken);
+        }
+    }
+
+    public Task<SyncResponse> SyncPageAsync(string cursor, int limit, string expectedSubject,
+        CancellationToken cancellationToken = default) => PullAsync(cursor, limit, expectedSubject, cancellationToken);
+
+    private async Task<SyncResponse> PullAsync(
         string cursor,
         int limit,
         string expectedSubject,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken, long? revision = null, string? payload = null)
     {
+        var suffix = revision.HasValue ? $"&sidebar={revision}" : "";
         var baseOrigin = _deployment.ApiOrigin.TrimEnd('/');
-        var uri = new Uri($"{baseOrigin}/v1/todos/sync?cursor={Uri.EscapeDataString(cursor)}&limit={limit}", UriKind.Absolute);
+        var uri = new Uri($"{baseOrigin}/v1/todos/sync?cursor={Uri.EscapeDataString(cursor)}&limit={limit}{suffix}", UriKind.Absolute);
 
         using var response = await SendAuthorizedAsync(
             () =>
             {
-                var req = new HttpRequestMessage(HttpMethod.Get, uri);
+                var req = new HttpRequestMessage(payload is null ? HttpMethod.Get : HttpMethod.Post, uri);
+                if (payload is not null) req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
                 req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                 return req;
             },

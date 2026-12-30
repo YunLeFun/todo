@@ -9,6 +9,7 @@ import { createServerApp } from '../app.js'
 import { resolveServerConfig } from '../config.js'
 import { buildPgPoolConfig, createPostgresTodoStore } from '../storage/postgres-store.js'
 import { StoreBadRequestError } from '../todo/store.js'
+import { verifySidebar } from './sidebar.js'
 import { verifyTaskActivity } from './task-activity.js'
 
 function createFakePgPool() {
@@ -1668,6 +1669,7 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
     const isoUtcRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
     try {
+      await verifySidebar(store)
       await verifyTaskActivity(store)
       // 1. Historical import preserves canonical UTC createdAt / updatedAt
       const importListId = '11111111-1111-4111-8111-111111111101'

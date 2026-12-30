@@ -45,9 +45,11 @@ export interface PatchReceipt {
 }
 
 export interface TodoStore {
+  readSidebar?: (uid: string, known: number) => Promise<import('./sidebar.js').SidebarRow | null>
+  writeSidebar?: (uid: string, revision: number, payload: string) => Promise<boolean>
   readPatchReceipt?: (uid: string, mutationId: string, hash: string, shared?: { listId: string, membershipInstanceId: string }) => Promise<PatchReceipt>
   readonly dialect?: 'postgres' | 'sqlite' | 'd1'
-  syncPage: (uid: string, cursor: string, limit: number) => Promise<SyncPage>
+  syncPage: (uid: string, cursor: string, limit: number, sidebar?: import('./sidebar.js').SidebarLookup) => Promise<SyncPage>
   applyMutation: (
     uid: string,
     mutation: ValidatedMutationInput,

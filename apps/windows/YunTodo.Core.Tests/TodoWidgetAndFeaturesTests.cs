@@ -29,6 +29,20 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
     }
 
     [Fact]
+    public void SidebarMigratesOnceAndPreservesNewerLocalMoves()
+    {
+        var old = new ListGroupPreferences(["g"], ["g"]);
+        Assert.NotNull(old.SidebarBody());
+        var remote = new SidebarResponse(1, new() { ["root"] = ["list:b", "group:g"], ["group:g"] = ["list:a"] });
+        var synced = old.Accept(remote, old);
+        Assert.Null(synced.SidebarBody());
+        Assert.True(synced.IsCollapsed("g"));
+        Assert.Equal("a", Assert.Single(synced.ListOrderByGroup["g"]));
+        var moved = ListGroupPreferences.Parse(synced.MarkMoved(["list:b"]).ToJson());
+        Assert.NotNull(moved.Accept(remote, synced).SidebarBody());
+    }
+
+    [Fact]
     public async Task QuickAddPromotesNewListsAndLatestTaskWithoutReorderingSidebar()
     {
         var today = new DateOnly(2026, 12, 14);

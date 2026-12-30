@@ -46,6 +46,9 @@ interface TodoApiClient {
         expectedSessionId: String? = null,
     ): SyncPageResponse
 
+    suspend fun syncSidebar(cursor: String, uid: String, session: String?, revision: Long, body: String?): SyncPageResponse =
+        sync(cursor, 100, uid, session)
+
     suspend fun applyMutation(
         mutation: QueuedMutation,
         expectedUid: String? = mutation.uid,
@@ -102,10 +105,20 @@ class HttpTodoApiClient(
         limit: Int,
         expectedUid: String?,
         expectedSessionId: String?,
-    ): SyncPageResponse = withContext(Dispatchers.IO) {
+    ): SyncPageResponse = pull(cursor, limit, expectedUid, expectedSessionId, null, null)
+
+    override suspend fun syncSidebar(cursor: String, uid: String, session: String?, revision: Long, body: String?) =
+        pull(cursor, 100, uid, session, revision, body)
+
+    private suspend fun pull(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?,
+                             revision: Long?, body: String?): SyncPageResponse = withContext(Dispatchers.IO) {
         val encodedCursor = URLEncoder.encode(cursor, Charsets.UTF_8.name())
         val path = "/v1/todos/sync?cursor=$encodedCursor&limit=$limit"
-        val response = requestWithAuth(path, "GET", null, expectedUid, expectedSessionId)
+        val url = if (revision == null) path else "$path&sidebar=$revision"
+        val response = requestWithAuth(url, if (body == null) "GET" else "POST", body, expectedUid, expectedSessionId)
+        if (body != null && response.status in listOf(404, 405)) {
+            return@withContext sync(cursor, limit, expectedUid, expectedSessionId)
+        }
         if (response.status !in 200..299) {
             throw parseApiError(response.status, response.body)
         }
@@ -123,6 +136,7 @@ class HttpTodoApiClient(
             }
         }
         SyncPageResponse(
+            sidebar = obj.optJSONObject("sidebar"),
             records = records,
             cursor = obj.getString("cursor"),
             hasMore = obj.optBoolean("hasMore", false),

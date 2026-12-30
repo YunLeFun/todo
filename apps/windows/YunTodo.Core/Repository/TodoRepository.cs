@@ -194,7 +194,7 @@ public sealed record TodoWorkspaceSnapshot(
 /// </summary>
 public sealed class TodoRepository : IAsyncDisposable
 {
-    private const string ListGroupPrefsMetaKey = "list_group_prefs";
+    internal const string ListGroupPrefsMetaKey = "list_group_prefs";
 
     private readonly string _storageRoot;
     private readonly Func<long> _nowMs;
@@ -537,14 +537,14 @@ public sealed class TodoRepository : IAsyncDisposable
             var layout = ReadListLayout(records, prefs);
             if (layout.Move(prefs, item, target) is not { } edit) return null;
             if (!edit.MembershipChanged)
-                return new(edit.Preferences);
+                return new(edit.Preferences.MarkMoved([item.Key]));
 
             var record = records.FirstOrDefault(r => string.Equals(r.Id, item.Id, StringComparison.OrdinalIgnoreCase));
             if (record is null || TodoJson.ParseListValue(record.ValueJson) is not { } current) return null;
             var value = current with { Group = edit.Group };
             var (createdAtMs, nowIso) = AllocateStamp();
             var draft = new MutationDraft(TodoJson.SerializeListValue(value), RemoveGroup: edit.Group is null);
-            return new(edit.Preferences, new(record, draft, localOnly, createdAtMs, nowIso));
+            return new(edit.Preferences.MarkMoved([item.Key]), new(record, draft, localOnly, createdAtMs, nowIso));
         }
 
         try
@@ -603,7 +603,8 @@ public sealed class TodoRepository : IAsyncDisposable
             var result = await store.EditSidebarAsync(ListGroupPrefsMetaKey, readLists: true, (records, prefs) =>
             {
                 var ids = ReadListLayout(records, prefs).Groups.Select(b => b.GroupId).ToList();
-                return new(update(prefs, ids));
+                var next = update(prefs, ids);
+                return next.ValueEquals(prefs) ? null : new(next.MarkMoved(next.GroupOrder.Select(id => $"group:{id}")));
             }, cancellationToken).ConfigureAwait(false);
             return result.Preferences;
         }, cancellationToken);

@@ -61,7 +61,7 @@ import {
   loadMyDayDisplayStrategy,
   saveMyDayDisplayStrategy,
 } from './myday-strategy'
-import { groupKey, listKey, movedSiblings, orderedItems, sidebarSiblings } from './sidebar-order'
+import { groupKey, listKey, movedSiblings, normalizeSidebarOrder, orderedItems, sidebarSiblings } from './sidebar-order'
 import {
   loadLastNavTarget,
   loadStartupViewOption,
@@ -1131,7 +1131,34 @@ export const useTodoStore = defineStore('todo', () => {
         let hasConflictNotice = false
 
         for (let pass = 0; pass < 2; pass++) {
+          const sent = groupStorage.loadMeta(targetUid)
+          const order = sent.token || sent.revision === undefined
+            ? groupStorage.loadOrder(targetUid)
+            : {}
+          if (!order.root?.length && sent.revision === undefined && localGroups.value.length > 1)
+            order.root = localGroups.value.map(g => groupKey(g.id))
+          const live = new Set<string>(Object.values(order).flat())
+          const moved = new Set((sent.moved ?? []).filter(key => live.has(key)))
+          const edit = live.size && (sent.token || sent.revision === undefined)
+            ? {
+                order: sent.revision && moved.size
+                  ? Object.fromEntries(Object.entries(order).filter(([,items]) => items.some(key => moved.has(key))))
+                  : order,
+                token: sent.token ?? crypto.randomUUID(),
+                moved: [...moved],
+              }
+            : undefined
           const result = await engine.syncPartition(targetUid, targetSessionId, {
+            sidebar: { revision: sent.revision ?? 0, edit },
+            onSidebar(remote) {
+              if (!isSameSession())
+                return
+              const current = groupStorage.loadMeta(targetUid)
+              if (current.token !== sent.token || current.revision !== sent.revision)
+                return
+              sidebarOrder.value = normalizeSidebarOrder(remote.order)
+              groupStorage.saveOrder(targetUid, sidebarOrder.value, { revision: remote.revision })
+            },
             onNotice(notice) {
               recordRunNotice(notice)
               if (notice.kind === 'error')
@@ -2413,6 +2440,7 @@ export const useTodoStore = defineStore('todo', () => {
   async function updateList(
     listId: string,
     patch: { title?: string, groupId?: string | null },
+    deferSync = false,
   ): Promise<boolean> {
     const trimmedTitle = patch.title !== undefined
       ? patch.title.trim()
@@ -2450,9 +2478,7 @@ export const useTodoStore = defineStore('todo', () => {
           }
           return nextValue
         }),
-        patch.groupId === null
-          ? { removeGroup: true }
-          : undefined,
+        { removeGroup: patch.groupId === null, deferSync },
       )
       if (ok && targetGroup)
         ensureGroupExpanded(targetUid, targetGroup.id)
@@ -2602,7 +2628,8 @@ export const useTodoStore = defineStore('todo', () => {
       ))
   }
 
-  function saveSidebarOrder(siblings: SidebarKey[], groupId: string | null) {
+  let sidebarTimer: ReturnType<typeof setTimeout> | undefined
+  function saveSidebarOrder(siblings: SidebarKey[], groupId: string | null, moved: SidebarKey[]) {
     const order: SidebarOrder = {}
     if (groupId === null) {
       order.root = siblings
@@ -2621,8 +2648,29 @@ export const useTodoStore = defineStore('todo', () => {
         order[key] = sidebarOrder.value[key].filter(id => live.has(id))
       }
     }
-    groupStorage.saveOrder(activeUid.value, order)
+    const uid = activeUid.value
+    const meta = groupStorage.loadMeta(uid)
+    groupStorage.saveOrder(uid, order, {
+      revision: meta.revision,
+      token: crypto.randomUUID(),
+      moved: [
+        ...new Set([
+          ...(meta.moved ?? []),
+          ...moved,
+        ]),
+      ],
+    })
     sidebarOrder.value = order
+    if (uid === GUEST_PARTITION)
+      return
+    clearTimeout(sidebarTimer)
+    const epoch = partitionEpoch
+    sidebarTimer = setTimeout(async () => {
+      if (inFlightSync)
+        await inFlightSync
+      if (epoch === partitionEpoch && groupStorage.loadMeta(uid).token)
+        void syncNow()
+    }, 250)
   }
 
   async function moveSidebarItem(key: SidebarKey, target: SidebarTarget, expectedUid: string): Promise<boolean> {
@@ -2640,17 +2688,19 @@ export const useTodoStore = defineStore('todo', () => {
 
     // Only a change of membership belongs in the offline mutation queue.
     if (list && (list.group?.id ?? null) !== target.groupId) {
-      if (!await assignListToGroup(list.id, target.groupId))
+      if (!await updateList(list.id, { groupId: target.groupId }, true))
         return false
       if (expectedUid !== activeUid.value || epoch !== partitionEpoch)
         return false
       const current = sidebarSiblings(sidebarItems.value, target.groupId)
-      if (!current?.includes(key) || (target.before && !current.includes(target.before)))
+      if (!current?.includes(key) || (target.before && !current.includes(target.before))) {
+        void syncNow()
         return false
-      saveSidebarOrder(movedSiblings(sidebarItems.value, key, target) ?? current, target.groupId)
+      }
+      saveSidebarOrder(movedSiblings(sidebarItems.value, key, target) ?? current, target.groupId, [key])
     }
     else {
-      saveSidebarOrder(next, target.groupId)
+      saveSidebarOrder(next, target.groupId, [key])
     }
     return true
   }
@@ -2665,7 +2715,7 @@ export const useTodoStore = defineStore('todo', () => {
       return false
     siblings.splice(index, 1)
     siblings.splice(other, 0, key)
-    saveSidebarOrder(siblings, groupId)
+    saveSidebarOrder(siblings, groupId, [key])
     return true
   }
 
@@ -2681,7 +2731,7 @@ export const useTodoStore = defineStore('todo', () => {
     let index = 0
     saveSidebarOrder(sidebarItems.value.map(item => item.group
       ? groupKey(groups[index++].id)
-      : item.key), null)
+      : item.key), null, groups.map(g => groupKey(g.id)))
     return true
   }
 
@@ -4263,6 +4313,13 @@ export const useTodoStore = defineStore('todo', () => {
     ungroupLists,
     toggleGroupExpanded,
     moveGroup,
+    async syncSidebarRevision(revision: number) {
+      const epoch = partitionEpoch
+      if (inFlightSync)
+        await inFlightSync
+      if (epoch === partitionEpoch && revision > (groupStorage.loadMeta(activeUid.value).revision ?? 0))
+        await syncNow()
+    },
     moveSidebarItem,
     nudgeSidebarItem,
     reorderGroups,

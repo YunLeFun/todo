@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Yunle.Auth;
 using YunTodo.Core.Models;
 using YunTodo.Core.Storage;
+using YunTodo.Core.Repository;
 
 namespace YunTodo.Core.Sync;
 
@@ -49,7 +50,8 @@ public sealed class TodoSyncEngine
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var initialPull = await PullAllAsync(store, expectedSubject, cancellationToken).ConfigureAwait(false);
+            var prefs = ListGroupPreferences.Parse(await store.GetMetaValueAsync(TodoRepository.ListGroupPrefsMetaKey, cancellationToken));
+            var initialPull = await PullAllAsync(store, expectedSubject, cancellationToken, prefs).ConfigureAwait(false);
             var flushed = await FlushQueueAsync(store, expectedSubject, cancellationToken).ConfigureAwait(false);
 
             var finalPull = initialPull;
@@ -84,7 +86,7 @@ public sealed class TodoSyncEngine
     private async Task<(int PulledCount, string Cursor, long LastSyncedAtMs)> PullAllAsync(
         SqliteTodoStore store,
         string expectedSubject,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, ListGroupPreferences? sidebar = null)
     {
         var persistedCursor = await store.GetCursorAsync(cancellationToken).ConfigureAwait(false);
         var requestCursor = persistedCursor;
@@ -95,7 +97,15 @@ public sealed class TodoSyncEngine
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var page = await _apiClient.SyncPageAsync(requestCursor, 100, expectedSubject, cancellationToken).ConfigureAwait(false);
+            var page = sidebar is null
+                ? await _apiClient.SyncPageAsync(requestCursor, 100, expectedSubject, cancellationToken).ConfigureAwait(false)
+                : await _apiClient.SyncSidebarAsync(requestCursor, 100, expectedSubject, sidebar, cancellationToken).ConfigureAwait(false);
+            if (sidebar is { } sent && page.Sidebar is { } remote)
+            {
+                await store.EditSidebarAsync(TodoRepository.ListGroupPrefsMetaKey, false,
+                    (_, latest) => new(latest.Accept(remote, sent)), cancellationToken).ConfigureAwait(false);
+            }
+            sidebar = null;
             syncedAtMs = _nowMs();
             var (appliedCount, skippedCount) = await store.ApplyPulledRecordsAndUpdateMetaAsync(
                 page.Records,

@@ -239,8 +239,14 @@ final class TodoRepository {
         syncState.lastError = nil
 
         do {
-            let result = try await syncEngine.syncPartition(uid: uid, expectedSessionId: sessionId)
+            let sent = groupPreferencesStore.load(uid: uid)
+            let result = try await syncEngine.syncPartition(uid: uid, expectedSessionId: sessionId, sidebar: sent)
             if activeUid == uid && activeSessionId == sessionId {
+                if let remote = result.sidebar {
+                    var latest = groupPreferencesStore.load(uid: uid)
+                    latest.accept(remote, sent: sent)
+                    groupPreferencesStore.save(latest, uid: uid)
+                }
                 #if os(iOS) && TODO_FEEDBACK
                 AutomaticIncidents.shared.syncFailed(false)
                 #endif
@@ -1058,7 +1064,7 @@ final class TodoRepository {
         updateList(listId: listId, title: nil, group: .set(group))
     }
 
-    /// Group membership syncs. Ordering groups and individual lists is a local preference.
+    /// Membership uses a list mutation. The first sync page carries the pending position.
     @discardableResult
     func moveSidebarItem(
         _ item: ListSidebarItemID,
@@ -1088,6 +1094,7 @@ final class TodoRepository {
             order.append(item)
         }
         guard order != siblings else { return false }
+        var membershipChanged = false
         switch item {
         case .group:
             guard siblings.contains(item) else { return false }
@@ -1095,14 +1102,17 @@ final class TodoRepository {
             guard let source = snapshot.lists.first(where: { $0.id == listId }) else { return false }
             if source.sidebarGroup?.id != groupId {
                 guard setListGroup(listId: listId, group: group) != nil else { return false }
+                membershipChanged = true
             }
         }
 
         // Moving the last child can remove its old folder from the snapshot.
         var prefs = snapshot.groupPreferences
         prefs.setSidebarOrder(order, in: groupId, currentLists: snapshot.lists)
+        prefs.markMoved([item.wireKey])
         groupPreferencesStore.save(prefs, uid: activeUid)
         snapshot.groupPreferences = prefs
+        if !membershipChanged && !isLocalOnly { onSyncRequested() }
         return true
     }
 
@@ -1291,10 +1301,12 @@ final class TodoRepository {
         let currentPrefs = groupPreferencesStore.load(uid: activeUid)
         let currentOrderedIds = ListGroupPreferencesStore.buildBuckets(lists: snapshot.lists, prefs: currentPrefs)
             .map(\.group.id)
-        let updated = currentPrefs.moving(groupId: groupId, direction: direction, currentOrderedIds: currentOrderedIds)
+        var updated = currentPrefs.moving(groupId: groupId, direction: direction, currentOrderedIds: currentOrderedIds)
         guard updated != currentPrefs else { return }
+        updated.markMoved(["group:" + groupId])
         groupPreferencesStore.save(updated, uid: activeUid)
         snapshot.groupPreferences = updated
+        if !isLocalOnly { onSyncRequested() }
     }
 
     func reorderListGroups(orderedIds: [String]) {
@@ -1303,10 +1315,12 @@ final class TodoRepository {
             .map(\.group.id)
         let orderedSet = Set(orderedIds)
         let mergedOrder = orderedIds + currentOrderedIds.filter { !orderedSet.contains($0) }
-        let updated = currentPrefs.reordering(orderedIds: mergedOrder)
+        var updated = currentPrefs.reordering(orderedIds: mergedOrder)
         guard updated != currentPrefs else { return }
+        updated.markMoved(mergedOrder.map { "group:" + $0 })
         groupPreferencesStore.save(updated, uid: activeUid)
         snapshot.groupPreferences = updated
+        if !isLocalOnly { onSyncRequested() }
     }
 
     private func expandGroupIfCollapsed(groupId: String, uid: String) {

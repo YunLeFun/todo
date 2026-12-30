@@ -6,6 +6,7 @@ import type { TodoStore } from './store.js'
 import { Hono } from 'hono'
 import { AuthVerificationError } from '../auth/types.js'
 import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit } from '../http-utils.js'
+import { parseEdit, syncSidebar } from './sidebar.js'
 import { ExportSnapshotConflictError, StoreBadRequestError, StoreUnavailableError } from './store.js'
 import {
   MAX_CLEANUP_BODY_BYTES,
@@ -103,11 +104,27 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
     return null
   }
 
-  app.get('/sync', async (c) => {
+  app.on(['GET', 'POST'], '/sync', async (c) => {
     const principalOrResp = await requireAuth(c, 'todos:read')
     if (principalOrResp instanceof Response)
       return principalOrResp
 
+    const known = c.req.query('sidebar')
+    if (known !== undefined && (!/^\d{1,15}$/.test(known) || c.req.queries('sidebar')?.length !== 1))
+      return sendJsonError(c, 400, 'invalid_query')
+    let edit
+    if (c.req.method === 'POST') {
+      if (!principalOrResp.scopes.includes('todos:write'))
+        return sendJsonError(c, 403, 'insufficient_scope')
+      try {
+        edit = parseEdit(JSON.parse(await readTextWithLimit(c.req.raw, 512 * 1024)))
+      }
+      catch (error) {
+        if (error instanceof BodyTooLargeError)
+          return sendJsonError(c, 413, error.code)
+        return sendJsonError(c, 400, 'invalid_sidebar')
+      }
+    }
     const cursorValues = c.req.queries('cursor')
     const limitValues = c.req.queries('limit')
     if ((cursorValues?.length ?? 0) > 1 || (limitValues?.length ?? 0) > 1)
@@ -124,10 +141,27 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
     }
 
     try {
-      const page = await options.store.syncPage(principalOrResp.uid, query.cursor, query.limit)
+      const lookup: import('./sidebar.js').SidebarLookup | undefined = edit || known !== undefined
+        ? {
+            known: edit
+              ? -1
+              : Number(known),
+          }
+        : undefined
+      const page = await options.store.syncPage(principalOrResp.uid, query.cursor, query.limit, lookup)
       c.header('Yunle-Todo-Subject', principalOrResp.uid)
       c.header('Cache-Control', 'private, no-store')
-      return c.json(page, 200)
+      const sidebar = edit || known !== undefined
+        ? await syncSidebar(options.store, principalOrResp.uid, Number(known ?? 0), edit, lookup?.row)
+        : undefined
+      if (sidebar?.changed)
+        options.eventHub?.publish(principalOrResp.uid, 'mutation', sidebar.revision)
+      return c.json(sidebar
+        ? {
+            ...page,
+            sidebar: { revision: sidebar.revision, order: sidebar.order },
+          }
+        : page, 200)
     }
     catch (error) {
       const handled = handleStoreError(c, error)
@@ -488,7 +522,7 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
                 }))
               }
               else {
-                controller.enqueue(formatSseFrame('todos_changed', event))
+                controller.enqueue(formatSseFrame(event.sidebarRevision ? 'sidebar_changed' : 'todos_changed', event))
               }
             }
             catch {

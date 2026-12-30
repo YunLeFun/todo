@@ -60,6 +60,7 @@ pnpm docs:openapi
 2. **令牌结构与校验**：访问令牌为短效 JWT（官方生产 `at+jwt` 为 `300` 秒有效期，自建模式默认 `900` 秒，客户端统一以响应 `expires_in` 为准），服务端校验 `iss`、`aud`（含 `resource`）、`azp === client_id` 与所需 Scope：
    - `todos:read`：`GET /v1/todos/sync`、`GET /v1/todos/export`、`GET /v1/integrations`
    - `todos:write`：`POST /v1/todos/mutations`、`POST /v1/todos/import/preview`、`POST /v1/todos/import/apply`、`PUT /v1/integrations/{provider}`、`DELETE /v1/integrations/{provider}`、`POST /v1/integrations/{provider}/push`
+   - 同时需要 `todos:read` 和 `todos:write` 的接口有 `POST /v1/todos/sync`（提交排序并读取增量）。
 3. **权威主体确认与多端数据隔离**：
    - 登录后先调用一次 `GET /v1/todos/sync?cursor=0&limit=1`，读取响应头 **`Yunle-Todo-Subject`**，以服务端验签确认后的 UID 作为本地存储分区键与离线队列归属键。
 4. **用户信息（昵称 / 头像）**：
@@ -98,6 +99,27 @@ pnpm docs:openapi
 个人和共享任务的只读顶层字段 `lastActivityAt` 用于「最近更新 → 忽略整理操作」。新任务的初始值为 `updatedAt`。标题、备注、子步骤、链接、附件、重要性或状态变化时刷新。移动清单、调整标签（含共享标签重命名）、拖动排序、指派、加入我的一天、修改截止日期、提醒或重复规则只改变 `updatedAt`。一次提交中有任一内容变化即刷新。服务端按变更前后的任务值判定，普通写入不接受客户端覆盖该时间。版本、同步游标、共享清单修订号和幂等回执规则保持不变。
 
 旧记录及旧客户端缓存缺少该字段时，使用原 `updatedAt` 作为初值，首次整理保留整理前的时间。备份导入仅在创建个人任务时可选传入历史 `lastActivityAt`，沿用历史时间校验和时钟偏差限制，并截断到已知创建和修改时间范围内。缺省时跟随导入的修改时间。微软历史时间修复及迁移附件不将旧任务提前。
+
+#### 个人清单和分组排序
+
+五端在每轮增量同步的第一页携带可选查询参数 `sidebar`（已知排序版本，初始为 0）。旧版不传该参数，返回格式保持原样。版本不同时，响应额外包含 `sidebar: { revision, order }`。排序版本按账号独立递增，与记录游标、任务活动时间及清单版本无关。排序变更使用 `sidebar_changed` 事件通知，客户端忽略已经应用的 `sidebarRevision`。
+
+有待发移动或旧设备首次上传本机排序时，用 **POST /v1/todos/sync** 代替第一页 GET，需要同时具备 `todos:read` 和 `todos:write`。查询参数不变，JSON 请求体上限 512 KiB。示例为把清单放在分组上方。
+
+```json
+{
+  "token": "bd2ab5d9-6d61-49b9-8847-b87b55f5539e",
+  "moved": ["list:51d669ec-6940-49f9-86c2-f6c9b1a0437e"],
+  "order": {
+    "root": ["list:51d669ec-6940-49f9-86c2-f6c9b1a0437e", "group:work"]
+  }
+}
+```
+
+- `root` 允许混排 `group:<id>` 与 `list:<id>`，`group:<id>` 下只允许清单。排序引用不创建实体。名称与归属继续由原清单记录提供，失效项不展示，新项按各端默认顺序追加。折叠状态留在本地。
+- 首次迁移上传已有排序，`moved: []` 仅在云端尚未初始化时生效。此后上传被移动项及其目标层级的兄弟顺序。服务端以仍存在的后继为锚点计算分数索引，按版本条件写入并在并发时重算。同一项以服务端最后接受的移动为准。响应携带合并后的排序。
+- 客户端持久化并合并待发移动。重试使用相同 `token`，服务端按账号保留最近 64 个已应用批次的去重标识。收到旧回执时不能覆盖更新的本地移动。旧服务端对 POST 返回 404 或 405 时，回退到常规 GET 并保留待发顺序。
+- 自建环境先应用 SQLite/D1 的 `0015_sidebar.sql` 或 PostgreSQL 的 `20261230010000_sidebar.sql`，再上线服务和客户端。
 
 #### 前台实时通知 `GET /v1/todos/events`
 

@@ -16,6 +16,63 @@ import { createMemoryStorage } from '../storage'
 import { createSyncEngine } from '../sync-engine'
 
 describe('notes & syncEngine', () => {
+  it('piggybacks a sidebar edit once across pages and only sends the revision on subsequent pulls', async () => {
+    const requests: { url: URL, method?: string, body?: BodyInit | null }[] = []
+    const edit = {
+      order: {
+        root: ['group:g', 'list:x'],
+      },
+      moved: ['list:x'],
+      token: 'move-1234',
+    }
+    const client = createTodoApiClient({
+      apiOrigin: 'https://todo.invalid',
+      tokenManager: {
+        getAccessToken: async () => 'tok',
+      },
+      async fetchImpl(input, init) {
+        requests.push({
+          url: new URL(String(input)),
+          method: init?.method,
+          body: init?.body,
+        })
+        const first = requests.length === 1
+        return new Response(JSON.stringify({
+          records: [],
+          cursor: first ? '1' : '2',
+          hasMore: first,
+          sidebar: first
+            ? { revision: 2, order: edit.order }
+            : undefined,
+        }), {
+          headers: { 'Yunle-Todo-Subject': 'user' },
+        })
+      },
+    })
+    const engine = createSyncEngine({
+      apiClient: client,
+      storage: createMemoryStorage(),
+    })
+    const onSidebar = vi.fn()
+    await engine.syncPartition('user', 'session', {
+      sidebar: { revision: 1, edit },
+      onSidebar,
+    })
+    expect(requests).toHaveLength(2)
+    expect(requests.map(r => r.method)).toEqual(['POST', 'GET'])
+    expect(JSON.parse(String(requests[0].body))).toEqual(edit)
+    expect(requests[1].url.searchParams.has('sidebar')).toBe(false)
+    expect(onSidebar).toHaveBeenCalledExactlyOnceWith({ revision: 2, order: edit.order })
+    await engine.syncPartition('user', 'session', {
+      sidebar: { revision: 2 },
+      onSidebar,
+    })
+    expect(requests).toHaveLength(3)
+    expect(requests[2].method).toBe('GET')
+    expect(requests[2].url.searchParams.get('sidebar')).toBe('2')
+    expect(onSidebar).toHaveBeenCalledTimes(1)
+  })
+
   it('extracts plain text from Microsoft HTML notes and preserves unknown task fields', () => {
     const html = '<p>第一行<br>第二行<img src=x onerror=alert(1)><script>alert(2)</script></p><div>第三行</div>'
     expect(extractPlainTextNote({ content: html, contentType: 'html' })).toBe('第一行\n第二行\n第三行')

@@ -1,7 +1,7 @@
 import { createPinia, getActivePinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
-import { createMemoryStorage } from '@/features/sync'
+import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
 import AppSidebar from '../AppSidebar.vue'
 import { createMemoryGroupStorage } from '../group-storage'
 import { groupKey, listKey, normalizeSidebarOrder, sidebarDrop } from '../sidebar-order'
@@ -39,6 +39,82 @@ describe('personal sidebar', () => {
       id,
     }
   }
+
+  it('migrates old order, coalesces offline moves and ignores its own revision notification', async () => {
+    const store = useTodoStore()
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const uid = 'signed-in'
+    groupStorage.saveOrder(uid, {
+      root: ['list:c', 'list:b', 'list:a'],
+    })
+    const writes: { order: { root: string[] }, moved: string[] }[] = []
+    let online = true
+    let calls = 0
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo.invalid',
+      tokenManager: {
+        getAccessToken: async () => 'token',
+      },
+      fetchImpl: async (_input, init) => {
+        calls++
+        if (init?.body)
+          writes.push(JSON.parse(String(init.body)))
+        return Response.json({
+          cursor: '1',
+          hasMore: false,
+          records: calls === 1
+            ? ['a', 'b', 'c'].map(id => ({
+                id,
+                kind: 'list',
+                value: { title: id },
+                version: 1,
+                updatedAt: '2026-01-02T00:00:00Z',
+                deletedAt: null,
+              }))
+            : [],
+          sidebar: { revision: writes.length, order: writes.at(-1)?.order },
+        }, {
+          headers: { 'Yunle-Todo-Subject': uid },
+        })
+      },
+    })
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({ status: 'authenticated', uid }),
+      isOnline: () => online,
+    })
+    await store.switchPartition(uid)
+    await store.syncNow()
+    expect(writes).toEqual([
+      expect.objectContaining({
+        moved: [],
+        order: {
+          root: ['list:c', 'list:b', 'list:a'],
+        },
+      }),
+    ])
+    online = false
+    expect(store.nudgeSidebarItem('list:a', null, 'up')).toBe(true)
+    expect(store.nudgeSidebarItem('list:a', null, 'up')).toBe(true)
+    expect(store.nudgeSidebarItem('list:a', null, 'up')).toBe(false)
+    expect(await store.syncNow()).toBe('offline')
+    expect(calls).toBe(1)
+    online = true
+    await store.syncNow()
+    await store.syncSidebarRevision(2)
+    expect(calls).toBe(2)
+    expect(writes[1]).toMatchObject({
+      moved: ['list:a'],
+      order: {
+        root: ['list:a', 'list:c', 'list:b'],
+      },
+    })
+    expect(groupStorage.loadMeta(uid)).toEqual({ revision: 2 })
+    expect(store.pendingCount).toBe(0)
+  })
 
   it('moves a member above the first collapsed group and keeps the mixed order per account', async () => {
     const { store, groupStorage, archive, misc, roots, id } = await setup()

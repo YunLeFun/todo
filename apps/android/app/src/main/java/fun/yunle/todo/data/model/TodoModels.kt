@@ -925,6 +925,7 @@ data class SyncPageResponse(
     val records: List<TodoRecord>,
     val cursor: String,
     val hasMore: Boolean,
+    val sidebar: org.json.JSONObject? = null,
 )
 
 data class MutationSuccessResponse(
@@ -947,6 +948,7 @@ data class SyncRunResult(
     val flushedCount: Int,
     val notices: List<SyncNotice>,
     val meta: PartitionMeta,
+    val sidebar: org.json.JSONObject? = null,
 )
 
 data class TodoListItem(

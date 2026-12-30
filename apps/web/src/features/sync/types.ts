@@ -167,7 +167,12 @@ export interface PartitionMeta {
   lastSyncedAt: number | null
 }
 
+export interface SidebarSync {
+  revision: number
+  edit?: { token: string, moved: string[], order: Record<string, string[]> }
+}
 export interface SyncPageResponse {
+  sidebar?: { revision: number, order: Record<string, string[]> }
   records: TodoRecord[]
   cursor: string
   hasMore: boolean

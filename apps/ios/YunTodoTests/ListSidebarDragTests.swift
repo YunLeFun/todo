@@ -4,8 +4,26 @@ import XCTest
 @testable import YunTodo
 
 nonisolated final class ListSidebarDragTests: XCTestCase {
+    func testSidebarUpgradeAndInFlightMove() throws {
+        var prefs = ListGroupPreferences(collapsedGroupIds: ["g"], groupOrder: ["g"])
+        let body = try XCTUnwrap(prefs.sidebarBody())
+        let seed = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(seed["moved"] as? [String], [])
+        let remote = SidebarResponse(revision: 3, order: ["root": ["list:b", "group:g"], "group:g": ["list:a"]])
+        let sent = prefs
+        prefs.accept(remote, sent: sent)
+        XCTAssertNil(try prefs.sidebarBody())
+        XCTAssertEqual(prefs.collapsedGroupIds, ["g"])
+        let previous = prefs
+        prefs.markMoved(["list:b"])
+        prefs.accept(remote, sent: previous)
+        let restored = try JSONDecoder().decode(ListGroupPreferences.self, from: JSONEncoder().encode(prefs))
+        XCTAssertEqual(restored.sidebarMoves, ["list:b"])
+        XCTAssertNotNil(try restored.sidebarBody())
+    }
+
     @MainActor
-    func testInsertionSlotsInBothDirectionsOnlyChangeLocalOrder() throws {
+    func testInsertionSlotsInBothDirectionsKeepRecordQueueUnchanged() throws {
         let container = TodoAppContainer(isXCTest: true)
         let repo = container.repository
         let store = try XCTUnwrap(container.localStore)

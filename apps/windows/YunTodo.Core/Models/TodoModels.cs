@@ -537,8 +537,15 @@ public sealed record SyncRecord
     public string? DeletedAt { get; init; }
 }
 
+public sealed record SidebarResponse(
+    [property: JsonPropertyName("revision")] long Revision,
+    [property: JsonPropertyName("order")] Dictionary<string, string[]> Order);
+
 public sealed record SyncResponse
 {
+    [JsonPropertyName("sidebar")]
+    public SidebarResponse? Sidebar { get; init; }
+
     [JsonPropertyName("records")]
     public IReadOnlyList<SyncRecord> Records { get; init; } = [];
 

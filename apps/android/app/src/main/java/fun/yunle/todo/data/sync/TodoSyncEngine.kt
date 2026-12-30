@@ -5,6 +5,7 @@ import `fun`.yunle.todo.auth.SessionSwitchedException
 import `fun`.yunle.todo.data.local.MutationDraft
 import `fun`.yunle.todo.data.local.RecurringCompletionResult
 import `fun`.yunle.todo.data.local.TodoLocalStore
+import `fun`.yunle.todo.data.model.ListGroupPreferences
 import `fun`.yunle.todo.data.model.PartitionMeta
 import `fun`.yunle.todo.data.model.SyncNotice
 import `fun`.yunle.todo.data.model.SyncRunResult
@@ -135,10 +136,10 @@ class TodoSyncEngine(
         localOnly = localOnly,
     )
 
-    suspend fun syncPartition(uid: String, expectedSessionId: String? = null): SyncRunResult {
+    suspend fun syncPartition(uid: String, expectedSessionId: String? = null, sidebar: ListGroupPreferences? = null): SyncRunResult {
         val mutex = partitionMutexes.getOrPut(uid) { Mutex() }
         return mutex.withLock {
-            val initialPull = pullAll(uid, expectedSessionId)
+            val initialPull = pullAll(uid, expectedSessionId, sidebar)
             val flushed = flushQueue(uid, expectedSessionId)
 
             var afterPull = initialPull
@@ -153,6 +154,7 @@ class TodoSyncEngine(
                 flushedCount = flushed.flushedCount,
                 notices = flushed.notices,
                 meta = afterPull.meta,
+                sidebar = initialPull.sidebar,
             )
         }
     }
@@ -160,7 +162,10 @@ class TodoSyncEngine(
     private suspend fun pullAll(
         uid: String,
         expectedSessionId: String?,
+        sidebar: ListGroupPreferences? = null,
     ): PullResult {
+        var request = sidebar
+        var remote: org.json.JSONObject? = null
         var meta = localStore.getMeta(uid)
         var requestCursor = meta.cursor
         var persistedCursor = meta.cursor
@@ -168,12 +173,11 @@ class TodoSyncEngine(
         var pulledCount = 0
 
         while (true) {
-            val page = apiClient.sync(
-                cursor = requestCursor,
-                limit = 100,
-                expectedUid = uid,
-                expectedSessionId = expectedSessionId,
-            )
+            val page = request?.let {
+                apiClient.syncSidebar(requestCursor, uid, expectedSessionId, it.sidebarRevision ?: 0, it.sidebarBody())
+            } ?: apiClient.sync(requestCursor, 100, uid, expectedSessionId)
+            request = null
+            remote = remote ?: page.sidebar
             // Filter against live queued_mutations inside one SQLite transaction so edits queued
             // while the network request was in flight are never overwritten by stale pulled rows.
             // Keep persisted cursor pinned before any skipped record until the pending mutation
@@ -197,7 +201,7 @@ class TodoSyncEngine(
             if (!page.hasMore || page.cursor == prevCursor) break
         }
 
-        return PullResult(pulledCount = pulledCount, meta = meta)
+        return PullResult(pulledCount = pulledCount, meta = meta, sidebar = remote)
     }
 
     private suspend fun flushQueue(uid: String, expectedSessionId: String?): FlushResult {
@@ -359,7 +363,7 @@ class TodoSyncEngine(
         else -> false
     }
 
-    private data class PullResult(val pulledCount: Int, val meta: PartitionMeta)
+    private data class PullResult(val pulledCount: Int, val meta: PartitionMeta, val sidebar: org.json.JSONObject?)
     private data class FlushResult(
         val flushedCount: Int,
         val notices: List<SyncNotice>,

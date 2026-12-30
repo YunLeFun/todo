@@ -34,7 +34,7 @@ nonisolated protocol TodoApiClientProtocol: Sendable {
         cursor: String,
         limit: Int,
         expectedUid: String?,
-        expectedSessionId: String?
+        expectedSessionId: String?, sidebar: ListGroupPreferences?
     ) async throws -> SyncPageResponse
 
     func applyMutation(
@@ -132,20 +132,27 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         cursor: String,
         limit: Int = 100,
         expectedUid: String? = nil,
-        expectedSessionId: String? = nil
+        expectedSessionId: String? = nil, sidebar: ListGroupPreferences? = nil
     ) async throws -> SyncPageResponse {
         var components = URLComponents(string: "\(normalizedApiOrigin)/v1/todos/sync")!
         components.queryItems = [
             URLQueryItem(name: "cursor", value: cursor),
             URLQueryItem(name: "limit", value: String(limit)),
         ]
+        if let sidebar {
+            components.queryItems?.append(URLQueryItem(name: "sidebar", value: String(sidebar.sidebarRevision ?? 0)))
+        }
+        let body = try sidebar?.sidebarBody()
         let response = try await requestWithAuth(
             url: components.url!,
-            method: "GET",
-            jsonBody: nil,
+            method: body == nil ? "GET" : "POST",
+            jsonBody: body,
             expectedUid: expectedUid,
             expectedSessionId: expectedSessionId
         )
+        if body != nil && [404, 405].contains(response.status) {
+            return try await sync(cursor: cursor, limit: limit, expectedUid: expectedUid, expectedSessionId: expectedSessionId)
+        }
         guard (200 ..< 300).contains(response.status) else {
             throw parseApiError(status: response.status, data: response.data)
         }
@@ -174,7 +181,8 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
             records.append(parsed)
         }
         let hasMore = (obj["hasMore"] as? Bool) ?? ((obj["hasMore"] as? NSNumber)?.boolValue ?? false)
-        return SyncPageResponse(records: records, cursor: nextCursor, hasMore: hasMore)
+        let remote = try obj["sidebar"].map { try JSONDecoder().decode(SidebarResponse.self, from: JSONSerialization.data(withJSONObject: $0)) }
+        return SyncPageResponse(sidebar: remote, records: records, cursor: nextCursor, hasMore: hasMore)
     }
 
     func applyMutation(

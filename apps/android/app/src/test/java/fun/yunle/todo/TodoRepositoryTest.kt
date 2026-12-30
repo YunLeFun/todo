@@ -41,6 +41,19 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class TodoRepositoryTest {
+    @Test
+    fun sidebarUpgradeAndLateResponse() {
+        val old = ListGroupPreferences(setOf("g"), listOf("g"))
+        assertNotNull(old.sidebarBody())
+        val remote = org.json.JSONObject("""{"revision":2,"order":{"root":["list:b","group:g"],"group:g":["list:a"]}}""")
+        val synced = old.accept(remote, old)
+        assertNull(synced.sidebarBody())
+        assertEquals(old.collapsedGroupIds, synced.collapsedGroupIds)
+        assertEquals(listOf("a"), synced.listOrderByGroup["g"])
+        val moved = synced.markMoved(listOf("list:b"))
+        assertEquals(moved, ListGroupPreferences.fromJson(moved.toJson()).accept(remote, synced))
+    }
+
 
     private fun createRepository(
         onCompleted: () -> Unit = {},

@@ -1,6 +1,7 @@
 export interface TodoRealtimeClientOptions {
   apiOrigin: string
   getAccessToken: () => Promise<string | null>
+  onSidebarChanged?: (revision: number) => void
   onTodosChanged: () => void
   onSharedListsChanged?: () => void
   fetchImpl?: typeof fetch
@@ -154,6 +155,17 @@ export function createTodoRealtimeClient(options: TodoRealtimeClientOptions): To
             if (eventName === 'connected') {
               receivedConnected = true
               attempt = 0
+            }
+            else if (eventName === 'sidebar_changed') {
+              const data = rawBlock.split('\n').find(line => line.startsWith('data:'))?.slice(5)
+              if (data) {
+                try {
+                  const revision = JSON.parse(data).sidebarRevision
+                  if (Number.isSafeInteger(revision))
+                    options.onSidebarChanged?.(revision)
+                }
+                catch { /* Ignore malformed event frames. */ }
+              }
             }
             else if (eventName === 'todos_changed') {
               scheduleNotify()

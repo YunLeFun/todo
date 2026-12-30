@@ -30,7 +30,55 @@ data class ListGroupPreferences(
     val groupOrder: List<String> = emptyList(),
     val rootOrder: List<SidebarItem> = emptyList(),
     val listOrderByGroup: Map<String, List<String>> = emptyMap(),
+    val sidebarRevision: Long? = null,
+    val sidebarToken: String? = null,
+    val sidebarMoves: List<String> = emptyList(),
 ) {
+    fun markMoved(keys: List<String>) = copy(
+        sidebarToken = java.util.UUID.randomUUID().toString(),
+        sidebarMoves = (sidebarMoves + keys).distinct(),
+    )
+
+    fun sidebarBody(): String? {
+        if (sidebarToken == null && sidebarRevision != null) return null
+        val order = JSONObject()
+        val roots = rootOrder.map { it.key }.ifEmpty { groupOrder.map { "group:$it" } }
+        val live = roots.toMutableSet()
+        if (roots.isNotEmpty()) order.put("root", JSONArray(roots))
+        for ((group, ids) in listOrderByGroup) {
+            val items = ids.map { "list:$it" }
+            live.addAll(items)
+            if (items.isNotEmpty()) order.put("group:$group", JSONArray(items))
+        }
+        if (live.isEmpty()) return null
+        val moved = sidebarMoves.filter { it in live }.toSet()
+        if (sidebarRevision != null && moved.isNotEmpty()) {
+            for (parent in order.keys().asSequence().toList()) {
+                val items = order.getJSONArray(parent)
+                if ((0 until items.length()).none { items.getString(it) in moved }) order.remove(parent)
+            }
+        }
+        return JSONObject().put("order", order)
+            .put("moved", JSONArray(moved.toList()))
+            .put("token", sidebarToken ?: java.util.UUID.randomUUID().toString()).toString()
+    }
+
+    fun accept(remote: JSONObject, sent: ListGroupPreferences): ListGroupPreferences {
+        if (sidebarToken != sent.sidebarToken || sidebarRevision != sent.sidebarRevision) return this
+        val order = remote.getJSONObject("order")
+        fun items(parent: String): List<SidebarItem> {
+            val arr = order.optJSONArray(parent) ?: return emptyList()
+            return (0 until arr.length()).mapNotNull { SidebarItem.fromKey(arr.getString(it)) }
+        }
+        val roots = items("root")
+        return copy(
+            sidebarRevision = remote.getLong("revision"), sidebarToken = null, sidebarMoves = emptyList(),
+            rootOrder = roots, groupOrder = roots.filterIsInstance<SidebarItem.Group>().map { it.id },
+            listOrderByGroup = order.keys().asSequence().filter { it.startsWith("group:") }
+                .associate { it.removePrefix("group:") to items(it).map { row -> row.id } },
+        )
+    }
+
     fun togglingCollapsed(groupId: String): ListGroupPreferences {
         val normalized = normalizeId(groupId) ?: return this
         return settingCollapsed(normalized, collapsed = !collapsedGroupIds.contains(normalized))
@@ -109,6 +157,9 @@ data class ListGroupPreferences(
 
     fun toJson(): String =
         JSONObject().apply {
+            put("sidebarRevision", sidebarRevision)
+            put("sidebarToken", sidebarToken)
+            put("sidebarMoves", JSONArray(sidebarMoves))
             put("collapsedGroupIds", JSONArray(collapsedGroupIds.sorted()))
             put("groupOrder", JSONArray(groupOrder))
             put("rootOrder", JSONArray(rootOrder.map { it.key }))
@@ -126,6 +177,9 @@ data class ListGroupPreferences(
             )
             val children = obj.optJSONObject("listOrderByGroup")
             return ListGroupPreferences(
+                sidebarRevision = if (obj.has("sidebarRevision")) obj.getLong("sidebarRevision") else null,
+                sidebarToken = obj.opt("sidebarToken") as? String,
+                sidebarMoves = ids(obj.optJSONArray("sidebarMoves")),
                 collapsedGroupIds = ids(obj.optJSONArray("collapsedGroupIds")).toSet(),
                 groupOrder = ids(obj.optJSONArray("groupOrder")),
                 rootOrder = ids(obj.optJSONArray("rootOrder")).mapNotNull(SidebarItem::fromKey),

@@ -10,6 +10,7 @@ import type {
   PresignAttachmentRequest,
   PresignAttachmentResponse,
   QueuedMutation,
+  SidebarSync,
   SyncPageResponse,
   TodoEntitlementsSnapshot,
   TodoExportSnapshot,
@@ -51,7 +52,7 @@ export interface TodoApiClientOptions {
 }
 
 export interface TodoApiClient {
-  sync: (cursor: string, limit?: number, expectedUid?: string, expectedSessionId?: string) => Promise<SyncPageResponse>
+  sync: (cursor: string, limit?: number, expectedUid?: string, expectedSessionId?: string, sidebar?: SidebarSync) => Promise<SyncPageResponse>
   applyMutation: (mutation: QueuedMutation, expectedUid?: string, expectedSessionId?: string) => Promise<MutationSuccessResponse>
   importApply: (mutations: ImportMutationItem[], expectedUid?: string, expectedSessionId?: string) => Promise<ImportResponse>
   exportSnapshot: (expectedUid?: string, expectedSessionId?: string) => Promise<TodoExportSnapshot>
@@ -153,12 +154,23 @@ export function createTodoApiClient(options: TodoApiClientOptions): TodoApiClien
   }
 
   return {
-    async sync(cursor, limit = 100, expectedUid, expectedSessionId) {
+    async sync(cursor, limit = 100, expectedUid, expectedSessionId, sidebar) {
       const query = new URLSearchParams({
         cursor,
         limit: String(limit),
       })
-      const response = await requestWithAuth(`/v1/todos/sync?${query.toString()}`, { method: 'GET' }, expectedUid, expectedSessionId)
+      if (sidebar)
+        query.set('sidebar', String(sidebar.revision))
+      const url = `/v1/todos/sync?${query.toString()}`
+      let response = await requestWithAuth(url, sidebar?.edit
+        ? {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(sidebar.edit),
+          }
+        : { method: 'GET' }, expectedUid, expectedSessionId)
+      if (sidebar?.edit && [404, 405].includes(response.status))
+        response = await requestWithAuth(url, { method: 'GET' }, expectedUid, expectedSessionId)
       if (!response.ok)
         throw await parseError(response)
 

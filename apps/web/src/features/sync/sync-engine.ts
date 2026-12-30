@@ -6,7 +6,9 @@ import type {
   MutationSuccessResponse,
   PartitionMeta,
   QueuedMutation,
+  SidebarSync,
   SyncNotice,
+  SyncPageResponse,
   TodoExportSnapshot,
   TodoListValue,
   TodoRecord,
@@ -67,6 +69,8 @@ export interface SyncMutationOutcome {
 }
 
 export interface SyncPartitionHooks {
+  sidebar?: SidebarSync
+  onSidebar?: (remote: NonNullable<SyncPageResponse['sidebar']>) => void
   onNotice?: (notice: SyncNotice) => void
   onMutationOutcome?: (outcome: SyncMutationOutcome) => void
 }
@@ -375,8 +379,10 @@ export function createSyncEngine(deps: {
     uid: string,
     expectedSessionId?: string,
     skipPendingIds?: Set<string>,
+    hooks?: SyncPartitionHooks,
   ): Promise<{ pulledCount: number, meta: PartitionMeta }> {
     let meta = await storage.getMeta(uid)
+    let sidebar = hooks?.sidebar
     let fetchCursor = meta.cursor
     let safeCursor = meta.cursor
     let hasSkippedPending = false
@@ -384,7 +390,12 @@ export function createSyncEngine(deps: {
 
     while (true) {
       const prevFetchCursor = fetchCursor
-      const page = await apiClient.sync(fetchCursor, 100, uid, expectedSessionId)
+      const page = sidebar
+        ? await apiClient.sync(fetchCursor, 100, uid, expectedSessionId, sidebar)
+        : await apiClient.sync(fetchCursor, 100, uid, expectedSessionId)
+      if (sidebar && page.sidebar)
+        hooks?.onSidebar?.(page.sidebar)
+      sidebar = undefined
       const nowMs = Date.now()
 
       if (storage.applySyncPage) {
@@ -628,7 +639,7 @@ export function createSyncEngine(deps: {
     const run = (async (): Promise<SyncRunResult> => {
       const pendingBefore = await storage.listMutations(uid)
       const pendingIds = new Set(pendingBefore.map(m => m.id))
-      const initialPull = await pullAll(uid, expectedSessionId, pendingIds)
+      const initialPull = await pullAll(uid, expectedSessionId, pendingIds, hooks)
       const flushed = await flushQueue(uid, expectedSessionId, hooks)
 
       let afterPull = initialPull

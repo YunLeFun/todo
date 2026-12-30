@@ -1234,6 +1234,18 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         await ReloadSnapshotAsync(cancellationToken);
     }
 
+    private int _sidebarGeneration;
+
+    private async Task ScheduleSidebarSyncAsync()
+    {
+        if (AuthStatus != AuthSessionStatus.Authenticated) return;
+        var generation = ++_sidebarGeneration;
+        var partition = _repository.PartitionGeneration;
+        await Task.Delay(250);
+        if (generation == _sidebarGeneration && partition == _repository.PartitionGeneration)
+            await SyncNowAsync();
+    }
+
     public async Task<bool> MoveSidebarItemAsync(
         SidebarItem item,
         SidebarTarget target,
@@ -1243,6 +1255,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         if (!await _repository.MoveSidebarItemAsync(item, target, expectedGeneration, cancellationToken))
             return false;
         await ReloadSnapshotAsync(cancellationToken);
+        _ = ScheduleSidebarSyncAsync();
         return true;
     }
 
@@ -1256,12 +1269,14 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         await _repository.MoveListGroupAsync(groupId, delta, cancellationToken);
         await ReloadSnapshotAsync(cancellationToken);
+        _ = ScheduleSidebarSyncAsync();
     }
 
     public async Task ReorderListGroupsAsync(IReadOnlyList<string> orderedIds, CancellationToken cancellationToken = default)
     {
         await _repository.ReorderListGroupsAsync(orderedIds, cancellationToken);
         await ReloadSnapshotAsync(cancellationToken);
+        _ = ScheduleSidebarSyncAsync();
     }
 
     public async Task RenameListGroupAsync(string groupId, string newName, CancellationToken cancellationToken = default)

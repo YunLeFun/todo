@@ -231,6 +231,7 @@ const realtimeClient = createTodoRealtimeClient({
       return null
     }
   },
+  onSidebarChanged: revision => void store.syncSidebarRevision(revision),
   onTodosChanged: () => {
     if (isAuthenticated.value && store.activeUid !== GUEST_PARTITION)
       void store.syncNow()

@@ -80,6 +80,15 @@ export interface CreatePostgresTodoStoreOptions {
 const OPERATION_SQL = {
   patch_receipt: 'select todo_sync.patch_receipt($1::uuid, $2::text, $3::uuid, $4::uuid) as result',
   control_simulation: 'select todo_sync.control_simulation($1::boolean, $2::jsonb) as result',
+  sidebar_pull: `select json_build_object('page',todo_sync.todo_sync_pull($1::bigint,$2::integer),
+    'sidebar',(select json_build_object('revision',sidebar_revision,'payload',case when sidebar_revision <> $3 then sidebar_payload end)
+    from todo_sync.accounts where owner_uid=todo_sync.require_user())) as result`,
+  sidebar_read: `select coalesce((select json_build_object('revision',sidebar_revision,'payload',case when sidebar_revision <> $1 then sidebar_payload end) from todo_sync.accounts where owner_uid=todo_sync.require_user()),'{}'::json) as result`,
+  sidebar_write: `with changed as (
+    insert into todo_sync.accounts(owner_uid,sidebar_revision,sidebar_payload) values(todo_sync.require_user(),1,$2)
+    on conflict(owner_uid) do update set sidebar_revision=accounts.sidebar_revision+1,sidebar_payload=excluded.sidebar_payload
+    where accounts.sidebar_revision=$1 returning 1
+  ) select json_build_object('ok',exists(select from changed)) as result`,
   todo_sync_pull: 'select todo_sync.todo_sync_pull($1::bigint, $2::integer) as result',
   todo_sync_apply: 'select todo_sync.todo_sync_apply($1::uuid, $2::uuid, $3::text, $4::integer, $5::jsonb) as result',
   todo_sync_export: 'select todo_sync.todo_sync_export() as result',
@@ -89,6 +98,9 @@ const OPERATION_SQL = {
 } as const
 
 interface TodoOperations {
+  sidebar_pull: [string, number, number]
+  sidebar_read: [number]
+  sidebar_write: [number, string]
   patch_receipt: [mutation: string, hash: string, list: string | null, membership: string | null]
   control_simulation: [purge: boolean, objects: string | null]
   todo_sync_pull: [cursor: string, limit: number]
@@ -292,11 +304,38 @@ export function createPostgresTodoStore(
       return result as unknown as SimulationStatus & { objects?: SimulationAttachment[] }
     },
     dialect: 'postgres',
-    async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
-      const result = await runForUser(uid, 'todo_sync_pull', [
-        cursor,
-        limit,
-      ])
+    async readSidebar(uid, known) {
+      const row = await runForUser(uid, 'sidebar_read', [known])
+      return {
+        revision: Number(row.revision ?? 0),
+        payload: typeof row.payload === 'string'
+          ? row.payload
+          : null,
+      }
+    },
+    async writeSidebar(uid, revision, payload) {
+      return (await runForUser(uid, 'sidebar_write', [revision, payload])).ok === true
+    },
+    async syncPage(uid, cursor, limit, sidebar): Promise<SyncPage> {
+      let result: Record<string, unknown>
+      if (sidebar) {
+        const both = await runForUser(uid, 'sidebar_pull', [cursor, limit, sidebar.known])
+        const row = both.sidebar
+        sidebar.row = isPlainRecord(row)
+          ? {
+              revision: Number(row.revision),
+              payload: typeof row.payload === 'string'
+                ? row.payload
+                : null,
+            }
+          : null
+        result = isPlainRecord(both.page)
+          ? both.page
+          : {}
+      }
+      else {
+        result = await runForUser(uid, 'todo_sync_pull', [cursor, limit])
+      }
       if (
         !Array.isArray(result.records)
         || !result.records.every(isValidTodoRecord)

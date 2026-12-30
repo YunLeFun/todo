@@ -11,6 +11,7 @@ import type {
 import type { TodoUsageSummary } from '../entitlements/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type { SharedListStore } from '../shared/types.js'
+import type { SidebarRow } from '../todo/sidebar.js'
 import type {
   AuthSessionRecord,
   AuthStore,
@@ -50,6 +51,7 @@ import type {
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { SharedStorageNotReadyError } from '../shared/types.js'
+import { readSql, writeSql } from '../todo/sidebar.js'
 import {
   ExportSnapshotConflictError,
   MICROSOFT_COMPLETION_LEASE_PREFIX,
@@ -125,13 +127,19 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
   return {
     ...createD1SharedStore(db, withD1Guard),
     dialect: 'd1',
-    async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
+    async readSidebar(uid, known) {
+      return withD1Guard(() => db.prepare(readSql).bind(known, uid).first<SidebarRow>())
+    },
+    async writeSidebar(uid, revision, payload) {
+      return withD1Guard(async () => (await db.prepare(writeSql).bind(uid, payload, revision).run()).meta?.changes === 1)
+    },
+    async syncPage(uid, cursor, limit, sidebar): Promise<SyncPage> {
       return withD1Guard(async () => {
         const cursorBigInt = BigInt(cursor)
         const cursorParam = cursorBigInt <= BigInt(Number.MAX_SAFE_INTEGER)
           ? Number(cursorBigInt)
           : cursorBigInt.toString()
-        const { results } = await db
+        const query = db
           .prepare(
             `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, last_activity_at, deleted_at, change_seq, attempt_id
              FROM todo_records
@@ -140,7 +148,18 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
              LIMIT ?`,
           )
           .bind(uid, cursorParam, limit + 1)
-          .all<RawTodoRecordRow>()
+        let results: RawTodoRecordRow[]
+        if (sidebar) {
+          const [records, order] = await db.batch<RawTodoRecordRow | SidebarRow>([
+            query,
+            db.prepare(readSql).bind(sidebar.known, uid),
+          ])
+          results = (records.results ?? []) as RawTodoRecordRow[]
+          sidebar.row = (order.results?.[0] as SidebarRow | undefined) ?? null
+        }
+        else {
+          results = (await query.all<RawTodoRecordRow>()).results
+        }
 
         const hasMore = results.length > limit
         const pageRows = hasMore

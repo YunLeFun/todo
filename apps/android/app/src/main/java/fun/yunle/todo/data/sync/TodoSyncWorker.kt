@@ -33,7 +33,7 @@ class TodoSyncWorker(
         }
 
         val error = syncResult.exceptionOrNull()
-        val hasPending = app.repository.snapshot.value.pendingMutationCount > 0
+        val hasPending = app.repository.snapshot.value.hasPendingSync
         if (!hasPending) {
             return Result.success()
         }
@@ -56,13 +56,14 @@ class TodoSyncWorker(
 object TodoSyncScheduler {
     private const val UNIQUE_WORK_NAME = "yunle_todo_cloud_sync"
 
-    fun enqueue(context: Context, replaceExisting: Boolean = false) {
+    fun enqueue(context: Context, replaceExisting: Boolean = false, delaySeconds: Long = 0) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
 
         val request = OneTimeWorkRequestBuilder<TodoSyncWorker>()
             .setConstraints(constraints)
+            .setInitialDelay(delaySeconds, TimeUnit.SECONDS)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
             .build()
 

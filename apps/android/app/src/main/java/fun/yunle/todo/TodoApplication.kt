@@ -92,6 +92,10 @@ class TodoApplication : Application() {
                     TodoWidgetUpdater.updateAll(this@TodoApplication)
                 }
             },
+            onSidebarSyncRequested = {
+                TodoSyncScheduler.enqueue(this@TodoApplication, replaceExisting = false, delaySeconds = 15)
+                triggerBackgroundSync(debounceMs = 400L, sidebarOnly = true)
+            },
             onSyncRequested = {
                 TodoSyncScheduler.enqueue(this@TodoApplication, replaceExisting = false)
                 triggerBackgroundSync(debounceMs = 400L)
@@ -175,14 +179,23 @@ class TodoApplication : Application() {
         )
     }
 
-    fun triggerBackgroundSync(debounceMs: Long = 0L) {
+    fun triggerBackgroundSync(debounceMs: Long = 0L, sidebarOnly: Boolean = false) {
         if (authManager.snapshot.value.status != AuthStatus.AUTHENTICATED) return
         debouncedSyncJob?.cancel()
         debouncedSyncJob = appScope.launch {
             if (debounceMs > 0L) {
                 delay(debounceMs)
             }
-            syncOrSchedule()
+            if (sidebarOnly && repository.snapshot.value.pendingMutationCount == 0) {
+                if (repository.snapshot.value.hasPendingSync) {
+                    val result = repository.syncNow()
+                    if (result.isSuccess && !repository.snapshot.value.hasPendingSync) {
+                        TodoSyncScheduler.cancel(this@TodoApplication)
+                    }
+                }
+            } else {
+                syncOrSchedule()
+            }
         }
     }
 
@@ -207,10 +220,10 @@ class TodoApplication : Application() {
             result.isFailure &&
             error !is ReauthRequiredException &&
             error !is SessionSwitchedException &&
-            repository.snapshot.value.pendingMutationCount > 0
+            repository.snapshot.value.hasPendingSync
         ) {
             TodoSyncScheduler.enqueue(this, replaceExisting = true)
-        } else if (result.isSuccess && repository.snapshot.value.pendingMutationCount == 0) {
+        } else if (result.isSuccess && !repository.snapshot.value.hasPendingSync) {
             TodoSyncScheduler.cancel(this)
         }
     }
