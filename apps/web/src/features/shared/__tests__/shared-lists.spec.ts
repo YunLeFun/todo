@@ -402,20 +402,38 @@ describe('useSharedListsStore', () => {
     expect(toggled?.value?.title).toBe('Renamed by peer')
     expect(toggled?.value?.status).toBe('completed')
     expect(play).toHaveBeenCalledTimes(1)
+    // A completed parent can still have open steps. Only a new check should chime.
+    for (const [index, isChecked] of [false, true, true, false].entries()) {
+      const value = {
+        title: 'Renamed by peer',
+        status: 'completed' as const,
+        checklistItems: [
+          { id: 'step', displayName: '步骤', isChecked },
+        ],
+      }
+      mutateTask.mockResolvedValueOnce({
+        task: { ...task, value, version: 5 + index },
+        listRevision: String(10 + index),
+      })
+      await sharedStore.mutateTask(listId, { taskId, expectedVersion: 4 + index, value })
+      expect(play).toHaveBeenCalledTimes(index === 0
+        ? 1
+        : 2)
+    }
     play.mockRestore()
 
     // 409 version_conflict on deleted task sets isDeletedOnServer=true and disables overwrite
     mutateTask.mockRejectedValueOnce(new SharedApiError(409, 'version_conflict', 'conflict', {
       task: {
         ...task,
-        version: 5,
+        version: 9,
         value: null,
         deletedAt: '2026-12-14T00:10:00Z',
       },
     }))
     await sharedStore.mutateTask(listId, {
       taskId,
-      expectedVersion: 4,
+      expectedVersion: 8,
       value: { title: 'Drawer edit', status: 'inProgress' },
     })
     expect(sharedStore.conflictState?.isDeletedOnServer).toBe(true)

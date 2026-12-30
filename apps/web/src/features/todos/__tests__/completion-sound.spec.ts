@@ -31,6 +31,19 @@ async function setup() {
   }
 }
 
+it('only chimes for a successfully checked step while sound is enabled', async () => {
+  const { play, store, id } = await setup()
+  await store.addChecklistItem(id, '步骤')
+  expect(await store.toggleChecklistItem(id, 9)).toBe(false)
+  expect(play).not.toHaveBeenCalled()
+  await store.toggleChecklistItem(id, 0)
+  expect(play).toHaveBeenCalledTimes(1)
+  await store.toggleChecklistItem(id, 0)
+  completionSoundEnabled.value = false
+  await store.toggleChecklistItem(id, 0)
+  expect(play).toHaveBeenCalledTimes(1)
+})
+
 it('chimes once after a committed completion, never for repeats, undo, reopen or disabled sound', async () => {
   const { play, store, id } = await setup()
   expect(completionSoundEnabled.value).toBe(true)

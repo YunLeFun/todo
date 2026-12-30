@@ -295,6 +295,7 @@ final class TodoAppContainer {
 
         _ = TodoFeedbackPreferences.soundDefaults
         repository.onTaskCompleted = { TodoFeedbackEngine.shared.playTaskCompleted() }
+        repository.onStepCompleted = { TodoFeedbackEngine.shared.playSubtaskCompleted() }
         sharedListsStore.onTaskCompleted = { TodoFeedbackEngine.shared.playTaskCompleted() }
         syncHandler = { [weak self] in
             self?.scheduleSync(debounced: true)
@@ -406,6 +407,7 @@ final class TodoAppContainer {
         )
         _ = TodoFeedbackPreferences.soundDefaults
         repository.onTaskCompleted = { TodoFeedbackEngine.shared.playTaskCompleted() }
+        repository.onStepCompleted = { TodoFeedbackEngine.shared.playSubtaskCompleted() }
         lastAppliedAuthKey = nil
         applyAuthSnapshotToRepository(authSnapshot)
     }

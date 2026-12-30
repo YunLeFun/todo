@@ -1415,18 +1415,11 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         if (SelectedTask is null)
             return;
 
-        var nextItems = SelectedChecklistItems
-            .Select(item => string.Equals(item.Id, stepId, StringComparison.OrdinalIgnoreCase)
-                ? item with { IsChecked = !item.IsChecked }
-                : item)
-            .ToList();
-
-        await _repository.UpdateTaskDetailsAsync(
-            SelectedTask.Id,
-            checklistItems: nextItems,
-            today: _todayProvider(),
-            cancellationToken: cancellationToken);
+        var generation = _repository.PartitionGeneration;
+        var newlyChecked = await _repository.ToggleChecklistStepAsync(SelectedTask.Id, stepId, cancellationToken);
         await ReloadSnapshotAsync(cancellationToken);
+        if (newlyChecked && generation == _repository.PartitionGeneration)
+            _playCompletionSound?.Invoke();
     }
 
     public async Task RemoveChecklistStepAsync(string stepId, CancellationToken cancellationToken = default)

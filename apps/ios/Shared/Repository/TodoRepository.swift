@@ -95,6 +95,7 @@ final class TodoRepository {
     private let activeUidDefaults: UserDefaults
     private let groupPreferencesStore: ListGroupPreferencesStore
     @ObservationIgnored var onTaskCompleted: () -> Void = {}
+    @ObservationIgnored var onStepCompleted: () -> Void = {}
     private let onDataChanged: () -> Void
     private let onSyncRequested: () -> Void
     private let onReauthRequired: (_ message: String?, _ uid: String, _ sessionId: String?) -> Void
@@ -693,6 +694,7 @@ final class TodoRepository {
 
         do {
             var rejectedBySize = false
+            var checkedStep = false
             let result = try syncEngine.mutateTaskAndSpawnRecurrenceIfNeeded(
                 uid: activeUid,
                 taskId: taskId,
@@ -711,6 +713,18 @@ final class TodoRepository {
                     resolvedChecklistPatch = .set(merged)
                 } else {
                     resolvedChecklistPatch = checklistItems
+                }
+                if case .set(let next) = resolvedChecklistPatch {
+                    // Count by identity so reordering duplicate legacy steps stays silent.
+                    func key(_ item: TodoChecklistItem) -> String {
+                        item.id.map { "id:" + $0 } ?? "name:" + item.displayName
+                    }
+                    let previous = currentParsed.checklistItems
+                    let open = Set(previous.filter { !$0.isChecked }.map(key))
+                    let checked = Dictionary(grouping: previous.filter(\.isChecked), by: key)
+                    checkedStep = Dictionary(grouping: next.filter(\.isChecked), by: key).contains { id, items in
+                        open.contains(id) && items.count > (checked[id]?.count ?? 0)
+                    }
                 }
 
                 let nextJson = TodoJson.updateTaskJson(
@@ -748,6 +762,7 @@ final class TodoRepository {
             snapshot = buildSnapshot(uid: activeUid)
             notifyMutated()
             if result.newlyCompleted { onTaskCompleted() }
+            else if checkedStep { onStepCompleted() }
             return toTaskItem(result.updatedParent)
         } catch {
             lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription

@@ -262,10 +262,9 @@ class SharedListsTest {
         assertTrue(SharedCopyProjection.measurePgJsonbTextBytes(SharedListJson.encodeTaskValue(p2)) <= SharedCopyProjection.MAX_PAYLOAD_BYTES)
     }
 
-    @Test
-    fun repositorySeparatesETagAndPreventsReplayResurrection() = runTest {
+    private suspend fun loadedSharedList(onCompleted: () -> Unit = {}): Triple<FakeSharedListApiClient, SharedListsRepository, SharedTaskRecord> {
         val client = FakeSharedListApiClient()
-        val repo = SharedListsRepository(client)
+        val repo = SharedListsRepository(client, onCompleted)
         repo.setSession(uid = "uid-1", sessionId = "sess-1", displayName = "Alice")
 
         val summary = SharedListSummary(
@@ -317,6 +316,27 @@ class SharedListsTest {
         repo.refreshSnapshot("list-1")
         assertEquals("10", repo.state.value.snapshotsByListId["list-1"]?.list?.listRevision)
 
+        return Triple(client, repo, task1)
+    }
+
+    @Test
+    fun sharedStepChimesOnlyOnConfirmedCheck() = runTest {
+        var plays = 0
+        val (client, repo, task) = loadedSharedList { plays++ }
+        client.mutateHandler = { _, _, _, _, version, value ->
+            SharedMutationOutcome(task = task.copy(version = version + 1, value = value), listRevision = (10 + version).toString())
+        }
+        listOf(false, true, true, false).forEachIndexed { index, checked ->
+            val step = SharedChecklistItem("step", "步骤", checked)
+            val value = SharedTaskValue(title = "旧任务", status = "notStarted", checklistItems = listOf(step))
+            repo.mutateTask(listId = "list-1", taskId = task.id, expectedVersion = index + 1, value = value)
+            assertEquals(if (index == 0) 0 else 1, plays)
+        }
+    }
+
+    @Test
+    fun repositorySeparatesETagAndPreventsReplayResurrection() = runTest {
+        val (client, repo, task1) = loadedSharedList()
         val deletedTask = task1.copy(version = 2, value = null, deletedAt = "2026-12-14T00:01:00Z")
         client.mutateHandler = { _, _, _, _, _, value ->
             if (value == null) {

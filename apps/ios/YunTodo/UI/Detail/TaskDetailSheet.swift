@@ -1074,9 +1074,7 @@ struct TaskDetailSheet: View {
             pendingChecklistChanges.removeAll()
             checklistFullArrayDirty = false
         }
-        if targetChecked {
-            TodoFeedbackEngine.shared.playSubtaskCompleted()
-        } else {
+        if !targetChecked {
             TodoFeedbackEngine.shared.playSubtaskUncompleted()
         }
     }

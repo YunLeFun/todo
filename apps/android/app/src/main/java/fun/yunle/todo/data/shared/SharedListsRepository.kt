@@ -434,12 +434,16 @@ class SharedListsRepository(
                 ?: throw SharedApiException(409, "membership_changed", "清单状态尚未就绪，请稍后重试")
         }
 
-        val (startEpoch, initiatedCompletion) = synchronized(lock) {
+        val (startEpoch, initiatedCompletion, checkedSteps) = synchronized(lock) {
             val epoch = listEpochByListId[listId] ?: 0
             val snap = _state.value.snapshotsByListId[listId]
-            val completing = value?.isCompleted == true &&
-                snap?.tasks?.any { it.id == taskId && it.version == expectedVersion && it.deletedAt == null && it.value?.isCompleted == false } == true
-            epoch to completing
+            val previous = snap?.tasks?.firstOrNull {
+                it.id == taskId && it.version == expectedVersion && it.deletedAt == null
+            }?.value
+            val completing = value?.isCompleted == true && previous?.isCompleted == false
+            val unchecked = previous?.checklistItems.orEmpty().filterNot { it.isChecked }.map { it.id }.toSet()
+            val checked = value?.checklistItems.orEmpty().filter { it.isChecked }.map { it.id }.intersect(unchecked)
+            Triple(epoch, completing, checked)
         }
 
         return try {
@@ -459,6 +463,7 @@ class SharedListsRepository(
                     taskId = taskId,
                     outcome = outcome,
                     initiatedCompletion = initiatedCompletion,
+                    checkedSteps = checkedSteps,
                     uid = uid,
                     sessionId = sessionId,
                     startEpoch = startEpoch,
@@ -800,6 +805,7 @@ class SharedListsRepository(
         taskId: String,
         outcome: SharedMutationOutcome,
         initiatedCompletion: Boolean,
+        checkedSteps: Set<String> = emptySet(),
         uid: String,
         sessionId: String?,
         startEpoch: Int,
@@ -816,7 +822,9 @@ class SharedListsRepository(
 
         fun notifyIfCompleted() {
             val completedTask = outcome.task ?: return
-            if (initiatedCompletion && completedTask.deletedAt == null && completedTask.value?.isCompleted == true) {
+            val saved = completedTask.value ?: return
+            val stepCompleted = saved.checklistItems.orEmpty().any { it.isChecked && it.id in checkedSteps }
+            if (completedTask.deletedAt == null && ((initiatedCompletion && saved.isCompleted) || stepCompleted)) {
                 val completionKey = "$uid|${sessionId ?: ""}|$listId|$taskId|${completedTask.version}"
                 if (playedCompletionKeys.add(completionKey)) {
                     onTaskCompleted()

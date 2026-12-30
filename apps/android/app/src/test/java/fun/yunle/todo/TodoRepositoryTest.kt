@@ -76,6 +76,31 @@ class TodoRepositoryTest {
     }
 
     @Test
+    fun stepChimeRequiresSuccessfulCheckAndEnabledSound() {
+        var plays = 0
+        val sound = CompletionSound(RuntimeEnvironment.getApplication()) { plays++ }
+        val repo = createRepository(onCompleted = sound::onCompleted)
+        val id = repo.createTask(title = "提示音")!!.id
+        val step = repo.addChecklistItem(id, "步骤")!!.value.checklistItems.single()
+        repo.toggleChecklistItem(id, 1)
+        assertEquals(0, plays)
+        repo.toggleChecklistItem(id, 0)
+        assertEquals(1, plays)
+        repo.toggleChecklistItem(id, 0)
+        sound.enabled = false
+        repo.toggleChecklistItem(id, 0)
+        sound.enabled = true
+        assertEquals(1, plays)
+        repo.toggleChecklistItem(id, 0)
+        val check = `fun`.yunle.todo.data.model.TodoChecklistChange.SetChecked(step.id!!, true)
+        repeat(2) { repo.updateTask(id, checklistChanges = listOf(check)) }
+        assertEquals(2, plays)
+        repo.toggleChecklistItem(id, 0)
+        repo.updateTask(id, checklistItems = OptionalPatch.Set(listOf(step.copy(isChecked = true))))
+        assertEquals(3, plays)
+    }
+
+    @Test
     fun chimeOnlyAfterLocalCompletion() {
         val context: android.app.Application = RuntimeEnvironment.getApplication()
         var plays = 0

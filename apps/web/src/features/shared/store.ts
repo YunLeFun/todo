@@ -951,9 +951,11 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     }
 
     const startEpoch = getListEpoch(listId)
-    const initiatedCompletion = input.value?.status === 'completed'
-      && snap?.tasks.some(item => item.id === input.taskId && item.version === input.expectedVersion && !item.deletedAt && item.value?.status !== 'completed') === true
-    if (initiatedCompletion)
+    const previous = snap?.tasks.find(item => item.id === input.taskId && item.version === input.expectedVersion && !item.deletedAt)?.value
+    const initiatedCompletion = previous && previous.status !== 'completed' && input.value?.status === 'completed'
+    const unchecked = new Set(previous?.checklistItems?.filter(step => !step.isChecked).map(step => step.id))
+    const checkedSteps = new Set(input.value?.checklistItems?.filter(step => step.isChecked && unchecked.has(step.id)).map(step => step.id))
+    if (initiatedCompletion || checkedSteps.size)
       unlockCompletionSound()
     const mutationId = input.mutationId ?? crypto.randomUUID()
     try {
@@ -993,11 +995,11 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       }
 
       if (
-        initiatedCompletion
-        && applied
+        applied
         && getListEpoch(listId) === startEpoch
         && result.task.deletedAt === null
-        && result.task.value?.status === 'completed'
+        && ((initiatedCompletion && result.task.value?.status === 'completed')
+          || result.task.value?.checklistItems?.some(step => step.isChecked && checkedSteps.has(step.id)))
       ) {
         const completionKey = `${listId}:${input.taskId}:${result.task.version}`
         if (!playedCompletionKeys.has(completionKey)) {

@@ -8272,10 +8272,10 @@ public sealed partial class MainWindow : Window
 
         var seq = _sharedCacheOrder.NextSequence();
         var originStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
-        var completing = value?.IsCompleted == true
-            && IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
+        var previous = IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
             && _activeSharedSnapshot?.List.MembershipInstanceId == membershipInstanceId
-            && _activeSharedSnapshot.Tasks.Any(t => t.Id == taskId && t.Version == expectedVersion && t.Value?.IsCompleted == false);
+            ? _activeSharedSnapshot.Tasks.FirstOrDefault(t => t.Id == taskId && t.Version == expectedVersion && t.DeletedAt is null)?.Value
+            : null;
         try
         {
             var outcome = await _app.SharedApiClient.MutateTaskAsync(
@@ -8288,7 +8288,8 @@ public sealed partial class MainWindow : Window
                 subject);
             if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
                 await LoadSharedSnapshotAsync(listId, forceRefresh: true);
-            if (completing && outcome.Task is { IsCompleted: true, DeletedAt: null }
+            if (outcome.Task is { DeletedAt: null }
+                && SharedChecklistHelper.HasConfirmedCompletion(previous, value, outcome.Task.Value)
                 && IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
                 && _activeSharedSnapshot?.List.MembershipInstanceId == membershipInstanceId)
             {
@@ -8303,14 +8304,14 @@ public sealed partial class MainWindow : Window
                         isSuperseded = current is null
                             || current.DeletedAt is not null
                             || current.Version > outcome.Task.Version
-                            || !current.IsCompleted;
+                            || !SharedChecklistHelper.HasConfirmedCompletion(previous, value, current.Value);
                     }
                 }
                 else if (current is not null)
                 {
                     isSuperseded = current.DeletedAt is not null
                         || current.Version > outcome.Task.Version
-                        || !current.IsCompleted;
+                        || !SharedChecklistHelper.HasConfirmedCompletion(previous, value, current.Value);
                 }
                 if (!isSuperseded)
                     CompletionSound.Play();

@@ -419,12 +419,13 @@ struct MacTodoInspectorView: View {
                         }
 
                         Button {
-                            if !item.isChecked {
+                            guard let updated = repo.toggleChecklistItem(taskId: task.id, itemIndex: index),
+                                  updated.value.checklistItems.indices.contains(index) else { return }
+                            if updated.value.checklistItems[index].isChecked {
                                 TodoFeedbackEngine.shared.playSubtaskCompleted()
                             } else {
                                 TodoFeedbackEngine.shared.playSubtaskUncompleted()
                             }
-                            _ = repo.toggleChecklistItem(taskId: task.id, itemIndex: index)
                         } label: {
                             Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(item.isChecked ? TodoColors.todayGreen : .secondary)

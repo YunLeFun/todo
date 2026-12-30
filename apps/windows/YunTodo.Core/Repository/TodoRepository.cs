@@ -1054,6 +1054,33 @@ public sealed class TodoRepository : IAsyncDisposable
             cancellationToken: cancellationToken), cancellationToken);
     }
 
+    public Task<bool> ToggleChecklistStepAsync(string taskId, string stepId, CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp();
+        return Task.Run(async () =>
+        {
+            var newlyChecked = false;
+            await store.MutateRecordAndEnqueueAsync(
+                taskId, TodoRecordKind.Task, localOnly, createdAtMs, nowIso,
+                existing =>
+                {
+                    var current = existing is { DeletedAt: null } ? TodoJson.ParseTaskValue(existing.ValueJson) : null;
+                    if (current?.ChecklistItems is not { } steps)
+                        return null;
+                    var next = steps.ToList();
+                    var index = next.FindIndex(step => string.Equals(step.Id, stepId, StringComparison.OrdinalIgnoreCase));
+                    if (index < 0)
+                        return null;
+                    newlyChecked = !next[index].IsChecked;
+                    next[index] = next[index] with { IsChecked = newlyChecked };
+                    return new MutationDraft(TodoJson.SerializeTaskValue(current with { ChecklistItems = next }));
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            return newlyChecked;
+        }, cancellationToken);
+    }
+
     public Task<bool> MoveChecklistStepAsync(
         string taskId,
         int fromIndex,

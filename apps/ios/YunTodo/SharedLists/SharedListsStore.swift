@@ -546,10 +546,12 @@ final class SharedListsStore {
         sessionId: String?
     ) async throws -> SharedMutationOutcome {
         let startEpoch = listEpochByListId[listId, default: 0]
-        let initiatedCompletion = value?.isCompleted == true
-            && (snapshotsByListId[listId]?.tasks.contains(where: {
-                $0.id == taskId && $0.version == expectedVersion && $0.deletedAt == nil && $0.value?.isCompleted == false
-            }) ?? false)
+        let previous = snapshotsByListId[listId]?.tasks.first {
+            $0.id == taskId && $0.version == expectedVersion && $0.deletedAt == nil
+        }?.value
+        let initiatedCompletion = value?.isCompleted == true && previous?.isCompleted == false
+        let unchecked = Set((previous?.checklistItems ?? []).filter { !$0.isChecked }.map(\.id))
+        let checkedSteps = Set((value?.checklistItems ?? []).filter { $0.isChecked }.map(\.id)).intersection(unchecked)
 
         do {
             let outcome = try await apiClient.mutateTask(
@@ -567,6 +569,7 @@ final class SharedListsStore {
                 taskId: taskId,
                 outcome: outcome,
                 initiatedCompletion: initiatedCompletion,
+                checkedSteps: checkedSteps,
                 uid: uid,
                 sessionId: sessionId,
                 startEpoch: startEpoch,
@@ -879,6 +882,7 @@ final class SharedListsStore {
         taskId: String,
         outcome: SharedMutationOutcome,
         initiatedCompletion: Bool,
+        checkedSteps: Set<String> = [],
         uid: String,
         sessionId: String?,
         startEpoch: Int,
@@ -891,10 +895,9 @@ final class SharedListsStore {
         else { return }
 
         let playIfCompleted = {
-            guard initiatedCompletion,
-                  let task = outcome.task,
-                  task.deletedAt == nil,
-                  task.value?.isCompleted == true
+            guard let task = outcome.task, task.deletedAt == nil, let saved = task.value,
+                  (initiatedCompletion && saved.isCompleted)
+                    || saved.checklistItems?.contains(where: { $0.isChecked && checkedSteps.contains($0.id) }) == true
             else { return }
             let completionKey = "\(uid)|\(sessionId ?? "")|\(listId)|\(taskId)|\(task.version)"
             if !self.playedCompletionKeys.contains(completionKey) {

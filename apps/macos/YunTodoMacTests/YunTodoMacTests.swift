@@ -101,6 +101,21 @@ nonisolated final class YunTodoMacTests: XCTestCase {
     }
 
     @MainActor
+    func testStepChimeRespectsSoundSettingAndUncheck() throws {
+        let suite = "fun.yunle.todo.step.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var plays = 0
+        let feedback = TodoFeedbackEngine(defaults: defaults) { plays += 1 }
+        feedback.playSubtaskCompleted()
+        XCTAssertEqual(plays, 1)
+        feedback.playSubtaskUncompleted()
+        defaults.set(false, forKey: TodoFeedbackPreferences.soundEnabledKey)
+        feedback.playSubtaskCompleted()
+        XCTAssertEqual(plays, 1)
+    }
+
+    @MainActor
     func testChimeOnlyForSuccessfulLocalCompletion() throws {
         let suite = "fun.yunle.todo.mac.tests.\(UUID().uuidString.lowercased())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

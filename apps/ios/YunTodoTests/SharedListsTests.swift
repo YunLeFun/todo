@@ -366,6 +366,23 @@ nonisolated final class SharedListsTests: XCTestCase {
     }
 
     @MainActor
+    func testSharedStepChimeOnlyOnConfirmedCheck() async throws {
+        let (client, store, task) = await loadedSharedList()
+        var plays = 0
+        store.onTaskCompleted = { plays += 1 }
+        var saved = task
+        for (index, checked) in [false, true, true, false].enumerated() {
+            saved.value?.checklistItems = [.init(id: "step", displayName: "步骤", isChecked: checked)]
+            saved.version += 1
+            client.mutateHandler = { [saved] _, _, _, _, _, _ in
+                SharedMutationOutcome(task: saved, listRevision: String(11 + index))
+            }
+            _ = try await store.mutateTask(listId: "list-1", taskId: task.id, expectedVersion: saved.version - 1, value: saved.value)
+            XCTAssertEqual(plays, index == 0 ? 0 : 1)
+        }
+    }
+
+    @MainActor
     func testSharedChimeWaitsForSuccessfulMutationAndIgnoresReplays() async throws {
         let (client, store, task) = await loadedSharedList()
         var plays = 0

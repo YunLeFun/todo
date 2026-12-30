@@ -2264,12 +2264,15 @@ export const useTodoStore = defineStore('todo', () => {
   }
 
   async function toggleChecklistItem(taskId: string, selector: ChecklistItemSelector): Promise<boolean> {
-    const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+    unlockCompletionSound()
+    const sessionId = getAuth().sessionId
+    const result = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
       const current = getTaskById(taskId)
       const list = current?.value.checklistItems
       if (!current || !list)
         return false
-      return await commitMutation(
+      let checked = false
+      const committed = await commitMutation(
         current.id,
         'task',
         current.version,
@@ -2283,6 +2286,7 @@ export const useTodoStore = defineStore('todo', () => {
           const index = resolveChecklistIndex(persistedList, selector)
           if (index === -1)
             return undefined
+          checked = !persistedList[index]!.isChecked
           const items = persistedList.map((item, idx) =>
             idx === index
               ? { ...item, isChecked: !item.isChecked }
@@ -2291,8 +2295,11 @@ export const useTodoStore = defineStore('todo', () => {
           return buildUpdatedTaskValue(task, { checklistItems: items })
         }),
       )
+      if (committed && checked && partitionEpoch === targetEpoch)
+        playForCurrentSession(targetUid, sessionId)
+      return committed
     })
-    return Boolean(committed)
+    return Boolean(result)
   }
 
   async function removeChecklistItem(taskId: string, selector: ChecklistItemSelector): Promise<boolean> {

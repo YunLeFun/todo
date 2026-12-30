@@ -974,13 +974,15 @@ class TodoRepository(
             ) { persisted ->
                 val rawJson = persisted?.valueJson ?: return@completeTaskWithRecurrence MutationDraft.Abort
                 if (persisted.deletedAt != null) return@completeTaskWithRecurrence MutationDraft.Abort
-                newlyCompleted = completed == true && !TodoJson.parseTaskValue(rawJson).isCompleted
+                val currentParsed = TodoJson.parseTaskValue(rawJson)
                 val resolvedChecklistPatch = if (checklistChanges.isNotEmpty()) {
-                    val currentParsed = TodoJson.parseTaskValue(rawJson)
                     OptionalPatch.Set(applyChecklistChanges(checklistChanges, currentParsed.checklistItems))
                 } else {
                     checklistItems
                 }
+                newlyCompleted = (completed == true && !currentParsed.isCompleted) ||
+                    (resolvedChecklistPatch is OptionalPatch.Set &&
+                        hasNewlyCheckedStep(currentParsed.checklistItems, resolvedChecklistPatch.value))
                 val nextJson = TodoJson.updateTaskJson(
                     existingRawJson = rawJson,
                     title = title,
@@ -1133,12 +1135,23 @@ class TodoRepository(
             mutable
         }
 
+    private fun hasNewlyCheckedStep(before: List<TodoChecklistItem>, after: List<TodoChecklistItem>): Boolean {
+        // Legacy steps can share a name or lack IDs. Reordering them must stay silent.
+        fun TodoChecklistItem.key() = id to if (id == null) displayName else ""
+        val unchecked = before.filterNot { it.isChecked }.map { it.key() }.toSet()
+        val checkedCounts = before.filter { it.isChecked }.groupingBy { it.key() }.eachCount()
+        return after.filter { it.isChecked }.groupingBy { it.key() }.eachCount().any { (key, count) ->
+            key in unchecked && count > (checkedCounts[key] ?: 0)
+        }
+    }
+
     private fun mutateTaskChecklist(
         taskId: String,
         transform: (List<TodoChecklistItem>) -> List<TodoChecklistItem>?,
     ): TodoTaskItem? {
         val record = synchronized(lock) {
             val uid = activeUid
+            var newlyChecked = false
             val updated = syncEngine.enqueuePatch(
                 uid = uid,
                 id = taskId,
@@ -1149,6 +1162,7 @@ class TodoRepository(
                 if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
                 val parsed = TodoJson.parseTaskValue(rawJson)
                 val nextItems = transform(parsed.checklistItems) ?: return@enqueuePatch MutationDraft.Abort
+                newlyChecked = hasNewlyCheckedStep(parsed.checklistItems, nextItems)
                 val nextJson = TodoJson.updateTaskJson(
                     existingRawJson = rawJson,
                     checklistItems = OptionalPatch.Set(nextItems),
@@ -1159,6 +1173,7 @@ class TodoRepository(
                 MutationDraft.Apply(nextJson)
             } ?: return null
             _snapshot.value = buildSnapshot(uid)
+            if (newlyChecked) onTaskCompleted()
             updated
         }
         notifyMutated()

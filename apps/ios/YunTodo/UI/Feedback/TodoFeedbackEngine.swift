@@ -18,13 +18,13 @@ nonisolated enum CompletionChimeSynthesizer {
         var floatSamples = [Double](repeating: 0, count: totalSamples)
 
         let note1Start = 0.0
-        let note1Attack = 0.004
-        let note1Decay = 0.045
+        let note1Attack = 0.0015
+        let note1Decay = 0.029
         let note1End = 0.15
 
-        let note2Start = 0.052
-        let note2Attack = 0.004
-        let note2Decay = 0.095
+        let note2Start = 0.074
+        let note2Attack = 0.0015
+        let note2Decay = 0.076
 
         let twoPi = 2.0 * Double.pi
         var peak = 0.0
@@ -42,9 +42,9 @@ nonisolated enum CompletionChimeSynthesizer {
                 let decayEnv = exp(-localT / note1Decay)
                 let env = attackEnv * decayEnv
                 let wave = sin(twoPi * 1318.51 * localT)
-                    + 0.18 * sin(twoPi * 2637.02 * localT)
+                    + 0.28 * sin(twoPi * 2637.02 * localT)
                     + 0.05 * sin(twoPi * 3955.53 * localT)
-                value += 0.42 * env * wave
+                value += 0.49 * env * wave
             }
 
             // Note 2: B6 (1975.53 Hz) with gentle 2nd harmonic
@@ -56,7 +56,7 @@ nonisolated enum CompletionChimeSynthesizer {
                 let decayEnv = exp(-localT / note2Decay)
                 let env = attackEnv * decayEnv
                 let wave = sin(twoPi * 1975.53 * localT)
-                    + 0.14 * sin(twoPi * 3951.07 * localT)
+                    + 0.24 * sin(twoPi * 3951.07 * localT)
                 value += 0.58 * env * wave
             }
 
@@ -303,6 +303,7 @@ final class TodoFeedbackEngine {
     }
 
     func playSubtaskCompleted() {
+        playCompletionSound()
         guard TodoFeedbackPreferences.isHapticsEnabled() else { return }
         #if os(iOS)
         mediumImpactGenerator.impactOccurred(intensity: 0.65)

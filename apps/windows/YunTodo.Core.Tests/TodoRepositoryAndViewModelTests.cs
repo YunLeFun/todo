@@ -29,6 +29,39 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
     }
 
     [Fact]
+    public void SharedStepRequiresMatchingRequestAndResponse()
+    {
+        var step = new TodoChecklistItem { Id = "step", DisplayName = "步骤" };
+        var before = new SharedTaskValue { Title = "待办", ChecklistItems = [step] };
+        var after = before with { ChecklistItems = [step with { IsChecked = true }] };
+        Assert.True(SharedChecklistHelper.HasConfirmedCompletion(before, after, after));
+        Assert.False(SharedChecklistHelper.HasConfirmedCompletion(before, after, before));
+        Assert.False(SharedChecklistHelper.HasConfirmedCompletion(before, before, after));
+        Assert.False(SharedChecklistHelper.HasConfirmedCompletion(after, before, before));
+        Assert.False(SharedChecklistHelper.HasConfirmedCompletion(after, after, after));
+    }
+
+    [Fact]
+    public async Task StepChimeRequiresSuccessfulCheck()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(TodoPartitionKey.Guest());
+        var plays = 0;
+        var vm = new TodoWorkspaceViewModel(repo, () => null, playCompletionSound: () => plays++);
+        var id = await repo.CreateTaskAsync("提示音");
+        await vm.ReloadSnapshotAsync();
+        vm.SelectTask(vm.GetAllTasksSnapshot().Single(t => t.Id == id));
+        await vm.AddChecklistStepAsync("步骤");
+        var stepId = Assert.Single(vm.SelectedChecklistItems).Id!;
+        await vm.ToggleChecklistStepAsync("missing");
+        Assert.Equal(0, plays);
+        await vm.ToggleChecklistStepAsync(stepId);
+        Assert.Equal(1, plays);
+        await vm.ToggleChecklistStepAsync(stepId);
+        Assert.Equal(1, plays);
+    }
+
+    [Fact]
     public async Task ChimePlaysOnlyForSuccessfulActiveCompletions()
     {
         await using var repo = new TodoRepository(_tempDir);

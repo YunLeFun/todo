@@ -348,6 +348,19 @@ public static partial class SharedInviteTokenParser
 
 public static class SharedChecklistHelper
 {
+    public static bool HasConfirmedCompletion(SharedTaskValue? previous, SharedTaskValue? requested, SharedTaskValue? saved)
+    {
+        if (previous is null || requested is null || saved is null)
+            return false;
+        if (!previous.IsCompleted && requested.IsCompleted && saved.IsCompleted)
+            return true;
+        var uncheckedIds = (previous.ChecklistItems ?? [])
+            .Where(step => !step.IsChecked && !string.IsNullOrEmpty(step.Id))
+            .Select(step => step.Id).ToHashSet();
+        uncheckedIds.IntersectWith((requested.ChecklistItems ?? []).Where(step => step.IsChecked).Select(step => step.Id));
+        return saved.ChecklistItems?.Any(step => step.IsChecked && uncheckedIds.Contains(step.Id)) == true;
+    }
+
     public static IReadOnlyList<TodoChecklistItem>? MoveStep(
         IReadOnlyList<TodoChecklistItem>? items,
         int fromIndex,
