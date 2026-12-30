@@ -3,16 +3,28 @@ import type { TodoSortMode } from './task-view'
 import type { TaskViewMode } from '@/features/sync'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import { computed, useId } from 'vue'
-import { sortLabels } from './task-view'
+import { groupsByDate, sortLabels } from './task-view'
 
 const props = defineProps<{ planned?: boolean, shared?: boolean }>()
 const group = defineModel<TaskViewMode>('group', { required: true })
 const sort = defineModel<TodoSortMode>('sort', { required: true })
 const ignoreOrganizing = defineModel<boolean>('ignoreOrganizing', { required: true })
 const hintId = useId()
-const grouped = computed(() => !props.planned && group.value === 'byTag')
+const manualHintId = useId()
+const byDate = computed(() => groupsByDate(props.planned, sort.value))
+const grouped = computed(() => !byDate.value && group.value === 'byTag')
 const modes = computed(() => (Object.keys(sortLabels) as TodoSortMode[]).filter(mode => !props.shared || mode !== 'manual'))
-const summary = computed(() => `${grouped.value ? '按标签 · ' : ''}${sortLabels[sort.value]}`)
+const groupLabel = computed(() => byDate.value
+  ? '按日期'
+  : grouped.value ? '按标签' : '平铺')
+const summary = computed(() => `${groupLabel.value} · ${sortLabels[sort.value]}`)
+const manualHint = computed(() => {
+  if (props.planned)
+    return '选「重要优先」并平铺，清除搜索和标签筛选后，用鼠标拖拽待办会自动切换为手动排序，恢复按日期分组。'
+  return grouped.value
+    ? '手动排序时，组内沿用手动顺序。切换到平铺后可用鼠标拖拽调整。'
+    : '平铺时，清除搜索和标签筛选后，用鼠标拖拽待办会自动切换为手动排序。'
+})
 const isUpdatedSort = computed(() => sort.value === 'updated')
 const ignoreHint = computed(() => isUpdatedSort.value
   ? (props.shared ? '修改标签、指派或日期不影响排序' : '修改清单、标签或日期不影响排序')
@@ -26,12 +38,12 @@ const ignoring = computed(() => isUpdatedSort.value && ignoreOrganizing.value)
       data-testid="task-view-menu"
       :aria-label="`分组与排序，${summary}${ignoring ? '，忽略整理操作' : ''}`"
       :title="`分组与排序 · ${summary}`"
-      class="text-xs rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 data-[state=open]:bg-fg/5 hover:bg-fg/5 sm:w-auto"
-      :class="grouped || (isUpdatedSort && !ignoreOrganizing) ? 'text-brand font-medium' : 'text-fg-muted hover:text-fg'"
+      class="task-view-trigger text-xs px-2.5 rounded-ylf-sm inline-flex shrink-0 gap-1.5 h-8.5 cursor-pointer whitespace-nowrap transition items-center justify-center data-[state=open]:bg-fg/5 hover:bg-fg/5"
+      :class="grouped || !isUpdatedSort || !ignoreOrganizing ? 'text-brand font-medium' : 'text-fg-muted hover:text-fg'"
     >
       <span :class="grouped ? 'i-lucide-layers' : 'i-lucide-arrow-up-down'" class="size-3.5" />
-      <span class="hidden sm:inline">{{ sortLabels[sort] }}</span>
-      <span class="i-lucide-chevron-down size-3 hidden sm:inline-block" />
+      <span>分组与排序</span>
+      <span class="i-lucide-chevron-down size-3" />
     </PopoverTrigger>
     <PopoverPortal>
       <PopoverContent
@@ -42,7 +54,10 @@ const ignoring = computed(() => isUpdatedSort.value && ignoreOrganizing.value)
         class="text-sm text-fg p-2 outline-none border border-border rounded-xl bg-surface w-62 shadow-lg z-80 overflow-y-auto"
         style="max-height: var(--reka-popover-content-available-height)"
       >
-        <fieldset v-if="!planned" class="mb-2 pb-2 border-b border-border">
+        <p class="text-xs text-fg-muted mb-1 px-2 py-1.5">
+          当前：{{ summary }}
+        </p>
+        <fieldset v-if="!byDate" class="mb-2 pb-2 border-b border-border">
           <legend class="text-xs text-fg-muted px-2 py-1">
             分组
           </legend>
@@ -60,17 +75,20 @@ const ignoring = computed(() => isUpdatedSort.value && ignoreOrganizing.value)
         </fieldset>
         <fieldset>
           <legend class="text-xs text-fg-muted px-2 py-1">
-            {{ grouped || planned ? '组内排序' : '排序方式' }}
+            {{ grouped || byDate ? '组内排序' : '排序方式' }}
           </legend>
           <template v-for="mode in modes" :key="mode">
             <label class="rounded-lg flex cursor-pointer items-center relative hover:bg-fg/5">
-              <input v-model="sort" type="radio" name="task-sort" :value="mode" :data-testid="`task-sort-${mode}`" class="peer sr-only">
+              <input v-model="sort" type="radio" name="task-sort" :value="mode" :aria-describedby="mode === 'manual' ? manualHintId : undefined" :data-testid="`task-sort-${mode}`" class="peer sr-only">
               <span class="px-2 rounded-lg flex flex-1 h-9 items-center justify-between peer-checked:text-brand peer-checked:font-medium peer-focus-visible:ring-2 peer-focus-visible:ring-brand">
                 {{ sortLabels[mode] }}
                 <span v-if="sort === mode" class="i-lucide-check size-4" />
               </span>
             </label>
           </template>
+          <p v-if="!shared" :id="manualHintId" class="text-[11px] text-fg-muted leading-relaxed px-2 pb-1">
+            {{ manualHint }}
+          </p>
         </fieldset>
         <div class="mt-2 pt-2 border-t border-border">
           <label
@@ -97,3 +115,19 @@ const ignoring = computed(() => isUpdatedSort.value && ignoreOrganizing.value)
     </PopoverPortal>
   </PopoverRoot>
 </template>
+
+<style scoped>
+@container task-toolbar (max-width: 710px) {
+  .task-view-trigger {
+    padding-inline: 0.25rem;
+  }
+  .task-view-trigger > span:first-child {
+    display: none;
+  }
+}
+@container task-toolbar (max-width: 360px) {
+  .task-view-trigger > span:last-child {
+    display: none;
+  }
+}
+</style>

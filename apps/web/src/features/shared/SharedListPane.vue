@@ -741,8 +741,8 @@ async function confirmDeleteTask() {
 <template>
   <main class="bg-bg flex flex-1 flex-col min-w-0 overflow-hidden">
     <header class="px-4 py-3.5 border-b border-border/75 bg-bg/90 shrink-0 backdrop-blur-xs sm:px-6">
-      <div class="mx-auto flex gap-3 max-w-780px items-center justify-between">
-        <div class="flex gap-2.5 min-w-0 items-center">
+      <div class="shared-toolbar mx-auto flex flex-wrap gap-x-3 gap-y-1 max-w-780px items-center justify-between">
+        <div class="flex flex-1 gap-2.5 min-w-48 items-center">
           <button
             type="button"
             aria-label="打开清单导航"
@@ -768,7 +768,7 @@ async function confirmDeleteTask() {
           </div>
         </div>
 
-        <div class="flex shrink-0 gap-2 items-center">
+        <div class="flex flex-wrap gap-2 max-w-full items-center">
           <div v-if="activeMembers.length" class="hidden items-center sm:flex -space-x-1.5">
             <MemberAvatar
               v-for="member in activeMembers.slice(0, 4)"
@@ -1448,3 +1448,9 @@ async function confirmDeleteTask() {
     </DialogRoot>
   </main>
 </template>
+
+<style scoped>
+.shared-toolbar {
+  container: task-toolbar / inline-size;
+}
+</style>

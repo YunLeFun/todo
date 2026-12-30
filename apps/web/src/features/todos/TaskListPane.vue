@@ -40,6 +40,7 @@ import { parseListTitle } from './list-title'
 import { getMyDayStrategyMeta, MYDAY_STRATEGY_OPTIONS } from './myday-strategy'
 import QuickAddBar from './QuickAddBar.vue'
 import { isTaskInMyDay, TASK_DRAG_MIME, TASK_DRAG_TEXT_PREFIX, useTodoStore } from './store'
+import { groupsByDate } from './task-view'
 import TaskContextMenu from './TaskContextMenu.vue'
 import TaskItem from './TaskItem.vue'
 import TaskViewMenu from './TaskViewMenu.vue'
@@ -226,9 +227,8 @@ watch(() => store.activeNav, () => {
   myDayStrategyMenuOpen.value = false
 }, { deep: true })
 
-const isPlannedGrouped = computed(() => {
-  return store.activeNav.type === 'smart' && store.activeNav.key === 'planned' && store.sortMode !== 'importance'
-})
+const isPlannedView = computed(() => store.activeNav.type === 'smart' && store.activeNav.key === 'planned')
+const isPlannedGrouped = computed(() => groupsByDate(isPlannedView.value, store.sortMode))
 
 const lingeringSpawnedChildIds = computed(() => {
   const ids = new Set<string>()
@@ -1248,8 +1248,8 @@ defineExpose({
         ? 'border-border/60 bg-bg/85 backdrop-blur-md'
         : 'border-transparent bg-transparent'"
     >
-      <div class="task-toolbar mx-auto flex gap-3 max-w-780px items-center justify-between">
-        <div class="flex flex-1 gap-2.5 min-w-0 items-center sm:gap-3">
+      <div class="task-toolbar mx-auto flex flex-wrap gap-x-3 gap-y-1 max-w-780px items-center justify-between">
+        <div class="flex flex-1 gap-2.5 min-w-9 items-center sm:gap-3 sm:min-w-28">
           <button
             type="button"
             aria-label="打开侧边栏"
@@ -1292,7 +1292,7 @@ defineExpose({
           </div>
         </div>
 
-        <div class="task-toolbar-actions flex shrink-0 gap-1.5 items-center sm:gap-2">
+        <div class="task-toolbar-actions flex flex-wrap gap-1.5 max-w-full items-center sm:gap-2">
           <button
             type="button"
             title="智能添加"
@@ -1318,7 +1318,7 @@ defineExpose({
               v-model="rawSearch"
               type="search"
               placeholder="搜索标题、备注、标签 (/)"
-              class="text-xs text-fg pl-8 pr-7 outline-none border border-transparent rounded-ylf-sm bg-[var(--todo-well-bg)] h-8.5 w-40 transition focus:border-brand/70 focus:bg-surface focus:w-54 dark:focus:bg-surface-raised"
+              class="text-xs text-fg pl-8 pr-7 outline-none border border-transparent rounded-ylf-sm bg-[var(--todo-well-bg)] h-8.5 w-40 transition focus:border-brand/70 focus:bg-surface dark:focus:bg-surface-raised"
             >
             <button
               v-if="rawSearch"
@@ -1366,7 +1366,7 @@ defineExpose({
             v-if="!isCompletedView"
             v-model:sort="store.sortMode"
             v-model:ignore-organizing="store.ignoreOrganizing"
-            :planned="isPlannedGrouped"
+            :planned="isPlannedView"
             :group="store.currentViewMode"
             @update:group="store.setViewMode"
           />
@@ -2412,11 +2412,11 @@ defineExpose({
 
 /* The drawer and resizable sidebar affect available space independently of the viewport. */
 @container task-toolbar (max-width: 710px) {
-  .task-toolbar-actions > button {
+  .task-toolbar-actions > button:not(.task-view-trigger) {
     width: 2.125rem;
     padding-inline: 0;
   }
-  .task-toolbar-actions > button > span:not(:first-child) {
+  .task-toolbar-actions > button:not(.task-view-trigger) > span:not(:first-child) {
     display: none;
   }
 }
@@ -2427,6 +2427,11 @@ defineExpose({
   }
   .task-toolbar-actions input[type="search"] {
     width: 7rem;
+  }
+}
+@container task-toolbar (max-width: 360px) {
+  .task-toolbar-actions {
+    column-gap: 0;
   }
 }
 </style>
