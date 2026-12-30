@@ -449,9 +449,7 @@ struct MacSharedListView: View {
                                 .disabled(isSubmittingQuickAdd)
                             }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 11)
-                        .macInputSurface(isFocused: isQuickAddFocused)
+                        .macQuickAddSurface(isFocused: isQuickAddFocused)
                     }
                     .padding(.horizontal, 14)
                     .padding(.bottom, 10)

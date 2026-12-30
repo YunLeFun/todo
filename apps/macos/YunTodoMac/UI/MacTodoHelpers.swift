@@ -394,6 +394,14 @@ extension View {
         }
     }
 
+    func macQuickAddSurface(isFocused: Bool) -> some View {
+        // 为标签和小号“添加”按钮预留行高，避免它们出现时输入栏跳动。
+        frame(minHeight: 20)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .macInputSurface(isFocused: isFocused)
+    }
+
     func macInputSurface(isFocused: Bool) -> some View {
         macGlassSurface(cornerRadius: 24)
             .overlay {

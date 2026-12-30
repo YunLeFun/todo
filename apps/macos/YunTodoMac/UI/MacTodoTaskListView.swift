@@ -876,9 +876,7 @@ struct MacTodoTaskListView: View {
                     .controlSize(.small)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
-            .macInputSurface(isFocused: isQuickAddFocused)
+            .macQuickAddSurface(isFocused: isQuickAddFocused)
         }
     }
 
