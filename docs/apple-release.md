@@ -22,7 +22,7 @@
 从 [Apple Release](https://github.com/YunLeFun/todo/actions/workflows/release-apple.yml) 选择 **Run workflow**。使用 `main`，一次选择一个平台。每次都先跑两端测试。
 
 - **verify** 为默认模式，执行所选平台的无签名 Release 归档，核对应用标识、iOS 扩展或 macOS 双架构，不使用发布密钥，不上传。
-- **publish** 可选填写 `notes`（留空时由 `YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0` 自动从 `CHANGELOG.md` 提取对应版本说明，未命中则回退到 git 提交记录，iOS 自动按 4000 字符安全截断），并提前配置下方环境。发布前可先运行 `node ../ylf/.github/actions/release-notes/prepare-release.mjs --platform apple` 同步递增构建号并更新 `CHANGELOG.md`（支持 `--dry-run`），再核对 main 的提交、版本和隐私清单。普通推送、PR 和标签不会触发正式发布。
+- **publish** 可选填写 `notes`（手动覆盖说明；留空时由 `YunLeFun/ylf/.github/actions/release-notes` 按 `missing-changelog: error` 严格校验并从 `CHANGELOG.md` 提取对应版本与构建号的简体中文说明，拒绝未整理的 `<!-- TODO: ... -->` 草稿、通用 `## 未发布` 或构建号冲突，iOS 自动按 4000 字符安全截断），并提前配置下方环境。发布前先运行 `node ../ylf/.github/actions/release-notes/prepare-release.mjs --platform apple --dry-run --json`（无 `ios-v*` tag 时可传 `--prev-ref`）检视提交，整理简体中文说明后用 `--notes-file` 写入（若已递增 build 可加 `--keep-build`），再核对 main 的提交、版本和隐私清单。普通推送、PR 和标签不会触发正式发布。
 
 ### iOS
 

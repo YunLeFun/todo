@@ -104,12 +104,13 @@ jobs:
       - name: Generate Windows release notes
         id: notes
         if: github.event_name == 'push' || inputs.publish_release == true
-        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
+        uses: YunLeFun/ylf/.github/actions/release-notes@dbde76d04094e61544fa76fc10dee699fd0a7e25 # release-notes-v0.2.0
         with:
           platform: windows
           tag: ${{ steps.meta.outputs.tag }}
           version: ${{ steps.meta.outputs.version }}
           format: markdown
+          missing-changelog: error
           cwd: todo
 
       - name: Checkout sibling YunLeFun/ylf SDK
@@ -141,23 +142,6 @@ jobs:
         with:
           path: todo
           fetch-depth: 0
-
-      - name: Setup Node.js for release notes
-        if: github.event_name == 'push' || inputs.publish_release == true
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: todo/.node-version
-
-      - name: Generate Windows release notes
-        id: notes
-        if: github.event_name == 'push' || inputs.publish_release == true
-        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
-        with:
-          platform: windows
-          tag: ${{ steps.meta.outputs.tag }}
-          version: ${{ steps.meta.outputs.version }}
-          format: markdown
-          cwd: todo
 
       - name: Checkout sibling YunLeFun/ylf SDK
         uses: actions/checkout@v4
@@ -264,23 +248,6 @@ jobs:
         with:
           path: todo
           fetch-depth: 0
-
-      - name: Setup Node.js for release notes
-        if: github.event_name == 'push' || inputs.publish_release == true
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: todo/.node-version
-
-      - name: Generate Windows release notes
-        id: notes
-        if: github.event_name == 'push' || inputs.publish_release == true
-        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
-        with:
-          platform: windows
-          tag: ${{ steps.meta.outputs.tag }}
-          version: ${{ steps.meta.outputs.version }}
-          format: markdown
-          cwd: todo
 
       - name: Checkout sibling YunLeFun/ylf SDK
         uses: actions/checkout@v4

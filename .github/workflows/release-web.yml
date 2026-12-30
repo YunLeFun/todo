@@ -93,12 +93,13 @@ jobs:
 
       - name: Generate Web release notes
         id: notes
-        continue-on-error: true
-        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
+        if: steps.meta.outputs.should_promote == 'true'
+        uses: YunLeFun/ylf/.github/actions/release-notes@dbde76d04094e61544fa76fc10dee699fd0a7e25 # release-notes-v0.2.0
         with:
           platform: web
-          tag: ${{ steps.meta.outputs.release_label }}
+          tag: ${{ startsWith(steps.meta.outputs.release_label, 'web-v') && steps.meta.outputs.release_label || '' }}
           format: markdown
+          missing-changelog: ${{ startsWith(steps.meta.outputs.release_label, 'web-v') && 'error' || 'fallback' }}
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

@@ -95,7 +95,8 @@
 ### 3.6 统一五端 CI/CD 与平台合规
 
 - 复用 `YunLeFun/todo` 已验证的五端 GitHub Actions 流水线模式（Web/Server、`ci-apple.yml`、`ci-windows.yml`、Android 及各端 `release-*.yml`）。
-- 多端发布日志统一使用**单一根 `CHANGELOG.md` + 只读 CI**：发布 workflow 复用 `YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0` 提取对应平台条目或回退 git commits，并通过 `merge-body` 幂等更新 GitHub Release 受管区块，**不在 CI 中回推 `main`**，避免多端并发冲突与重复造轮子；发版前可本地运行 `node ../ylf/.github/actions/release-notes/prepare-release.mjs` 预填版本号与日志。
+- 多端发布日志遵循分层语言规范：**Commit 与 PR 标题统一英文 Conventional Commits**；面向中文 C 端用户的产品仓库在根目录维护单一简体中文 `CHANGELOG.md`，由开发者或 AI 在本地发版前预整理并审阅后提交（**不在 CI 中调用 LLM 翻译**）。
+- 发布 workflow 固定到 `YunLeFun/ylf/.github/actions/release-notes` 的**完整 40 位 Commit SHA**（附版本注释如 `# release-notes-v0.2.0`），正式发版启用 `missing-changelog: error` 严格校验（拦截缺失、草稿 `<!-- TODO: ... -->`、平台筛选为空、通用 `## 未发布` 与版本 / 构建号冲突），通过 `merge-body` 幂等更新 GitHub Release 受管区块，**CI 对 `CHANGELOG.md` 与 `main` 全程只读**（Web 发版会合法快进 `edgeone-release`）。发版前按 `prepare-release.mjs --dry-run --json` → `--notes-file` → `release-notes.mjs resolve --missing-changelog error` 流程执行。
 - 严格遵循 Apple App Store / Mac App Store 审核规范（Guideline 3.1.1 / 3.1.3）：外链保持中性文案、无付费导流、应用内提供 `YunleAccountDeletionView` 账号注销入口。
 
 ---

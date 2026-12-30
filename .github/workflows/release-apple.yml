@@ -25,7 +25,7 @@ on:
       notes:
         type: string
         required: false
-        description: Optional release notes (leave blank to read from CHANGELOG.md / git commits)
+        description: Optional manual override (leave blank to require a curated CHANGELOG.md section)
 
 permissions:
   contents: read
@@ -80,13 +80,14 @@ jobs:
       - name: Resolve Apple release notes
         id: notes
         if: inputs.mode == 'publish'
-        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
+        uses: YunLeFun/ylf/.github/actions/release-notes@dbde76d04094e61544fa76fc10dee699fd0a7e25 # release-notes-v0.2.0
         with:
           platform: ${{ inputs.platform }}
           tag: ${{ inputs.tag }}
           version: ${{ steps.meta.outputs.version }}
           build: ${{ steps.meta.outputs.build }}
           format: ${{ inputs.platform == 'ios' && 'plain' || 'markdown' }}
+          missing-changelog: error
           max-length: ${{ inputs.platform == 'ios' && '4000' || '' }}
           override-notes: ${{ inputs.notes }}
       - name: Ensure release notes are non-empty

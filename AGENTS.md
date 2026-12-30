@@ -44,6 +44,20 @@
 - 服务端改动后务必确认 `pnpm docs:openapi:check` 与 `pnpm check` 通过。
 - 移动端与桌面端新增关键交互控件时，应补充稳定的 `accessibilityIdentifier` / `data-testid`；复杂端侧行为的自动化验收范式见 `docs/ai-repo-template.md` 中的 `#if DEBUG` 启动参数直达与非敏感 JSON 验收回执模式。
 
+## 提交与更新日志规范
+
+- **Git 提交与 PR 标题**：统一使用**英文 Conventional Commits**（如 `feat(web): ...`、`fix(android): ...`），避免中英混杂。
+- **`CHANGELOG.md`**：作为中文 C 端产品，根目录单一 `CHANGELOG.md` 维护面向用户的**简体中文**更新说明。正式发版前必须在 `CHANGELOG.md` 中补齐对应版本区块，CI 会启用 `missing-changelog: error` 严格校验，不在 CI 中调用 LLM 翻译或回退倾倒原始 commit 标题。
+- **发版前预检**：本地确认 `../ylf` 与 workflow 固定的 `release-notes` SHA 一致，按三步完成准备：
+  1. `node ../ylf/.github/actions/release-notes/prepare-release.mjs --platform <web|android|windows> --version <X.Y.Z> --dry-run --json` 检视提交范围（Apple 使用 `--platform apple [--prev-ref <ref>] --dry-run --json`）；
+  2. 整理中文用户文案后用 `--notes-file <path|->` 写入（Android / Windows / Web 同样传 `--version <X.Y.Z>`；Apple 若已递增 build 可加 `--keep-build`）；
+  3. 用 `release-notes.mjs resolve ... --missing-changelog error --json` 按对应端真实 CI 参数校验通过后再发版：
+     - Web / Android：`--platform <web|android> --tag <tag>`
+     - Windows：`--platform windows --tag windows-v<version> --version <version>`
+     - iOS：`--platform ios --version <marketingVersion> --build <build>`（`resolve` 不接受 `--platform apple`）
+     - macOS：`--platform macos --tag macos-v<tagVersion> --version <marketingVersion> --build <build>`
+- **各端触发方式**：Android（`v*`）、Windows（`windows-v*`）、Web（`web-v*`，须确保后端与 PG 迁移先就绪）通过推送 tag 触发；iOS / macOS 从 `main` 手动触发 `release-apple.yml`（**macOS 请勿预先创建 tag**，由工作流在发布时创建）。
+
 ## 交付前验证命令
 
 改动对应端后，应在完成前执行并确认以下检查通过：

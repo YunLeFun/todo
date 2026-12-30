@@ -76,6 +76,15 @@ jobs:
           app-prefix: todo
           public-base-url: https://dl.yunle.fun
 
+      - name: Generate Android release notes
+        uses: YunLeFun/ylf/.github/actions/release-notes@dbde76d04094e61544fa76fc10dee699fd0a7e25 # release-notes-v0.2.0
+        with:
+          platform: android
+          tag: ${{ steps.meta.outputs.tag }}
+          format: markdown
+          missing-changelog: error
+          output: ${{ runner.temp }}/android-changelog.md
+
       - name: Decode Android keystore
         env:
           KEYSTORE_B64: ${{ secrets.YUNLE_ANDROID_KEYSTORE_BASE64 }}
@@ -109,7 +118,7 @@ jobs:
           fi
           cp "${APK_PATH}" "release-assets/yunle-todo.apk"
           cp "${APK_PATH}" "release-assets/yunle-todo-${{ steps.meta.outputs.tag }}.apk"
-          (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
+          (cd release-assets && sha256sum -- *.apk > SHA256SUMS.txt)
 
       - name: Generate Android update manifests
         uses: YunLeFun/ylf/.github/actions/publish-android-r2@android-r2-v0.1.0
@@ -132,14 +141,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Generate Android release notes
-        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
-        with:
-          platform: android
-          tag: ${{ steps.meta.outputs.tag }}
-          format: markdown
-          output: ${{ runner.temp }}/android-changelog.md
-
       - name: Prepare Android release body inputs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -154,7 +155,7 @@ jobs:
           fi
 
       - name: Merge Android release body
-        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
+        uses: YunLeFun/ylf/.github/actions/release-notes@dbde76d04094e61544fa76fc10dee699fd0a7e25 # release-notes-v0.2.0
         with:
           command: merge-body
           existing-file: ${{ runner.temp }}/android-existing-body.md
