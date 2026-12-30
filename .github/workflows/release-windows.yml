@@ -533,3 +533,25 @@ jobs:
               --notes-file $notesFile --latest=false -- $tag @assets
           }
           if ($LASTEXITCODE -ne 0) { throw "Could not publish Windows release $tag." }
+
+      - name: Setup Node.js for release notification
+        if: success() && (github.event_name == 'push' || inputs.publish_release == true)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Notify QQ release group (Windows)
+        if: success() && (github.event_name == 'push' || inputs.publish_release == true)
+        continue-on-error: true
+        uses: YunLeFun/ylf/.github/actions/notify-release@notify-release-v0.1.0
+        env:
+          RELEASE_NOTIFY_URL: ${{ secrets.RELEASE_NOTIFY_URL }}
+          RELEASE_NOTIFY_SECRET: ${{ secrets.RELEASE_NOTIFY_SECRET }}
+        with:
+          product: todo
+          product-name: 云待办
+          platform: windows
+          tag: ${{ needs.windows-core.outputs.tag }}
+          version: ${{ needs.windows-core.outputs.version }}
+          notes: ${{ needs.windows-core.outputs.changelog }}
+          download-url: https://www.yunle.fun/apps/todo

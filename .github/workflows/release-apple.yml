@@ -39,6 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       notes: ${{ steps.notes.outputs.notes }}
+      version: ${{ steps.meta.outputs.version }}
+      build: ${{ steps.meta.outputs.build }}
     env:
       MODE: ${{ inputs.mode }}
       PLATFORM: ${{ inputs.platform }}
@@ -194,6 +196,29 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Setup Node.js for release notification
+        if: success() && inputs.mode == 'publish' && inputs.platform == 'ios' && inputs.audience == 'external'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Notify QQ release group (iOS TestFlight)
+        if: success() && inputs.mode == 'publish' && inputs.platform == 'ios' && inputs.audience == 'external'
+        continue-on-error: true
+        uses: YunLeFun/ylf/.github/actions/notify-release@notify-release-v0.1.0
+        env:
+          RELEASE_NOTIFY_URL: ${{ secrets.RELEASE_NOTIFY_URL }}
+          RELEASE_NOTIFY_SECRET: ${{ secrets.RELEASE_NOTIFY_SECRET }}
+        with:
+          product: todo
+          product-name: 云待办
+          platform: ios
+          channel: testflight
+          version: ${{ needs.validate.outputs.version }}
+          build: ${{ needs.validate.outputs.build }}
+          notes: ${{ needs.validate.outputs.notes }}
+          download-url: https://www.yunle.fun/apps/todo
+
   publish-dmg:
     needs: [validate, archive]
     if: inputs.mode == 'publish' && inputs.platform == 'macos'
@@ -216,3 +241,26 @@ jobs:
           gh release create "$TAG" YunTodo-macOS-universal.dmg SHA256SUMS-macos.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
             --title "云待办 macOS $TAG" --notes-file "$notes_file"
+
+      - name: Setup Node.js for release notification
+        if: success()
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Notify QQ release group (macOS)
+        if: success()
+        continue-on-error: true
+        uses: YunLeFun/ylf/.github/actions/notify-release@notify-release-v0.1.0
+        env:
+          RELEASE_NOTIFY_URL: ${{ secrets.RELEASE_NOTIFY_URL }}
+          RELEASE_NOTIFY_SECRET: ${{ secrets.RELEASE_NOTIFY_SECRET }}
+        with:
+          product: todo
+          product-name: 云待办
+          platform: macos
+          tag: ${{ inputs.tag }}
+          version: ${{ needs.validate.outputs.version }}
+          build: ${{ needs.validate.outputs.build }}
+          notes: ${{ needs.validate.outputs.notes }}
+          download-url: https://www.yunle.fun/apps/todo

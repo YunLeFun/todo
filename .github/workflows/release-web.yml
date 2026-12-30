@@ -183,3 +183,24 @@ jobs:
             echo "- Immediate rollback: restore the previous successful deployment in the EdgeOne Makers console."
             echo "- Permanent rollback: revert the commit on \`main\`, push, and cut a new \`web-v*\` tag (never force-push \`edgeone-release\`)."
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Setup Node.js for release notification
+        if: success() && startsWith(needs.validate.outputs.release_label, 'web-v')
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Notify QQ release group
+        if: success() && startsWith(needs.validate.outputs.release_label, 'web-v')
+        continue-on-error: true
+        uses: YunLeFun/ylf/.github/actions/notify-release@notify-release-v0.1.0
+        env:
+          RELEASE_NOTIFY_URL: ${{ secrets.RELEASE_NOTIFY_URL }}
+          RELEASE_NOTIFY_SECRET: ${{ secrets.RELEASE_NOTIFY_SECRET }}
+        with:
+          product: todo
+          product-name: 云待办
+          platform: web
+          tag: ${{ needs.validate.outputs.release_label }}
+          notes: ${{ needs.validate.outputs.changelog }}
+          download-url: https://www.yunle.fun/apps/todo
