@@ -183,4 +183,19 @@ describe('personal task links', () => {
     second.store.navigationRevision += 1
     expect(second.link.getReturnTo()).toBeUndefined()
   })
+
+  it('preserves a cached task target on delayed same-session reauth_required and clears it on navigation or logout', async () => {
+    const f = setup()
+    await f.put()
+    expect(await f.open()).toBe('opened')
+    expect(f.store.selectedTaskId).toBe(id)
+    expect(f.link.getReturnTo()).toBeUndefined()
+
+    f.needsReauth.value = true
+    f.isAuthenticated.value = false
+    expect(f.link.getReturnTo()).toBe(`/?scope=personal&taskId=${id}`)
+
+    f.store.selectedTaskId = null
+    expect(f.link.getReturnTo()).toBeUndefined()
+  })
 })

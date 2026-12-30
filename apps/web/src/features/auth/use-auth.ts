@@ -65,13 +65,16 @@ function shouldSkipSilentLogin(pathname: string): boolean {
 const config = getTodoConfig()
 export const sharedTokenManager = createTokenManager({ config })
 
+const callbackRetryReturnTo = ref<string>()
 const snapshot = ref(sharedTokenManager.getSnapshot())
 sharedTokenManager.subscribe((next) => {
+  const prev = snapshot.value
   snapshot.value = next
+  if (prev.uid !== next.uid || prev.sessionId !== next.sessionId || prev.status !== next.status)
+    callbackRetryReturnTo.value = undefined
 })
 
 const profileRefreshing = ref(false)
-const callbackRetryReturnTo = ref<string>()
 let inFlightProfileRefresh: { key: string, fetchesProfile: boolean, promise: Promise<void> } | null = null
 let lastProfileFailure: { key: string, at: number } | null = null
 

@@ -154,6 +154,34 @@ describe('hint-based silent auto-login', () => {
     expect(callbackRetryReturnTo.value).toBeUndefined()
   })
 
+  it('clears callbackRetryReturnTo on cross-tab session change or logout', async () => {
+    const { config, completeCallback, callbackRetryReturnTo } = useAuth()
+    const target = '/?scope=personal&taskId=abcd1234-1234-4123-8123-123456789abc'
+    const state = 'cross-tab-retry-state'
+    savePendingAuthFlow({
+      state,
+      nonce: 'cross-tab-retry-nonce',
+      codeVerifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+      redirectUri: 'https://todo.yunle.fun/auth/callback',
+      deploymentId: getDeploymentId(config),
+      returnTo: target,
+      createdAt: Date.now(),
+    }, window.sessionStorage, getDeploymentStorageSuffix(config))
+
+    await expect(completeCallback(new URLSearchParams({
+      error: 'access_denied',
+      state,
+    }))).rejects.toThrow('此次授权已取消')
+    expect(callbackRetryReturnTo.value).toBe(target)
+
+    sharedTokenManager.setSession('other-user', {
+      access_token: 'other-access-token-123456',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    expect(callbackRetryReturnTo.value).toBeUndefined()
+  })
+
   it('clears local session, sets logged_out flag, and redirects to authOrigin logout on signOutGlobal', async () => {
     document.cookie = 'ylf_auth_hint=1; path=/'
     const { config, canGlobalSignOut, signOutGlobal, trySilentLogin } = useAuth()

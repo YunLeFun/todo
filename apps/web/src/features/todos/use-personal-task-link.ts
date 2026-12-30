@@ -115,6 +115,34 @@ export function usePersonalTaskLink(store: ReturnType<typeof useTodoStore>) {
       store.activeNav = { type: 'smart', key: 'inbox' }
     // Changing the view synchronously clears selection.
     store.selectedTaskId = task.id
+    // Keep watching after cache-hit open so delayed background sync reauth preserves the target.
+    const openedNavRev = store.navigationRevision
+    waitingReauth = false
+    stopWatch = watch([
+      auth.uid,
+      auth.sessionId,
+      auth.isAuthenticated,
+      () => store.activeUid,
+      () => store.navigationRevision,
+      () => store.selectedTaskId,
+    ], ([nextUid, nextSession, nextAuthed, nextActiveUid, nextNavRev, nextSelectedId]) => {
+      const sameSessionReauth = !disposed
+        && !waitingReauth
+        && auth.needsReauth?.value === true
+        && !nextAuthed
+        && nextUid === initialUid
+        && nextSession === initialSession
+        && nextActiveUid === initialUid
+        && nextNavRev === openedNavRev
+        && nextSelectedId === task.id
+      if (sameSessionReauth) {
+        cancelled = true
+        waitingReauth = true
+        returnTo = personalTaskPath(link.taskId)
+        return
+      }
+      cancel()
+    }, { flush: 'sync' })
     return 'opened'
   }
 

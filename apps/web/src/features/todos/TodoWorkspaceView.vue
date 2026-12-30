@@ -392,28 +392,32 @@ onMounted(async () => {
   const link = parseSharedTaskLink(url.searchParams)
   const initialUid = uid.value
   const initialSession = sessionId.value
+  const initialAuthenticated = isAuthenticated.value
+  const sameInitialSession = () => !unmounted
+    && uid.value === initialUid
+    && sessionId.value === initialSession
+    && isAuthenticated.value === initialAuthenticated
   if (personalRequest || sharedRequest) {
     await router.replace(stripTaskLinkQuery(url))
-    if (unmounted)
+    if (!sameInitialSession())
       return
   }
   handleServerMicrosoftCallbackQuery()
   const hadActionDeepLink = !!personalRequest || sharedRequest || handleActionDeepLinkQuery()
   syncRealtimeState()
   if (personalRequest) {
-    const result = await personalRequest
-    if (unmounted)
-      return
-    if (result === 'login')
-      showToast({ message: '请登录后查看此待办', tone: 'warning' })
-    if (result === 'unavailable')
-      showToast({ message: '待办不可用，请检查链接、网络或当前登录账号', tone: 'warning' })
+    void personalRequest.then((result) => {
+      if (unmounted || !result)
+        return
+      if (result === 'login')
+        showToast({ message: '请登录后查看此待办', tone: 'warning' })
+      if (result === 'unavailable')
+        showToast({ message: '待办不可用，请检查链接、网络或当前登录账号', tone: 'warning' })
+    })
   }
-  else {
-    await initialPartitionPromise
-    if (unmounted)
-      return
-  }
+  await initialPartitionPromise
+  if (!sameInitialSession())
+    return
   if (hadActionDeepLink)
     store.clearPendingStartupSharedList()
   if (sharedRequest && !isAuthenticated.value)
