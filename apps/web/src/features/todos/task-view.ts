@@ -11,6 +11,10 @@ export const sortLabels = {
 }
 export type TodoSortMode = keyof typeof sortLabels
 
+export function groupsByDate(planned: boolean, sort: TodoSortMode) {
+  return planned && sort !== 'importance'
+}
+
 interface ViewPreferences {
   group: TaskViewMode
   sort: TodoSortMode
