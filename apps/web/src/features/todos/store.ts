@@ -299,6 +299,7 @@ export const useTodoStore = defineStore('todo', () => {
   const myDayDisplayStrategy = ref<MyDayDisplayStrategy>(loadMyDayDisplayStrategy())
   const draggingTaskId = ref<string | null>(null)
   const pendingStartupSharedListId = ref<string | null>(null)
+  const navigationRevision = ref(0)
   let restoringStartupNav = false
   let navTouchedSinceSwitch = false
 
@@ -356,6 +357,7 @@ export const useTodoStore = defineStore('todo', () => {
     () => {
       if (restoringStartupNav)
         return
+      navigationRevision.value++
       if (!initialized.value) {
         navTouchedSinceSwitch = true
         return
@@ -4190,6 +4192,7 @@ export const useTodoStore = defineStore('todo', () => {
     pendingStartupSharedListId,
     clearPendingStartupSharedList,
     activeNav,
+    navigationRevision,
     sortMode,
     ignoreOrganizing,
     todayKey,
@@ -4225,6 +4228,7 @@ export const useTodoStore = defineStore('todo', () => {
     configureDeps,
     refreshFromStorage,
     applyServerRecord,
+    getTaskById,
     subscribeExternalGroupChanges,
     switchPartition,
     retryLoadPartition,

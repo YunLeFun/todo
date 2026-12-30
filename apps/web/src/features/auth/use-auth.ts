@@ -1,6 +1,6 @@
 import type { AuthPrompt } from '@yunlefun/auth'
 import { buildLogoutUrl, hasAuthHintCookie, isSilentAuthError, sanitizeReturnPath } from '@yunlefun/auth'
-import { computed, ref } from 'vue'
+import { computed, hasInjectionContext, inject, provide, ref } from 'vue'
 import { getDeploymentId, getDeploymentStorageSuffix, getTodoConfig, isRuntimeConfigDegraded } from '@/config/env'
 import { buildAuthorizeUrl, exchangeAuthorizationCode, extractJwtScopes, fetchUserInfo, OAuthTokenError } from './oauth-client'
 import { computeCodeChallenge, consumePendingAuthFlow, generateRandomToken, savePendingAuthFlow } from './pkce'
@@ -233,10 +233,18 @@ function isLoopbackHttpOrigin(raw: string): boolean {
   }
 }
 
+const loginReturnToKey = Symbol('loginReturnTo')
+
 /**
  * Reactive authentication composable for the Todo Web SPA.
  */
-export function useAuth() {
+export function useAuth(loginReturnTo?: () => string | undefined) {
+  // Share the workspace target with login buttons in descendant components.
+  if (loginReturnTo)
+    provide(loginReturnToKey, loginReturnTo)
+  const defaultReturnTo = loginReturnTo ?? (hasInjectionContext()
+    ? inject<(() => string | undefined) | undefined>(loginReturnToKey, undefined)
+    : undefined)
   const status = computed(() => snapshot.value.status)
   const uid = computed(() => snapshot.value.uid)
   const sessionId = computed(() => snapshot.value.sessionId)
@@ -277,7 +285,7 @@ export function useAuth() {
     const codeVerifier = generateRandomToken(32)
     const codeChallenge = await computeCodeChallenge(codeVerifier)
     const returnTo = resolveSafeReturnTo(
-      extra?.returnTo ?? `${window.location.pathname}${window.location.search}${window.location.hash}`,
+      extra?.returnTo ?? defaultReturnTo?.() ?? `${window.location.pathname}${window.location.search}${window.location.hash}`,
     )
 
     savePendingAuthFlow({

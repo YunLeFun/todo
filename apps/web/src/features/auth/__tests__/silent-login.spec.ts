@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createApp, h } from 'vue'
 import { getDeploymentId, getDeploymentStorageSuffix } from '@/config/env'
-import { savePendingAuthFlow } from '../pkce'
+import { consumePendingAuthFlow, savePendingAuthFlow } from '../pkce'
 import { sharedTokenManager, useAuth } from '../use-auth'
 
 describe('hint-based silent auto-login', () => {
@@ -31,6 +32,36 @@ describe('hint-based silent auto-login', () => {
       configurable: true,
       value: originalLocation,
     })
+  })
+
+  it.each(['manual', 'silent'])('keeps a workspace task link through %s login after query cleanup', async (mode) => {
+    const target = '/?scope=personal&taskId=abcd1234-1234-4123-8123-123456789abc'
+    let login!: Promise<unknown>
+    const button = {
+      setup() {
+        if (mode === 'manual')
+          login = useAuth().startLogin()
+        return () => null
+      },
+    }
+    const app = createApp({
+      setup() {
+        const auth = useAuth(() => target)
+        if (mode === 'silent')
+          login = auth.trySilentLogin({ force: true })
+        return () => h(button)
+      },
+    })
+    app.mount(document.createElement('div'))
+    try {
+      await login
+      const state = new URL(assignSpy.mock.calls[0]![0]).searchParams.get('state')!
+      const suffix = getDeploymentStorageSuffix(useAuth().config)
+      expect(consumePendingAuthFlow(state, window.sessionStorage, Date.now(), suffix)?.returnTo).toBe(target)
+    }
+    finally {
+      app.unmount()
+    }
   })
 
   it('skips silent login when ylf_auth_hint cookie is absent', async () => {
