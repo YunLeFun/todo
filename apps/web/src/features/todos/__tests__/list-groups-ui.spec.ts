@@ -30,6 +30,64 @@ describe('list group UI components', () => {
     setActivePinia(createPinia())
   })
 
+  it('explains manual sorting and keeps activity preferences scoped to each view', async () => {
+    const savePreference = vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {})
+    const pinia = createPinia()
+    const store = useTodoStore(pinia)
+    store.activeNav = { type: 'smart', key: 'today' }
+    const host = document.body.appendChild(document.createElement('div'))
+    const app = createApp(TaskListPane)
+    app.use(pinia)
+    app.mount(host)
+    const input = (id: string) => document.body.querySelector<HTMLInputElement>(`[data-testid="task-${id}"]`)!
+    try {
+      const trigger = host.querySelector<HTMLButtonElement>('[data-testid="task-view-menu"]')!
+      expect(trigger.textContent).toContain('分组与排序')
+      expect(trigger.title).toContain('平铺 · 最近更新')
+      trigger.click()
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(input('ignore-organizing').checked).toBe(true)
+      expect(input('ignore-organizing').disabled).toBe(false)
+      input('ignore-organizing').click()
+      await nextTick()
+      expect(store.ignoreOrganizing).toBe(false)
+      expect(document.body.textContent).toContain('拖拽待办会自动切换为手动排序')
+      input('sort-manual').click()
+      await nextTick()
+      expect(store.sortMode).toBe('manual')
+      expect(trigger.title).toContain('平铺 · 手动排序')
+      expect(input('ignore-organizing').disabled).toBe(true)
+      input('group-byTag').click()
+      await nextTick()
+      expect(document.body.textContent).toContain('当前：按标签 · 手动排序')
+      expect(document.body.textContent).toContain('组内沿用手动顺序')
+      input('sort-updated').click()
+      await nextTick()
+      expect(input('ignore-organizing').disabled).toBe(false)
+      expect(input('ignore-organizing').checked).toBe(false)
+
+      store.activeNav = { type: 'list', listId: 'menu-list' }
+      await nextTick()
+      expect(trigger.title).toContain('平铺 · 最近更新')
+      expect(input('ignore-organizing').checked).toBe(true)
+      store.activeNav = { type: 'smart', key: 'planned' }
+      await nextTick()
+      expect(document.body.textContent).toContain('当前：按日期 · 最近更新')
+      expect(document.body.textContent).toContain('组内排序')
+      expect(input('group-byTag')).toBeNull()
+      expect(input('ignore-organizing').disabled).toBe(false)
+      store.activeNav = { type: 'smart', key: 'completed' }
+      await nextTick()
+      expect(host.querySelector('[data-testid="task-view-menu"]')).toBeNull()
+    }
+    finally {
+      savePreference.mockRestore()
+      app.unmount()
+      host.remove()
+    }
+  })
+
   it('clears task details only when the navigation target changes', () => {
     setActivePinia(createPinia())
     const store = useTodoStore()

@@ -1248,8 +1248,8 @@ defineExpose({
         ? 'border-border/60 bg-bg/85 backdrop-blur-md'
         : 'border-transparent bg-transparent'"
     >
-      <div class="task-toolbar mx-auto flex gap-3 max-w-780px items-center justify-between">
-        <div class="flex flex-1 gap-2.5 min-w-0 items-center sm:gap-3">
+      <div class="task-toolbar mx-auto flex flex-wrap gap-x-3 gap-y-1 max-w-780px items-center justify-between">
+        <div class="flex flex-1 gap-2.5 min-w-28 items-center sm:gap-3">
           <button
             type="button"
             aria-label="打开侧边栏"
@@ -1292,7 +1292,7 @@ defineExpose({
           </div>
         </div>
 
-        <div class="task-toolbar-actions flex shrink-0 gap-1.5 items-center sm:gap-2">
+        <div class="task-toolbar-actions flex flex-wrap gap-1.5 max-w-full items-center sm:gap-2">
           <button
             type="button"
             title="智能添加"
@@ -2412,11 +2412,11 @@ defineExpose({
 
 /* The drawer and resizable sidebar affect available space independently of the viewport. */
 @container task-toolbar (max-width: 710px) {
-  .task-toolbar-actions > button {
+  .task-toolbar-actions > button:not(.task-view-trigger) {
     width: 2.125rem;
     padding-inline: 0;
   }
-  .task-toolbar-actions > button > span:not(:first-child) {
+  .task-toolbar-actions > button:not(.task-view-trigger) > span:not(:first-child) {
     display: none;
   }
 }

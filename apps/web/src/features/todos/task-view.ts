@@ -7,7 +7,7 @@ export const sortLabels = {
   created: '创建时间',
   dueDate: '截止日期',
   importance: '重要优先',
-  manual: '自定义排序',
+  manual: '手动排序',
 }
 export type TodoSortMode = keyof typeof sortLabels
 

@@ -1750,11 +1750,16 @@ describe('shared project list UI components', () => {
 
     // Switch to grouped-by-tag view: shows empty pinned Android bucket and allows quick-add inside Android group
     const viewToggleBtn = el.querySelector<HTMLButtonElement>('[data-testid="task-view-menu"]')!
+    expect(viewToggleBtn.textContent).toContain('分组与排序')
+    expect(viewToggleBtn.title).toContain('平铺 · 最近更新')
     viewToggleBtn.click()
     await flushUi()
     document.body.querySelector<HTMLInputElement>('[data-testid="task-group-byTag"]')!.click()
     await flushUi()
     expect(sharedStore.currentViewMode).toBe('byTag')
+    expect(document.body.textContent).toContain('当前：按标签 · 最近更新')
+    expect(document.body.querySelector('[data-testid="task-sort-manual"]')).toBeNull()
+    expect(document.body.textContent).not.toContain('拖拽待办会自动切换')
     const checkbox = document.body.querySelector<HTMLInputElement>('[data-testid="task-ignore-organizing"]')!
     expect(checkbox.checked).toBe(true)
     expect(checkbox.disabled).toBe(false)
