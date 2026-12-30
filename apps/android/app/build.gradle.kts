@@ -66,8 +66,8 @@ android {
         applicationId = todoApplicationId
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.1.13"
+        versionCode = 15
+        versionName = "0.1.14"
 
         manifestPlaceholders["todoCallbackScheme"] = todoCallbackScheme
         buildConfigField("String", "TODO_AUTH_ORIGIN", "\"${escapeJavaLiteral(todoAuthOrigin)}\"")
