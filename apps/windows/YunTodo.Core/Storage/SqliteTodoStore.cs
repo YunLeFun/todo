@@ -651,6 +651,42 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         }
     }
 
+    internal async Task<bool> SaveTaskOrderAsync(
+        IReadOnlyList<Repository.TodoTaskItem> tasks, IReadOnlyDictionary<string, double> updates,
+        bool localOnly, long createdAtMs, string nowIso, CancellationToken cancellationToken)
+    {
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var task in tasks)
+            {
+                var record = await GetRecordLockedAsync(conn, tx, task.Id, cancellationToken).ConfigureAwait(false);
+                if (record is not { Kind: TodoRecordKind.Task, DeletedAt: null }
+                    || record.Version != task.Version || record.UpdatedAt != task.UpdatedAt)
+                    return false;
+                if (!updates.TryGetValue(task.Id, out var order))
+                    continue;
+                var current = TodoJson.ParseTaskValue(record.ValueJson);
+                if (current is null || current.IsCompleted)
+                    return false;
+                if (current.SortOrder == order)
+                    continue;
+                await ApplyMutationDraftLockedAsync(conn, tx, task.Id, TodoRecordKind.Task, record,
+                    new MutationDraft(TodoJson.SerializeTaskValue(current with { SortOrder = order })),
+                    localOnly, createdAtMs++, nowIso, mutationIdOverride: null, dependsOnMutationId: null,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
     public async Task<int> BatchSetTasksImportantAsync(
         IReadOnlyList<string> taskIds,
         bool important,

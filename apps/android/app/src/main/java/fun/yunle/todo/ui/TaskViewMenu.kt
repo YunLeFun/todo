@@ -90,7 +90,11 @@ internal fun rememberTaskViewState(uid: String?, route: String): TaskViewState {
 }
 
 @Composable
-internal fun TaskViewMenu(state: TaskViewState, planned: Boolean = false) {
+internal fun TaskViewMenu(
+    state: TaskViewState,
+    planned: Boolean = false,
+    reorderUnavailableReason: String? = null,
+) {
     var expanded by remember(state) { mutableStateOf(false) }
     val grouped = !planned && state.group == TaskViewMode.BY_TAG
     val isUpdatedSort = state.sort == TodoSortMode.UPDATED
@@ -120,6 +124,14 @@ internal fun TaskViewMenu(state: TaskViewState, planned: Boolean = false) {
             MenuHeading(if (planned || grouped) "组内排序" else "排序方式")
             state.modes.forEach { mode ->
                 TaskViewOption(mode.label, "task_sort_${mode.key}", mode == state.sort) { state.selectSort(mode) }
+                if (mode == TodoSortMode.MANUAL && mode == state.sort) {
+                    Text(
+                        reorderUnavailableReason ?: "点待办旁的上下箭头调整顺序。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                    )
+                }
             }
             HorizontalDivider()
             DropdownMenuItem(

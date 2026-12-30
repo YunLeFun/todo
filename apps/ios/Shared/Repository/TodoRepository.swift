@@ -806,7 +806,12 @@ final class TodoRepository {
         let minGap = 1e-4
         var updates: [(id: String, sortOrder: Double)] = []
 
-        if fromOffsets.count == 1,
+        // A drag can start in a different sort mode. A midpoint only preserves
+        // the visible order when the other rows already have increasing ranks.
+        let remaining = orderedTasks.enumerated().filter { !fromOffsets.contains($0.offset) }
+        let ranks = remaining.compactMap { $0.element.value.sortOrder }
+        if fromOffsets.count == 1, ranks.count == remaining.count, ranks.allSatisfy(\.isFinite),
+           zip(ranks, ranks.dropFirst()).allSatisfy({ $0 < $1 }),
            let sourceIdx = fromOffsets.first,
            orderedTasks.indices.contains(sourceIdx)
         {
@@ -836,7 +841,7 @@ final class TodoRepository {
             }
         }
 
-        guard !updates.isEmpty else { return false }
+        guard !updates.isEmpty else { return reordered != orderedTasks }
         var allOk = true
         for update in updates {
             if updateTask(taskId: update.id, sortOrder: .set(update.sortOrder)) == nil {
@@ -2138,6 +2143,10 @@ final class TodoRepository {
                     continue
                 }
                 result.append(item)
+            case .renamed(let id, let displayName):
+                if let idx = result.firstIndex(where: { $0.id == id }) {
+                    result[idx].displayName = displayName
+                }
             case .setChecked(let id, let isChecked):
                 if let idx = result.firstIndex(where: { $0.id == id }) {
                     result[idx].isChecked = isChecked

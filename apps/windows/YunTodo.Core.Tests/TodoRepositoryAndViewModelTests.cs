@@ -29,6 +29,70 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task DragReordersVisibleTasksAndQueuesOnlyMovedRankAfterFirstDrop()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(new TodoPartitionKey("official", "drag"));
+        var vm = new TodoWorkspaceViewModel(repo, () => null);
+        foreach (var title in new[] { "甲", "乙", "丙" })
+            await repo.CreateTaskAsync(title);
+        await vm.ReloadSnapshotAsync();
+        vm.SelectSmartFilter(TodoSmartFilter.All);
+        var ids = vm.ActiveTasks.Select(t => t.Id).ToArray();
+        var pending = (await repo.GetOutboxAsync()).Count;
+        Assert.False(await vm.ReorderTaskAsync(ids[1], 2));
+        Assert.Equal(pending, (await repo.GetOutboxAsync()).Count);
+        Assert.True(await vm.ReorderTaskAsync(ids[2], 0));
+        Assert.Equal(TodoSortMode.Manual, vm.SortMode);
+        Assert.Equal(new[] { ids[2], ids[0], ids[1] }, vm.ActiveTasks.Select(t => t.Id));
+        Assert.Equal(new double?[] { 1024, 2048, 3072 }, vm.ActiveTasks.Select(t => t.Value.SortOrder));
+        // Offline edits coalesce with undispatched create mutations.
+        var initialized = (await repo.GetOutboxAsync()).ToDictionary(m => m.RecordId);
+        Assert.Equal(pending, initialized.Count);
+        foreach (var task in vm.ActiveTasks)
+            Assert.Equal(task.Value.SortOrder, TodoJson.ParseTaskValue(initialized[task.Id].PayloadJson)?.SortOrder);
+        Assert.True(await vm.ReorderTaskAsync(ids[2], 2));
+        Assert.Equal(2560d, vm.ActiveTasks[1].Value.SortOrder);
+        var after = (await repo.GetOutboxAsync()).ToDictionary(m => m.RecordId);
+        Assert.Equal(2560d, TodoJson.ParseTaskValue(after[ids[2]].PayloadJson)?.SortOrder);
+        Assert.Equal(initialized[ids[0]], after[ids[0]]);
+        Assert.Equal(initialized[ids[1]], after[ids[1]]);
+        Assert.True(await vm.ReorderTaskAsync(ids[0], 3));
+        await vm.ReloadSnapshotAsync();
+        Assert.Equal(new[] { ids[2], ids[1], ids[0] }, vm.ActiveTasks.Select(t => t.Id));
+        vm.SortMode = TodoSortMode.Created;
+        var visible = vm.ActiveTasks.Select(t => t.Id).ToList();
+        Assert.True(await vm.ReorderTaskAsync(visible[2], 0));
+        Assert.Equal(new[] { visible[2], visible[0], visible[1] }, vm.ActiveTasks.Select(t => t.Id));
+    }
+
+    [Fact]
+    public async Task DragRejectsFiltersStaleRowsAndPartitionSwitch()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(TodoPartitionKey.Guest());
+        var vm = new TodoWorkspaceViewModel(repo, () => null);
+        await repo.CreateTaskAsync("任务甲");
+        await repo.CreateTaskAsync("任务乙");
+        await vm.ReloadSnapshotAsync();
+        vm.SelectSmartFilter(TodoSmartFilter.All);
+        var first = vm.ActiveTasks[0].Id;
+        vm.SetViewMode(TodoTaskViewMode.ByTag);
+        Assert.False(await vm.ReorderTaskAsync(first, 2));
+        vm.SetViewMode(TodoTaskViewMode.Flat);
+        vm.SearchQuery = "任务";
+        Assert.False(await vm.ReorderTaskAsync(first, 2));
+        vm.SearchQuery = "";
+        await repo.UpdateTaskDetailsAsync(first, title: "新标题");
+        Assert.False(await vm.ReorderTaskAsync(first, 2));
+        await vm.ReloadSnapshotAsync();
+        Assert.All(vm.ActiveTasks, t => Assert.Null(t.Value.SortOrder));
+        Assert.Equal(TodoSortMode.Default, vm.SortMode);
+        await repo.SwitchPartitionAsync(new TodoPartitionKey("official", "other"));
+        Assert.False(await vm.ReorderTaskAsync(first, 2));
+    }
+
+    [Fact]
     public void SharedStepRequiresMatchingRequestAndResponse()
     {
         var step = new TodoChecklistItem { Id = "step", DisplayName = "步骤" };

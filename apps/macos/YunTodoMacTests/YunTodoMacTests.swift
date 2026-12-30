@@ -422,6 +422,42 @@ nonisolated final class YunTodoMacTests: XCTestCase {
     }
 
     @MainActor
+    func testTaskDropPreservesVisibleOrderAndRejectsStaleScope() throws {
+        let suite = "fun.yunle.todo.mac.tests.\(UUID().uuidString.lowercased())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let dbUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunle-mac-reorder-\(UUID().uuidString.lowercased()).sqlite")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dbUrl)
+        }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbUrl)
+        let api = MockTodoApiClient()
+        let repo = TodoRepository(
+            localStore: store,
+            syncEngine: TodoSyncEngine(localStore: store, apiClient: api),
+            activeUidDefaults: defaults, onDataChanged: {}
+        )
+
+        repo.setActiveSession(uid: "test", sessionId: "session")
+        let tasks = try ["甲", "乙", "丙"].map { try XCTUnwrap(repo.createTask(title: $0)) }
+        let scope = TodoTaskViewScope(uid: repo.activeUid, route: "personal:all")
+        let drag = MacTaskDrag(id: tasks[2].id, uid: scope.uid, route: scope.route)
+        XCTAssertFalse(drag.move(in: tasks, to: 2, scope: scope, repository: repo))
+        XCTAssertFalse(drag.move(in: tasks, to: 3, scope: scope, repository: repo))
+        XCTAssertFalse(drag.move(in: tasks, to: 0, scope: .init(uid: scope.uid, route: "personal:today"), repository: repo))
+        XCTAssertTrue(drag.move(in: tasks, to: 0, scope: scope, repository: repo))
+        let manual = TodoSortMode.manual.sortTasks(repo.snapshot.tasks)
+        XCTAssertEqual(manual.map { $0.value.title }, ["丙", "甲", "乙"])
+        // Display a different order with the remaining rows in reverse rank order.
+        XCTAssertTrue(drag.move(in: [manual[0], manual[2], manual[1]], to: 3, scope: scope, repository: repo))
+        XCTAssertEqual(TodoSortMode.manual.sortTasks(repo.snapshot.tasks).map { $0.value.title }, ["乙", "甲", "丙"])
+        repo.setActiveSession(uid: "other", sessionId: "new")
+        XCTAssertFalse(drag.move(in: tasks, to: 0, scope: scope, repository: repo))
+    }
+
+    @MainActor
     func testCancelledSyncKeepsCompletedTaskQueuedWithoutWarning() async throws {
         let suite = "fun.yunle.todo.mac.tests.\(UUID().uuidString.lowercased())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

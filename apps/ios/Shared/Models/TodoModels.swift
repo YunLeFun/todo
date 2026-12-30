@@ -206,6 +206,7 @@ nonisolated struct TodoChecklistItem: Equatable, Hashable, Sendable, Identifiabl
 
 nonisolated enum TodoChecklistChange: Sendable, Equatable {
     case added(TodoChecklistItem)
+    case renamed(id: String, displayName: String)
     case setChecked(id: String, isChecked: Bool)
     case removed(id: String)
     case reordered(orderedIds: [String])
@@ -1305,7 +1306,7 @@ nonisolated enum TodoSortMode: String, CaseIterable, Sendable {
     var label: String {
         switch self {
         case .default: return "默认排序"
-        case .manual: return "自定义排序"
+        case .manual: return "手动排序"
         case .dueDate: return "按截止日期"
         case .importance: return "按重要性"
         case .updated: return "最近更新"

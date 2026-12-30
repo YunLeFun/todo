@@ -1639,6 +1639,38 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         return count;
     }
 
+    public bool CanReorderTasks() =>
+        CurrentFilter is not (TodoSmartFilter.Planned or TodoSmartFilter.Tag)
+        && CurrentViewMode == TodoTaskViewMode.Flat && InViewTagFilter.IsAll
+        && string.IsNullOrWhiteSpace(SearchQuery) && ActiveTasks.Count > 1
+        && _publishedPartitionGeneration == _repository.PartitionGeneration;
+
+    public async Task<bool> ReorderTaskAsync(string taskId, int insertionIndex, CancellationToken cancellationToken = default)
+    {
+        if (!CanReorderTasks() || insertionIndex < 0 || insertionIndex > ActiveTasks.Count)
+            return false;
+
+        var tasks = ActiveTasks.ToList();
+        var source = tasks.FindIndex(t => t.Id == taskId);
+        if (source < 0 || insertionIndex == source || insertionIndex == source + 1)
+            return false;
+
+        var generation = _publishedPartitionGeneration;
+        var route = CurrentViewModeStorageKey;
+        var moved = tasks[source];
+        tasks.RemoveAt(source);
+        var destination = insertionIndex > source ? insertionIndex - 1 : insertionIndex;
+        tasks.Insert(destination, moved);
+        if (!await _repository.SaveTaskOrderAsync(tasks, destination, generation, cancellationToken)
+            || generation != _repository.PartitionGeneration)
+            return false;
+
+        if (route == CurrentViewModeStorageKey && CanReorderTasks())
+            SortMode = TodoSortMode.Manual;
+        await ReloadSnapshotAsync(cancellationToken);
+        return true;
+    }
+
     public async Task<int> BatchSetTasksImportantAsync(
         IReadOnlyList<string> taskIds,
         bool important,

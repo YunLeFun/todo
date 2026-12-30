@@ -32,6 +32,14 @@
   <array>
     <dict>
       <key>UTTypeIdentifier</key>
+      <string>fun.yunle.todo.personal-task</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.item</string>
+      </array>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
       <string>fun.yunle.todo.sidebar-list</string>
       <key>UTTypeConformsTo</key>
       <array>

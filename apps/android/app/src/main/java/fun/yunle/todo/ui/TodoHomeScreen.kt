@@ -2229,6 +2229,14 @@ private fun TaskListPane(
     val selectedTag = tagFilter.selectedTagString
     val sortMode = taskView.sort
     val viewMode = taskView.group
+    val reorderUnavailableReason = when {
+        activeFilter is TodoFilter.Planned -> "请在待办所在的个人清单中调整顺序。"
+        isSearching -> "请先退出搜索，再调整顺序。"
+        tagFilter != TodoTagHelper.TagFilter.All -> "请先清除标签筛选，再调整顺序。"
+        activeTasks.size < 2 -> "至少需要两条未完成的待办才能调整顺序。"
+        viewMode == TodoTagHelper.TaskViewMode.BY_TAG -> "先切换到「平铺」，再点待办旁的上下箭头调整顺序。"
+        else -> null
+    }
     var showMyDayModeMenu by remember { mutableStateOf(false) }
     var showOverdueBatchMenu by remember { mutableStateOf(false) }
     var showTodayOverdueBatchMenu by remember { mutableStateOf(false) }
@@ -2471,7 +2479,11 @@ private fun TaskListPane(
                         )
                     }
                     if (!isMultiSelectMode) {
-                        TaskViewMenu(taskView, planned = activeFilter is TodoFilter.Planned)
+                        TaskViewMenu(
+                            taskView,
+                            planned = activeFilter is TodoFilter.Planned,
+                            reorderUnavailableReason = reorderUnavailableReason,
+                        )
                     }
                     if (activeTasks.isNotEmpty() || (showCompleted && completedTasks.isNotEmpty())) {
                         IconButton(
@@ -2963,10 +2975,7 @@ private fun TaskListPane(
                     } else {
                         val showReorderControls = !isMultiSelectMode &&
                             sortMode == TodoSortMode.MANUAL &&
-                            activeFilter !is TodoFilter.Planned &&
-                            !isSearching &&
-                            tagFilter == TodoTagHelper.TagFilter.All &&
-                            activeTasks.size > 1
+                            reorderUnavailableReason == null
                         itemsIndexed(activeTasks, key = { _, task -> task.id }) { index, task ->
                             SwipeToDeleteContainer(
                                 enabled = !isMultiSelectMode && !showReorderControls,

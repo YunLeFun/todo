@@ -651,7 +651,7 @@
                                             <ToggleMenuFlyoutItem Text="按标签分组" Tag="ByTag" AutomationProperties.AutomationId="task_group_by_tag" Click="OnTaskViewOptionClick" />
                                             <MenuFlyoutSeparator Tag="GroupSeparator" />
                                             <ToggleMenuFlyoutItem Text="默认排序" Tag="Default" AutomationProperties.AutomationId="task_sort_default" Click="OnTaskViewOptionClick" />
-                                            <ToggleMenuFlyoutItem Text="手动排序" Tag="Manual" AutomationProperties.AutomationId="task_sort_manual" Click="OnTaskViewOptionClick" />
+                                            <ToggleMenuFlyoutItem Text="手动排序" Tag="Manual" ToolTipService.ToolTip="平铺时，清除搜索和标签筛选后，拖动未完成的待办即可切换到手动排序。" AutomationProperties.AutomationId="task_sort_manual" Click="OnTaskViewOptionClick" />
                                             <ToggleMenuFlyoutItem Text="按截止日期" Tag="DueDate" AutomationProperties.AutomationId="task_sort_due" Click="OnTaskViewOptionClick" />
                                             <ToggleMenuFlyoutItem Text="按重要性" Tag="Importance" AutomationProperties.AutomationId="task_sort_importance" Click="OnTaskViewOptionClick" />
                                             <ToggleMenuFlyoutItem Text="最近更新" Tag="Updated" AutomationProperties.AutomationId="task_sort_updated" Click="OnTaskViewOptionClick" />
@@ -781,6 +781,10 @@
                             <!-- Personal Flat Virtualized ListView -->
                             <ListView
                                 x:Name="ActiveTasksView"
+                                AllowDrop="True"
+                                DragOver="OnActiveTaskDragOver"
+                                DragLeave="OnActiveTaskDragLeave"
+                                Drop="OnActiveTaskDrop"
                                 SelectionMode="Single"
                                 CanDragItems="True"
                                 DragItemsStarting="OnPersonalTaskDragItemsStarting"
@@ -821,6 +825,10 @@
                                     </Expander>
                                 </ListView.Footer>
                             </ListView>
+
+                            <Border x:Name="TaskInsertionMarker" Height="2" VerticalAlignment="Top"
+                                    Background="{ThemeResource AccentFillColorDefaultBrush}"
+                                    IsHitTestVisible="False" Visibility="Collapsed" />
 
                             <!-- Personal Grouped By Tag -->
                             <ScrollViewer x:Name="PersonalGroupedScroll" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">

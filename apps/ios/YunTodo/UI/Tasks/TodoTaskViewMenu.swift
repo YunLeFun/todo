@@ -54,9 +54,18 @@ struct TodoTaskViewMenu: View {
     @Binding var options: TodoTaskViewPreferences
     var planned = false
     var shared = false
+    var reorderUnavailableReason: String? = nil
 
     private var modes: [TodoSortMode] {
         TodoSortMode.allCases.filter { !shared || ($0 != .manual && $0 != .default) }
+    }
+
+    private var manualSortHint: String {
+        #if os(iOS)
+        return reorderUnavailableReason ?? "点「···」→「调整顺序」，拖动待办"
+        #else
+        return reorderUnavailableReason ?? "拖动未完成的待办即可调整顺序，并自动切换到手动排序"
+        #endif
     }
 
     private var ignoreOrganizingSubtitle: String {
@@ -88,7 +97,16 @@ struct TodoTaskViewMenu: View {
                         } else {
                             Text(mode.label)
                         }
+                        #if os(iOS)
+                        if mode == .manual {
+                            Text(manualSortHint)
+                        }
+                        #endif
                     }
+                    .accessibilityHint(mode == .manual ? manualSortHint : "")
+                    #if os(macOS)
+                    .help(mode == .manual ? manualSortHint : mode.label)
+                    #endif
                     .accessibilityIdentifier("task_sort_\(mode.rawValue)")
                     .accessibilityAddTraits(mode == options.sort ? .isSelected : [])
                 }

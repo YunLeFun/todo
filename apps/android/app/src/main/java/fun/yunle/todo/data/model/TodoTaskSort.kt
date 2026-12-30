@@ -5,7 +5,7 @@ import java.time.LocalDate
 
 enum class TodoSortMode(val key: String, val label: String) {
     DEFAULT("default", "默认排序"),
-    MANUAL("manual", "自定义排序"),
+    MANUAL("manual", "手动排序"),
     DUE_DATE("due", "按截止日期"),
     IMPORTANCE("importance", "按重要性"),
     UPDATED("updated", "最近更新"),

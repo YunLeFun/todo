@@ -689,8 +689,17 @@ struct TaskListView: View {
             }
     }
 
+    private func reorderUnavailableReason(_ state: TodoTaskListState) -> String? {
+        if filter == .planned { return "请在待办所在的个人清单中调整顺序" }
+        if tagFilter != .all { return "请先清除标签筛选，再调整顺序" }
+        if state.activeTasks.count < 2 { return "至少需要两条未完成的待办才能调整顺序" }
+        if viewMode != .flat { return "先切换到「平铺」，再点「···」→「调整顺序」" }
+        return nil
+    }
+
     @ToolbarContentBuilder
     private func listToolbar(_ state: TodoTaskListState) -> some ToolbarContent {
+        let reorderReason = reorderUnavailableReason(state)
         if showSidebarTrigger {
             ToolbarItem(placement: .topBarLeading) {
                 Button {
@@ -753,7 +762,11 @@ struct TaskListView: View {
                         Divider()
                     }
 
-                    TodoTaskViewMenu(options: viewScope.binding($viewOptions), planned: filter == .planned)
+                    TodoTaskViewMenu(
+                        options: viewScope.binding($viewOptions),
+                        planned: filter == .planned,
+                        reorderUnavailableReason: reorderReason
+                    )
 
                     if state.hasSelectableTasks {
                         Button("多选待办", systemImage: "checklist") {
@@ -763,7 +776,7 @@ struct TaskListView: View {
                         .accessibilityIdentifier("ios_multiselect_button")
                     }
 
-                    if filter != .planned && state.activeTasks.count > 1 && tagFilter == .all && viewMode == .flat {
+                    if reorderReason == nil {
                         Button("调整顺序", systemImage: "arrow.up.arrow.down.square") {
                             withAnimation(.snappy) {
                                 viewScope.binding($viewOptions).sort.wrappedValue = .manual

@@ -762,6 +762,41 @@ public sealed class TodoRepository : IAsyncDisposable
             cancellationToken);
     }
 
+    internal Task<bool> SaveTaskOrderAsync(
+        IReadOnlyList<TodoTaskItem> tasks, int movedIndex, long expectedGeneration, CancellationToken cancellationToken)
+    {
+        var (store, _, generation, localOnly) = SnapshotPartitionState();
+        if (generation != expectedGeneration)
+            return Task.FromResult(false);
+
+        // Preserve the displayed order even when dragging out of an automatic sort.
+        const double step = 1024;
+        var updates = new Dictionary<string, double>();
+        var remaining = tasks.Where((_, i) => i != movedIndex).Select(t => t.Value.SortOrder).ToArray();
+        if (remaining.All(x => x is double n && double.IsFinite(n))
+            && remaining.Zip(remaining.Skip(1), (a, b) => a < b).All(x => x))
+        {
+            var left = movedIndex > 0 ? remaining[movedIndex - 1] : null;
+            var right = movedIndex < remaining.Length ? remaining[movedIndex] : null;
+            var rank = (left, right) switch
+            {
+                (double a, double b) when b - a >= 1e-4 => a / 2 + b / 2,
+                (double a, null) => a + step,
+                (null, double b) => b - step,
+                _ => double.NaN,
+            };
+            if (double.IsFinite(rank) && (left is null || rank > left) && (right is null || rank < right))
+                updates[tasks[movedIndex].Id] = rank;
+        }
+        if (updates.Count == 0)
+            for (var i = 0; i < tasks.Count; i++)
+                updates[tasks[i].Id] = (i + 1) * step;
+
+        var (createdAtMs, nowIso) = AllocateStamp(updates.Count);
+        return Task.Run(() => store.SaveTaskOrderAsync(tasks, updates, localOnly, createdAtMs, nowIso, cancellationToken),
+            cancellationToken);
+    }
+
     public Task<int> BatchSetTasksImportantAsync(
         IReadOnlyList<string> taskIds,
         bool important,

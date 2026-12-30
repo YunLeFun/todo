@@ -1017,6 +1017,27 @@ extension TodoRepositoryTests {
     }
 
     @MainActor
+    func testRenameChecklistStepPreservesCompletionAndOtherSteps() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+        let task = try XCTUnwrap(repo.createTask(title: "编辑步骤"))
+        let first = try XCTUnwrap(repo.addChecklistItem(taskId: task.id, displayName: "原文"))
+        let id = try XCTUnwrap(first.value.checklistItems.first?.id)
+        _ = repo.toggleChecklistItem(taskId: task.id, itemIndex: 0)
+        _ = repo.addChecklistItem(taskId: task.id, displayName: "新增")
+        let updated = try XCTUnwrap(repo.updateTask(taskId: task.id, checklistChanges: [
+            .renamed(id: id, displayName: "修改后"),
+            .renamed(id: "deleted", displayName: "已删除"),
+        ]))
+        XCTAssertEqual(updated.value.checklistItems.map(\.displayName), ["修改后", "新增"])
+        XCTAssertEqual(updated.value.checklistItems.map(\.isChecked), [true, false])
+        XCTAssertEqual(updated.value.checklistItems.first?.id, id)
+    }
+
+    @MainActor
     func testReorderChecklistItemsAndApplyReorderDeltaPreservesRemoteAdditions() throws {
         let (repo, store, defaults, suite, url) = try makeRepo()
         defer {

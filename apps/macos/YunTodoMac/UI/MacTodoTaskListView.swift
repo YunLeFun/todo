@@ -1,4 +1,25 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+nonisolated struct MacTaskDrag: Codable, Transferable {
+    let id: String
+    let uid: String
+    let route: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "fun.yunle.todo.personal-task", conformingTo: .item))
+            .visibility(.ownProcess)
+    }
+
+    @MainActor
+    func move(in tasks: [TodoTaskItem], to offset: Int, scope: TodoTaskViewScope, repository: TodoRepository) -> Bool {
+        guard uid == repository.activeUid, uid == scope.uid, route == scope.route,
+              (0...tasks.count).contains(offset),
+              let source = tasks.firstIndex(where: { $0.id == id }),
+              offset != source, offset != source + 1 else { return false }
+        return repository.reorderTasks(orderedTasks: tasks, fromOffsets: IndexSet(integer: source), toOffset: offset)
+    }
+}
 
 struct MacTodoTaskListView: View {
     let filter: TodoFilter
@@ -66,6 +87,16 @@ struct MacTodoTaskListView: View {
 
     private var sortMode: TodoSortMode { viewOptions.sort }
     private var viewMode: TodoTaskViewMode { viewOptions.group }
+
+    private var reorderUnavailableReason: String? {
+        if filter == .planned { return "请在待办所在的个人清单中调整顺序" }
+        if viewMode != .flat { return "切换到「平铺」后，拖动未完成的待办调整顺序" }
+        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请先清除搜索内容，再拖动待办" }
+        if tagFilter != .all { return "请先清除标签筛选，再拖动待办" }
+        if isMultiSelectMode { return "请先退出多选，再拖动待办" }
+        if !coordinator.lingerStore.isEmpty { return "请等待完成动画结束后再拖动待办" }
+        return nil
+    }
 
     private var hasBanners: Bool {
         !container.repository.syncState.notices.isEmpty || container.authSnapshot.status == .reauthRequired
@@ -217,6 +248,14 @@ struct MacTodoTaskListView: View {
                         deferredReason: state.snapshot.deferredTaskErrors[task.id]
                     )
                 }
+                .dropDestination(for: MacTaskDrag.self) { items, offset in
+                    let current = buildViewState().activeTasks
+                    guard items.count == 1, let drag = items.first, reorderUnavailableReason == nil,
+                          state.activeTasks.map(\.id) == current.map(\.id),
+                          drag.move(in: current, to: offset, scope: viewScope, repository: container.repository)
+                    else { return }
+                    viewScope.binding($viewOptions).sort.wrappedValue = .manual
+                }
             }
         }
 
@@ -298,7 +337,11 @@ struct MacTodoTaskListView: View {
                 }
             }
 
-            TodoTaskViewMenu(options: viewScope.binding($viewOptions), planned: filter == .planned)
+            TodoTaskViewMenu(
+                options: viewScope.binding($viewOptions),
+                planned: filter == .planned,
+                reorderUnavailableReason: reorderUnavailableReason
+            )
 
             if container.authSnapshot.status == .authenticated,
                let issue = MacSyncIssue(offline: container.isOffline, state: container.repository.syncState, snapshot: state.snapshot) {
@@ -1078,7 +1121,7 @@ struct MacTodoTaskListView: View {
             selected: isMultiSelectMode ? isSelectedForBatch : (selection == .personalTask(task.id)),
             focused: isTaskListFocused
         ))
-        .draggable(isMultiSelectMode ? "" : "task:\(task.id)")
+        .draggable(MacTaskDrag(id: isMultiSelectMode ? "" : task.id, uid: viewScope.uid, route: viewScope.route))
         .tag(MacTodoSelection.personalTask(task.id))
         .contextMenu {
             Button(task.value.isCompleted ? "标为未完成" : "标记完成") {

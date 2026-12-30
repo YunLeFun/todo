@@ -42,6 +42,7 @@ struct TaskDetailSheet: View {
     private enum FocusField: Hashable {
         case title
         case note
+        case step(String)
     }
 
     @FocusState private var focusedField: FocusField?
@@ -86,7 +87,7 @@ struct TaskDetailSheet: View {
     @State private var confirmDelete = false
     @State private var saveErrorMessage: String?
     @State private var notificationDeniedHint: String?
-    @State private var checklistCelebrationTriggers: [String: Int] = [:]
+    @State private var stepNameDrafts: [String: String] = [:]
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var attachmentLoadError: String?
 
@@ -267,13 +268,6 @@ struct TaskDetailSheet: View {
                 }
 
                 Section {
-                    if !checklistRows.isEmpty {
-                        let done = checklistRows.filter(\.item.isChecked).count
-                        ProgressView(value: Double(done), total: Double(checklistRows.count))
-                            .tint(TodoColors.accent)
-                            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                    }
-
                     ForEach(checklistRows) { row in
                         let item = row.item
                         let rowIndex = checklistRows.firstIndex(where: { $0.id == row.id })
@@ -291,26 +285,24 @@ struct TaskDetailSheet: View {
                                 size: 20,
                                 hitTargetSize: 32,
                                 celebrationStyle: .subtle,
-                                celebrationTrigger: checklistCelebrationTriggers[row.id, default: 0],
                                 accessibilityLabel: item.displayName
                             ) {
                                 toggleChecklistRow(row)
                             }
+                            .accessibilityIdentifier("checklist_toggle_\(row.id)")
 
-                            Button {
-                                if !item.isChecked {
-                                    checklistCelebrationTriggers[row.id, default: 0] += 1
-                                }
-                                toggleChecklistRow(row)
-                            } label: {
-                                Text(item.displayName)
-                                    .strikethrough(item.isChecked, color: .secondary)
-                                    .foregroundStyle(item.isChecked ? .secondary : .primary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.borderless)
-                            .tint(.primary)
+                            TextField("子步骤", text: Binding(
+                                get: { stepNameDrafts[row.id] ?? item.displayName },
+                                set: { stepNameDrafts[row.id] = $0 }
+                            ), axis: .vertical)
+                            .focused($focusedField, equals: .step(row.id))
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .strikethrough(item.isChecked && focusedField != .step(row.id), color: .secondary)
+                            .foregroundStyle(item.isChecked ? .secondary : .primary)
+                            .submitLabel(.done)
+                            .onSubmit { focusedField = nil }
+                            .accessibilityIdentifier("checklist_title_\(row.id)")
 
                             Button(role: .destructive) {
                                 removeChecklistRow(row)
@@ -323,6 +315,7 @@ struct TaskDetailSheet: View {
                             .buttonStyle(.borderless)
                             .accessibilityLabel("删除子步骤「\(item.displayName)」")
                         }
+                        .listRowSeparator(row.id == checklistRows.last?.id ? .hidden : .automatic, edges: .bottom)
                         .accessibilityIdentifier("checklist_row_\(row.id)")
                         .accessibilityAction(named: "上移") {
                             moveChecklistRow(row, direction: -1)
@@ -375,6 +368,7 @@ struct TaskDetailSheet: View {
                         .buttonStyle(.borderless)
                         .disabled(newStepText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+                    .listRowSeparator(.hidden, edges: .top)
                 } header: {
                     HStack(spacing: 8) {
                         Text("子步骤")
@@ -899,6 +893,8 @@ struct TaskDetailSheet: View {
                     flushTitle(revertIfEmpty: true)
                 } else if previous == .note && current != .note {
                     flushNote()
+                } else if case .step(let id) = previous {
+                    flushStepName(id)
                 }
             }
             .onChange(of: task) { _, latest in
@@ -1052,6 +1048,30 @@ struct TaskDetailSheet: View {
         .foregroundStyle(.primary)
     }
 
+    @discardableResult
+    private func flushStepName(_ id: String) -> Bool {
+        guard let draft = stepNameDrafts[id] else { return true }
+        let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let index = checklistRows.firstIndex(where: { $0.id == id }),
+              !name.isEmpty, name != checklistRows[index].item.displayName else {
+            stepNameDrafts[id] = nil
+            return true
+        }
+
+        let saved: Bool
+        if let stepId = checklistRows[index].item.id, !stepId.isEmpty {
+            saved = commitImmediatePatch(checklistChanges: [.renamed(id: stepId, displayName: name)])
+        } else {
+            var items = checklistRows.map(\.item)
+            items[index].displayName = name
+            saved = commitImmediatePatch(checklistItems: .set(items))
+        }
+        guard saved else { return false }
+        checklistRows[index].item.displayName = name
+        stepNameDrafts[id] = nil
+        return true
+    }
+
     private func toggleChecklistRow(_ row: ChecklistDraftRow) {
         guard let index = checklistRows.firstIndex(where: { $0.id == row.id }) else { return }
         let targetChecked = !checklistRows[index].item.isChecked
@@ -1096,6 +1116,7 @@ struct TaskDetailSheet: View {
         }
         guard saved else { return }
         checklistRows = updatedRows
+        stepNameDrafts[row.id] = nil
         pendingChecklistChanges.removeAll()
         checklistFullArrayDirty = false
     }
@@ -1347,6 +1368,7 @@ struct TaskDetailSheet: View {
             || titleDirty
             || noteDirty
             || !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !stepNameDrafts.isEmpty
             || !pendingChecklistChanges.isEmpty
             || checklistFullArrayDirty
     }
@@ -1356,6 +1378,9 @@ struct TaskDetailSheet: View {
         textSaveTask?.cancel()
         guard flushTitle(revertIfEmpty: true) else { return false }
         guard flushNote() else { return false }
+        for id in stepNameDrafts.keys {
+            guard flushStepName(id) else { return false }
+        }
         let pendingTagRaw = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !pendingTagRaw.isEmpty {
             let mergeResult = TodoTagHelper.mergeNewTag(existing: tags, rawInput: pendingTagRaw)

@@ -82,7 +82,7 @@ struct MacTodoSidebarView: View {
                     badgeTone: .secondary,
                     isDropTargeted: dropTargetedTaskKey == "inbox"
                 )
-                .dropDestination(for: String.self) { items, _ in
+                .dropDestination(for: MacTaskDrag.self) { items, _ in
                     handleTaskDrop(items: items, ontoListId: nil)
                 } isTargeted: { targeted in
                     if targeted {
@@ -390,7 +390,7 @@ struct MacTodoSidebarView: View {
             moveActions(.list(drag), groupId: list.sidebarGroup?.id, siblings: layout.siblings(in: list.sidebarGroup?.id))
         }
         .draggable(drag)
-        .dropDestination(for: String.self) { items, _ in
+        .dropDestination(for: MacTaskDrag.self) { items, _ in
             handleTaskDrop(items: items, ontoListId: list.id)
         } isTargeted: { targeted in
             if targeted {
@@ -493,10 +493,10 @@ struct MacTodoSidebarView: View {
         }
     }
 
-    private func handleTaskDrop(items: [String], ontoListId targetListId: String?) -> Bool {
-        guard let payload = items.first, payload.hasPrefix("task:") else { return false }
-        let taskId = String(payload.dropFirst("task:".count))
+    private func handleTaskDrop(items: [MacTaskDrag], ontoListId targetListId: String?) -> Bool {
         let repo = container.repository
+        guard items.count == 1, let drag = items.first, drag.uid == repo.activeUid else { return false }
+        let taskId = drag.id
         guard let task = repo.getTask(taskId: taskId) else { return false }
         let previousListId = task.value.listId
         let originatingUid = repo.activeUid
