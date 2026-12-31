@@ -1022,7 +1022,7 @@
                                             DragItemsCompleted="OnChecklistDragItemsCompleted">
                                             <ListView.ItemTemplate>
                                                 <DataTemplate x:DataType="models:TodoChecklistItem">
-                                                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6" Padding="0,2" Background="Transparent" PointerEntered="OnChecklistStepRowPointerEntered" PointerExited="OnChecklistStepRowPointerExited">
+                                                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="6" Padding="0,2" Background="Transparent" PointerEntered="OnChecklistStepRowPointerEntered" PointerExited="OnChecklistStepRowPointerExited">
                                                         <Grid.ContextFlyout>
                                                             <MenuFlyout>
                                                                 <MenuFlyoutItem Text="上移步骤" Click="OnMoveChecklistStepUpClick" />
@@ -1035,17 +1035,19 @@
                                                             <FontIcon Glyph="{x:Bind CheckGlyph}" FontSize="11" />
                                                         </Button>
                                                         <TextBox Grid.Column="1" Text="{x:Bind DisplayName, Mode=OneWay}" BorderThickness="0" Background="Transparent" Padding="4,2" TextWrapping="Wrap" AcceptsReturn="False" VerticalAlignment="Top" AutomationProperties.AutomationId="ChecklistStepInput" AutomationProperties.Name="子步骤名称" GotFocus="OnChecklistStepTextGotFocus" TextChanged="OnChecklistStepTextChanged" TextCompositionStarted="OnChecklistStepTextCompositionStarted" TextCompositionEnded="OnChecklistStepTextCompositionEnded" KeyDown="OnChecklistStepTextKeyDown" LostFocus="OnChecklistStepTextLostFocus" />
-                                                        <StackPanel Tag="StepRowActions" Grid.Column="2" Orientation="Horizontal" Spacing="2" Margin="0,2,0,0" VerticalAlignment="Top" Visibility="Collapsed">
-                                                            <Button Padding="3" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="上移步骤" AutomationProperties.AutomationId="ChecklistMoveUpBtn" AutomationProperties.Name="上移步骤" Click="OnMoveChecklistStepUpClick">
-                                                                <FontIcon Glyph="&#xE70E;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                                            </Button>
-                                                            <Button Padding="3" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="下移步骤" AutomationProperties.AutomationId="ChecklistMoveDownBtn" AutomationProperties.Name="下移步骤" Click="OnMoveChecklistStepDownClick">
-                                                                <FontIcon Glyph="&#xE70D;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                                            </Button>
-                                                            <Button Padding="4" Background="Transparent" BorderThickness="0" Tag="{x:Bind Id}" ToolTipService.ToolTip="删除子步骤" AutomationProperties.AutomationId="ChecklistDeleteBtn" AutomationProperties.Name="删除子步骤" Click="OnRemoveChecklistStepClick">
-                                                                <FontIcon Glyph="&#xE711;" FontSize="11" />
-                                                            </Button>
-                                                        </StackPanel>
+                                                        <Border Tag="StepRowActions" Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,1,0,0" Padding="4,1" CornerRadius="10" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" Visibility="Collapsed">
+                                                            <StackPanel Orientation="Horizontal" Spacing="2">
+                                                                <Button Padding="3" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="上移步骤" AutomationProperties.AutomationId="ChecklistMoveUpBtn" AutomationProperties.Name="上移步骤" Click="OnMoveChecklistStepUpClick">
+                                                                    <FontIcon Glyph="&#xE70E;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                                </Button>
+                                                                <Button Padding="3" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="下移步骤" AutomationProperties.AutomationId="ChecklistMoveDownBtn" AutomationProperties.Name="下移步骤" Click="OnMoveChecklistStepDownClick">
+                                                                    <FontIcon Glyph="&#xE70D;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                                </Button>
+                                                                <Button Padding="4" Background="Transparent" BorderThickness="0" Tag="{x:Bind Id}" ToolTipService.ToolTip="删除子步骤" AutomationProperties.AutomationId="ChecklistDeleteBtn" AutomationProperties.Name="删除子步骤" Click="OnRemoveChecklistStepClick">
+                                                                    <FontIcon Glyph="&#xE711;" FontSize="11" />
+                                                                </Button>
+                                                            </StackPanel>
+                                                        </Border>
                                                     </Grid>
                                                 </DataTemplate>
                                             </ListView.ItemTemplate>
@@ -1276,7 +1278,7 @@
                                         DragItemsCompleted="OnSharedChecklistDragItemsCompleted">
                                         <ListView.ItemTemplate>
                                             <DataTemplate x:DataType="models:TodoChecklistItem">
-                                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6" Padding="0,2" Background="Transparent" PointerEntered="OnChecklistStepRowPointerEntered" PointerExited="OnChecklistStepRowPointerExited">
+                                                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="6" Padding="0,2" Background="Transparent" PointerEntered="OnChecklistStepRowPointerEntered" PointerExited="OnChecklistStepRowPointerExited">
                                                     <Grid.ContextFlyout>
                                                         <MenuFlyout>
                                                             <MenuFlyoutItem Text="上移步骤" Click="OnMoveSharedChecklistStepUpClick" />
@@ -1289,17 +1291,19 @@
                                                         <FontIcon Glyph="{x:Bind CheckGlyph}" FontSize="11" />
                                                     </Button>
                                                     <TextBox Grid.Column="1" Text="{x:Bind DisplayName, Mode=OneWay}" BorderThickness="0" Background="Transparent" Padding="4,2" TextWrapping="Wrap" AcceptsReturn="False" VerticalAlignment="Top" AutomationProperties.AutomationId="SharedChecklistStepInput" AutomationProperties.Name="子步骤名称" GotFocus="OnSharedChecklistStepTextGotFocus" TextChanged="OnSharedChecklistStepTextChanged" TextCompositionStarted="OnChecklistStepTextCompositionStarted" TextCompositionEnded="OnChecklistStepTextCompositionEnded" KeyDown="OnSharedChecklistStepTextKeyDown" LostFocus="OnSharedChecklistStepTextLostFocus" />
-                                                    <StackPanel Tag="StepRowActions" Grid.Column="2" Orientation="Horizontal" Spacing="2" Margin="0,2,0,0" VerticalAlignment="Top" Visibility="Collapsed">
-                                                        <Button Padding="3" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="上移步骤" AutomationProperties.AutomationId="SharedChecklistMoveUpBtn" AutomationProperties.Name="上移步骤" Click="OnMoveSharedChecklistStepUpClick">
-                                                            <FontIcon Glyph="&#xE70E;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                                        </Button>
-                                                        <Button Padding="3" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="下移步骤" AutomationProperties.AutomationId="SharedChecklistMoveDownBtn" AutomationProperties.Name="下移步骤" Click="OnMoveSharedChecklistStepDownClick">
-                                                            <FontIcon Glyph="&#xE70D;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                                        </Button>
-                                                        <Button Padding="4" Background="Transparent" BorderThickness="0" Tag="{x:Bind Id}" ToolTipService.ToolTip="删除子步骤" AutomationProperties.AutomationId="SharedChecklistDeleteBtn" AutomationProperties.Name="删除子步骤" Click="OnRemoveSharedChecklistStepClick">
-                                                            <FontIcon Glyph="&#xE711;" FontSize="11" />
-                                                        </Button>
-                                                    </StackPanel>
+                                                    <Border Tag="StepRowActions" Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,1,0,0" Padding="4,1" CornerRadius="10" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" Visibility="Collapsed">
+                                                        <StackPanel Orientation="Horizontal" Spacing="2">
+                                                            <Button Padding="3" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="上移步骤" AutomationProperties.AutomationId="SharedChecklistMoveUpBtn" AutomationProperties.Name="上移步骤" Click="OnMoveSharedChecklistStepUpClick">
+                                                                <FontIcon Glyph="&#xE70E;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                            </Button>
+                                                            <Button Padding="3" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="下移步骤" AutomationProperties.AutomationId="SharedChecklistMoveDownBtn" AutomationProperties.Name="下移步骤" Click="OnMoveSharedChecklistStepDownClick">
+                                                                <FontIcon Glyph="&#xE70D;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                            </Button>
+                                                            <Button Padding="4" Background="Transparent" BorderThickness="0" Tag="{x:Bind Id}" ToolTipService.ToolTip="删除子步骤" AutomationProperties.AutomationId="SharedChecklistDeleteBtn" AutomationProperties.Name="删除子步骤" Click="OnRemoveSharedChecklistStepClick">
+                                                                <FontIcon Glyph="&#xE711;" FontSize="11" />
+                                                            </Button>
+                                                        </StackPanel>
+                                                    </Border>
                                                 </Grid>
                                             </DataTemplate>
                                         </ListView.ItemTemplate>

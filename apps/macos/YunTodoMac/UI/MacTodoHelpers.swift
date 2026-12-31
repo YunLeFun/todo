@@ -394,6 +394,23 @@ extension View {
         }
     }
 
+    /// 浮在内容行之上的交互操作胶囊（例如子步骤 hover 操作栏）。
+    /// macOS 26+ 使用原生 Liquid Glass，不再手叠描边与阴影；旧系统回退 `.regularMaterial`。
+    @ViewBuilder
+    func macFloatingActionCapsule() -> some View {
+        if #available(macOS 26, *) {
+            self.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            self
+                .background(.regularMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.08), radius: 3, x: 0, y: 1)
+        }
+    }
+
     func macQuickAddSurface(isFocused: Bool) -> some View {
         // 为标签和小号“添加”按钮预留行高，避免它们出现时输入栏跳动。
         frame(minHeight: 20)

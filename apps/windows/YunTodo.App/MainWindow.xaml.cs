@@ -5966,7 +5966,7 @@ public sealed partial class MainWindow : Window
 
     private bool HasActiveSharedStepDraft => _activeChecklistStepDraft is { IsShared: true, IsDirty: true };
 
-    private static StackPanel? FindStepRowActionsPanel(DependencyObject? element)
+    private static FrameworkElement? FindStepRowActionsPanel(DependencyObject? element)
     {
         var current = element;
         while (current is not null)
@@ -5975,8 +5975,8 @@ public sealed partial class MainWindow : Window
             {
                 foreach (var child in grid.Children)
                 {
-                    if (child is StackPanel panel && string.Equals(panel.Tag as string, "StepRowActions", StringComparison.Ordinal))
-                        return panel;
+                    if (child is FrameworkElement actions && string.Equals(actions.Tag as string, "StepRowActions", StringComparison.Ordinal))
+                        return actions;
                 }
             }
             current = VisualTreeHelper.GetParent(current);

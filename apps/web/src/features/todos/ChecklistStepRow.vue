@@ -372,7 +372,7 @@ onBeforeUnmount(() => {
     @contextmenu="handleContextMenu"
   >
     <div
-      class="flex items-start"
+      class="flex items-start relative"
       :class="variant === 'shared' ? 'gap-1.5' : 'gap-2'"
     >
       <button
@@ -438,11 +438,11 @@ onBeforeUnmount(() => {
       />
 
       <div
-        class="flex shrink-0 transition-opacity items-center"
+        class="flex shrink-0 transition-opacity duration-120 items-center [@media(hover:hover)]:px-1 [@media(hover:hover)]:py-0.5 [@media(hover:hover)]:border [@media(hover:hover)]:border-border/70 [@media(hover:hover)]:rounded-ylf-pill [@media(hover:hover)]:bg-surface/95 [@media(hover:hover)]:shadow-xs [@media(hover:hover)]:right-0 [@media(hover:hover)]:top-0 [@media(hover:hover)]:absolute [@media(hover:hover)]:z-10 [@media(hover:hover)]:backdrop-blur-xs"
         :class="[
           isFocused
             ? '[@media(hover:hover)]:hidden'
-            : '[@media(hover:hover)]:w-0 [@media(hover:hover)]:overflow-hidden [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:group-hover:w-auto [@media(hover:hover)]:group-hover:overflow-visible [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-hover:pointer-events-auto [@media(hover:hover)]:focus-within:w-auto [@media(hover:hover)]:focus-within:overflow-visible [@media(hover:hover)]:focus-within:opacity-100 [@media(hover:hover)]:focus-within:pointer-events-auto',
+            : '[@media(hover:hover)]:opacity-0 [@media(hover:hover)]:pointer-events-none [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-hover:pointer-events-auto [@media(hover:hover)]:focus-within:opacity-100 [@media(hover:hover)]:focus-within:pointer-events-auto',
         ]"
       >
         <button

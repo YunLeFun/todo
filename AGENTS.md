@@ -38,6 +38,7 @@
 ## 平台合规注意事项
 
 - **Apple（iOS / macOS）外链与审核规范**：App 内跳往网页版等外部链接（如放在「设置 → 关于」）必须使用中性文案，避免出现会员购买、扩容或付费导流表述，确保符合 App Store / Mac App Store 审核规范（3.1.1 / 3.1.3）。支持账号系统时，必须在应用内保留账号注销入口（`YunleAccountDeletionView`）。
+- **Apple（iOS / macOS）Liquid Glass 规范**：`macOS 26+` / `iOS 26+` 仅在浮动导航、工具栏或内容之上的浮层控件使用 Liquid Glass，不对普通列表行、表单正文或卡片内容滥用；统一复用 `apps/macos/YunTodoMac/UI/MacTodoHelpers.swift` 与 `apps/ios/YunTodo/UI/Theme/BottomComposerChrome.swift` 封装，不在新系统上手写 `.regularMaterial` 叠加手动阴影/描边，旧系统保持优雅回退。
 
 ## AI 调试与验收约定
 

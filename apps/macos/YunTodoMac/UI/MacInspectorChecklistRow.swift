@@ -61,7 +61,8 @@ struct MacInspectorChecklistRow<FocusValue: Hashable>: View {
                 .onSubmit(onSubmit)
                 .onExitCommand(perform: onRevert)
                 .accessibilityIdentifier("\(idPrefix)_title_\(stepKey)")
-
+        }
+        .overlay(alignment: .topTrailing) {
             if isHovering && !isFocused {
                 HStack(spacing: 4) {
                     if canReorder {
@@ -95,9 +96,14 @@ struct MacInspectorChecklistRow<FocusValue: Hashable>: View {
                     .accessibilityLabel("删除子步骤 \(displayName)")
                     .help("删除子步骤")
                 }
-                .padding(.top, 2)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .macFloatingActionCapsule()
+                .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: 0.12), value: isHovering)
+        .animation(.easeInOut(duration: 0.12), value: isFocused)
         .contentShape(Rectangle())
         .onHover { hovering in
             isHovering = hovering
