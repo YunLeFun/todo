@@ -1,9 +1,11 @@
+import process from 'node:process'
 import { fileURLToPath, URL } from 'node:url'
 import vue from '@vitejs/plugin-vue'
 import UnoCSS from 'unocss/vite'
 import { defineConfig, loadEnv } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
 import edgeone from '../../edgeone.json'
+import { collectWebBuildInfo } from './web-version'
 
 const DEFAULT_AUTH_ORIGIN = 'https://auth.yunle.fun'
 const DEFAULT_API_ORIGIN = 'https://todo-api.yunle.fun'
@@ -61,8 +63,16 @@ export default defineConfig(({ mode }) => {
   const apiOrigin = parseOrigin(env.VITE_TODO_API_ORIGIN) ?? DEFAULT_API_ORIGIN
   const attachmentOrigin = parseOrigin(env.VITE_TODO_ATTACHMENT_ORIGIN)
   const hasRuntimeConfigEndpoint = Boolean(env.VITE_RUNTIME_CONFIG_ENDPOINT?.trim())
+  const webBuildInfo = collectWebBuildInfo(envDir, {
+    ...process.env,
+    ...env,
+  })
 
   return {
+    define: {
+      __TODO_WEB_VERSION__: JSON.stringify(webBuildInfo.version),
+      __TODO_WEB_COMMIT_SHA__: JSON.stringify(webBuildInfo.commitSha),
+    },
     plugins: [
       {
         name: 'edgeone-direct-upload',

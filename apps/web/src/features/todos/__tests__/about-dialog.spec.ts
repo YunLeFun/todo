@@ -26,6 +26,7 @@ function mountAboutDialog() {
 describe('aboutDialog', () => {
   afterEach(() => {
     setRuntimeConfigOverride(null)
+    vi.unstubAllEnvs()
     vi.restoreAllMocks()
   })
 
@@ -96,6 +97,45 @@ describe('aboutDialog', () => {
     }
     finally {
       cleanup()
+    }
+  })
+
+  it('displays resolved version and copies version string on click', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    })
+
+    const first = mountAboutDialog()
+    try {
+      await nextTick()
+      const versionEl = document.body.querySelector('[data-testid="about-app-version"]')
+      expect(versionEl?.textContent?.trim()).toMatch(/^v\d+\.\d+\.\d+/)
+    }
+    finally {
+      first.cleanup()
+    }
+
+    vi.stubEnv('VITE_APP_VERSION', 'web-v0.1.15')
+    vi.stubEnv('VITE_APP_COMMIT_SHA', 'ABCDEF123456')
+
+    const second = mountAboutDialog()
+    try {
+      await nextTick()
+      const versionEl = document.body.querySelector('[data-testid="about-app-version"]')
+      expect(versionEl?.textContent?.trim()).toBe('v0.1.15 (abcdef1)')
+
+      const versionRow = document.body.querySelector('[data-testid="about-version-row"]') as HTMLButtonElement | null
+      expect(versionRow).not.toBeNull()
+      versionRow!.click()
+      await nextTick()
+      await Promise.resolve()
+
+      expect(writeText).toHaveBeenCalledWith('v0.1.15 (abcdef1)')
+    }
+    finally {
+      second.cleanup()
     }
   })
 })

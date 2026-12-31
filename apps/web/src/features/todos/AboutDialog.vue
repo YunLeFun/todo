@@ -9,6 +9,7 @@ import {
   DialogTitle,
 } from 'reka-ui'
 import { computed, onBeforeUnmount, ref } from 'vue'
+import { getWebAppVersionInfo } from '@/config/app-version'
 import { getTodoClientDownloadsConfig } from '@/config/env'
 import {
   DEFAULT_PRIVACY_POLICY_URL,
@@ -21,47 +22,77 @@ import { useToast } from './use-toast'
 const open = defineModel<boolean>('open', { required: true })
 
 const downloadsConfig = computed(() => getTodoClientDownloadsConfig())
+const appVersionInfo = computed(() => getWebAppVersionInfo())
 const works = computed(() => getYunleAppCatalog('todo'))
 const { showToast } = useToast()
 
 const copiedOfficialAccount = ref<string | null>(null)
+const copiedVersion = ref(false)
 let copiedResetTimer: ReturnType<typeof setTimeout> | null = null
+let copiedVersionResetTimer: ReturnType<typeof setTimeout> | null = null
 
 onBeforeUnmount(() => {
   if (copiedResetTimer !== null) {
     clearTimeout(copiedResetTimer)
     copiedResetTimer = null
   }
+  if (copiedVersionResetTimer !== null) {
+    clearTimeout(copiedVersionResetTimer)
+    copiedVersionResetTimer = null
+  }
 })
 
-async function copyOfficialAccount(account = OFFICIAL_WECHAT_ACCOUNT): Promise<void> {
-  let copied = false
+async function copyText(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {
-      await navigator.clipboard.writeText(account)
-      copied = true
+      await navigator.clipboard.writeText(text)
+      return true
     }
     catch {
-      copied = false
+      // Fall through to execCommand fallback.
     }
   }
-  if (!copied && typeof document !== 'undefined') {
+  if (typeof document !== 'undefined') {
     const textarea = document.createElement('textarea')
-    textarea.value = account
+    textarea.value = text
     textarea.setAttribute('readonly', '')
     textarea.style.position = 'fixed'
     textarea.style.opacity = '0'
     document.body.appendChild(textarea)
     textarea.select()
     try {
-      copied = document.execCommand('copy')
+      return document.execCommand('copy')
     }
     catch {
-      copied = false
+      return false
     }
-    textarea.remove()
+    finally {
+      textarea.remove()
+    }
   }
+  return false
+}
 
+async function copyVersion(): Promise<void> {
+  const versionText = appVersionInfo.value.display
+  const copied = await copyText(versionText)
+  copiedVersion.value = copied
+  if (copiedVersionResetTimer !== null)
+    clearTimeout(copiedVersionResetTimer)
+  copiedVersionResetTimer = setTimeout(() => {
+    copiedVersion.value = false
+  }, 4000)
+
+  showToast({
+    message: copied
+      ? `已复制版本号「${versionText}」`
+      : `当前版本：${versionText}`,
+    tone: copied ? 'success' : 'default',
+  })
+}
+
+async function copyOfficialAccount(account = OFFICIAL_WECHAT_ACCOUNT): Promise<void> {
+  const copied = await copyText(account)
   copiedOfficialAccount.value = account
   if (copiedResetTimer !== null)
     clearTimeout(copiedResetTimer)
@@ -115,6 +146,20 @@ async function copyOfficialAccount(account = OFFICIAL_WECHAT_ACCOUNT): Promise<v
 
         <div class="p-6 pt-4 overflow-y-auto space-y-5">
           <div class="border border-border rounded-ylf bg-bg/60 overflow-hidden divide-border divide-y">
+            <button
+              type="button"
+              data-testid="about-version-row"
+              class="text-sm text-fg px-3.5 py-2.5 text-left flex gap-3 w-full cursor-pointer transition-colors items-center hover:bg-bg-soft"
+              @click="copyVersion"
+            >
+              <span class="i-lucide-info text-fg-muted shrink-0 size-4.5" />
+              <span class="flex-1">版本</span>
+              <span class="text-xs text-fg-muted font-mono tabular-nums" data-testid="about-app-version">{{ appVersionInfo.display }}</span>
+              <span
+                class="shrink-0 size-3.5"
+                :class="copiedVersion ? 'i-lucide-check text-emerald-600 dark:text-emerald-400' : 'i-lucide-copy text-fg-subtle'"
+              />
+            </button>
             <a
               v-if="downloadsConfig.landingUrl"
               :href="downloadsConfig.landingUrl"
