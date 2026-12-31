@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import type { TodoTaskItem } from './store'
+import type { ChecklistRenameOutcome } from './ChecklistStepRow.vue'
+import type { ChecklistItemSelector, TodoTaskItem } from './store'
 import type {
   CustomRecurrenceEndMode,
   CustomRecurrenceUnit,
@@ -57,6 +58,7 @@ import {
   TODO_STATUSES,
 } from '@/features/sync'
 import TagColorMenu from '../todos/TagColorMenu.vue'
+import ChecklistStepRow from './ChecklistStepRow.vue'
 import { addDaysToKey, formatCustomDueDateLabel, formatRelativeTimestamp, getNextMondayKey } from './date-utils'
 import { parseListTitle } from './list-title'
 import { isTaskInMyDay, STATUS_LABELS, useTodoStore } from './store'
@@ -833,16 +835,139 @@ async function handleAddStep() {
   }
 }
 
-function getChecklistSelector(items: TodoChecklistItem[], index: number) {
+const pendingIdlessNames = new Map<string, string>()
+
+function getChecklistSelector(items: TodoChecklistItem[], index: number): ChecklistItemSelector {
   const item = items[index]
-  if (item.id)
-    return { id: item.id, displayName: item.displayName }
+  if (!item)
+    return { displayName: '', occurrence: 0, wasUniqueId: false }
+  if (item.id) {
+    let totalSameId = 0
+    let occurrence = 0
+    for (let i = 0; i < items.length; i++) {
+      if (items[i]?.id === item.id) {
+        if (i < index)
+          occurrence++
+        totalSameId++
+      }
+    }
+    return {
+      id: item.id,
+      displayName: item.displayName,
+      occurrence,
+      wasUniqueId: totalSameId === 1,
+    }
+  }
   let occurrence = 0
   for (let i = 0; i < index; i++) {
-    if (!items[i].id && items[i].displayName === item.displayName)
+    if (!items[i]?.id && items[i]?.displayName === item.displayName)
       occurrence++
   }
-  return { displayName: item.displayName, occurrence }
+  return { displayName: item.displayName, occurrence, wasUniqueId: false }
+}
+
+function resolveLiveRowSelector(
+  targetTaskId: string,
+  rowKey: string,
+  items: TodoChecklistItem[],
+  index: number,
+  overrideDisplayName?: string,
+): ChecklistItemSelector {
+  const base = getChecklistSelector(items, index)
+  if (typeof base === 'number' || base.id)
+    return base
+  const effectiveName = overrideDisplayName
+    ?? pendingIdlessNames.get(`${targetTaskId}::${rowKey}`)
+    ?? base.displayName
+  let occurrence = 0
+  for (let i = 0; i < index; i++) {
+    const candidate = items[i]
+    if (!candidate || candidate.id)
+      continue
+    const candidateKey = `${targetTaskId}::${getChecklistStableKey(items, i)}`
+    const candidateEffectiveName = pendingIdlessNames.get(candidateKey) ?? candidate.displayName
+    if (candidateEffectiveName === effectiveName)
+      occurrence++
+  }
+  return { displayName: effectiveName, occurrence, wasUniqueId: false }
+}
+
+function makePersonalStepRenameCommit(
+  originTaskId: string,
+  originUid: string,
+  originSessionId: string | null,
+  originRowKey: string,
+  originSelector: ChecklistItemSelector,
+) {
+  return async (nextName: string, _baseVersion: number | null, expectedPrevDisplayName: string): Promise<ChecklistRenameOutcome> => {
+    if (store.activeUid !== originUid || (sessionId.value ?? null) !== originSessionId)
+      return 'failed'
+    const originTask = store.tasks.find(t => t.id === originTaskId)
+    if (!originTask)
+      return 'failed'
+    const trimmed = nextName.trim()
+    const isIdless = typeof originSelector !== 'number' && !originSelector.id
+    const effectiveSelector: ChecklistItemSelector = isIdless
+      ? {
+          ...originSelector,
+          displayName: expectedPrevDisplayName,
+        }
+      : originSelector
+    const mapKey = `${originTaskId}::${originRowKey}`
+    if (isIdless)
+      pendingIdlessNames.set(mapKey, trimmed)
+    try {
+      const ok = await store.renameChecklistItem(originTaskId, effectiveSelector, trimmed, originUid, originSessionId)
+      if (ok) {
+        markSaved()
+        return 'saved'
+      }
+      if (store.activeUid !== originUid || (sessionId.value ?? null) !== originSessionId)
+        return 'failed'
+      const afterTask = store.tasks.find(t => t.id === originTaskId)
+      const afterItems = afterTask?.value.checklistItems ?? []
+      if (typeof originSelector !== 'number') {
+        if (originSelector.id) {
+          const matches = afterItems.filter(item => item.id === originSelector.id)
+          if (originSelector.wasUniqueId !== false && matches.length === 1) {
+            return matches[0]?.displayName === trimmed
+              ? 'unchanged'
+              : 'failed'
+          }
+          const target = matches[originSelector.occurrence ?? 0]
+          if (target?.displayName === trimmed)
+            return 'unchanged'
+        }
+        else {
+          const matches = afterItems.filter(item => !item.id && item.displayName === trimmed)
+          if (matches[originSelector.occurrence ?? 0]?.displayName === trimmed)
+            return 'unchanged'
+        }
+      }
+      return 'failed'
+    }
+    finally {
+      if (isIdless && pendingIdlessNames.get(mapKey) === trimmed)
+        pendingIdlessNames.delete(mapKey)
+    }
+  }
+}
+
+async function movePersonalStep(index: number, delta: number) {
+  const current = task.value
+  const items = current?.value.checklistItems
+  if (!current || !items)
+    return
+  const toIndex = index + delta
+  if (toIndex < 0 || toIndex >= items.length)
+    return
+  const ok = await store.reorderChecklistItems(
+    current.id,
+    getChecklistSelector(items, index),
+    toIndex,
+  )
+  if (ok)
+    markSaved()
 }
 
 const canReorderChecklist = computed(() => (task.value?.value.checklistItems?.length ?? 0) > 1)
@@ -894,6 +1019,7 @@ watch(
   () => task.value?.id,
   () => {
     checklistReorder.resetState()
+    pendingIdlessNames.clear()
   },
 )
 
@@ -1078,64 +1204,33 @@ async function handleDeleteTask() {
         </div>
 
         <ul v-if="task.value.checklistItems?.length" class="mb-2 divide-border/50 divide-y">
-          <li
+          <ChecklistStepRow
             v-for="(item, index) in task.value.checklistItems"
-            :key="item.id ?? index"
-            :ref="(el) => checklistReorder.setItemRef(index, el)"
-            data-testid="checklist-item"
-            :draggable="canReorderChecklist || undefined"
-            class="group py-1.5 flex gap-2 transition-opacity items-center"
-            :class="checklistReorder.rowIndicatorClass(index)"
-            @dragstart="canReorderChecklist && checklistReorder.onDragStart(index, $event)"
-            @dragover="canReorderChecklist && checklistReorder.onDragOver(index, $event)"
-            @drop="canReorderChecklist && checklistReorder.onDrop(index, $event)"
-            @dragend="checklistReorder.onDragEnd()"
-            @pointerdown="canReorderChecklist && checklistReorder.onRowPointerDown(index, $event)"
-          >
-            <button
-              v-if="canReorderChecklist"
-              type="button"
-              data-testid="checklist-drag-handle"
-              aria-label="拖动调整步骤顺序，或按上下方向键移动"
-              title="拖动排序（或按 ↑/↓ 移动）"
-              class="text-fg-subtle/70 rounded-ylf-2xs shrink-0 grid h-6 w-4.5 cursor-grab transition place-items-center touch-none focus-visible:text-brand hover:text-fg -ml-1 focus-visible:outline-none hover:bg-fg/5 active:cursor-grabbing focus-visible:ring-2 focus-visible:ring-brand/30"
-              @pointerdown="checklistReorder.onHandlePointerDown(index, $event)"
-              @keydown="checklistReorder.onHandleKeydown(index, $event)"
-            >
-              <span class="i-lucide-grip-vertical size-3.5" />
-            </button>
-            <button
-              type="button"
-              role="checkbox"
-              :aria-checked="item.isChecked"
-              :aria-label="`切换子步骤 ${item.displayName}`"
-              class="group/check rounded-ylf-pill shrink-0 grid h-6.5 w-6.5 cursor-pointer transition-transform place-items-center -m-1 active:scale-90"
-              @click="store.toggleChecklistItem(task.id, getChecklistSelector(task.value.checklistItems, index))"
-            >
-              <span
-                class="border-[1.5px] rounded-ylf-pill grid size-4.5 transition-colors place-items-center"
-                :class="item.isChecked
-                  ? 'border-brand bg-brand text-fg-onAccent'
-                  : 'border-border-strong bg-transparent group-hover/check:border-brand'"
-              >
-                <span v-if="item.isChecked" class="i-lucide-check size-2.5" />
-              </span>
-            </button>
-            <span
-              class="text-[13.5px] flex-1 break-words transition-colors"
-              :class="item.isChecked ? 'text-fg-subtle line-through decoration-fg-subtle/50' : 'text-fg'"
-            >
-              {{ item.displayName }}
-            </span>
-            <button
-              type="button"
-              aria-label="删除子步骤"
-              class="touch-visible text-fg-subtle rounded-ylf-2xs opacity-0 grid h-6 w-6 cursor-pointer transition place-items-center focus-visible:opacity-100 [@media(hover:hover)]:hover:text-danger-text [@media(hover:hover)]:hover:bg-danger-soft [@media(hover:hover)]:group-hover:opacity-100"
-              @click="store.removeChecklistItem(task.id, getChecklistSelector(task.value.checklistItems, index))"
-            >
-              <span class="i-lucide-x size-3.5" />
-            </button>
-          </li>
+            :key="`${task.id}::${getChecklistStableKey(task.value.checklistItems ?? [], index)}`"
+            :set-item-ref="(el) => checklistReorder.setItemRef(index, el)"
+            :display-name="item.displayName"
+            :is-checked="item.isChecked"
+            :can-reorder="canReorderChecklist"
+            :can-move-up="index > 0"
+            :can-move-down="index < (task.value.checklistItems?.length ?? 0) - 1"
+            :row-class="checklistReorder.rowIndicatorClass(index)"
+            :on-commit-rename="makePersonalStepRenameCommit(task.id, store.activeUid, sessionId ?? null, getChecklistStableKey(task.value.checklistItems ?? [], index), resolveLiveRowSelector(task.id, getChecklistStableKey(task.value.checklistItems ?? [], index), task.value.checklistItems ?? [], index))"
+            variant="personal"
+            item-test-id="checklist-item"
+            handle-test-id="checklist-drag-handle"
+            input-test-id="checklist-step-input"
+            @toggle="store.toggleChecklistItem(task.id, resolveLiveRowSelector(task.id, getChecklistStableKey(task.value.checklistItems ?? [], index), task.value.checklistItems ?? [], index))"
+            @move-up="movePersonalStep(index, -1)"
+            @move-down="movePersonalStep(index, 1)"
+            @remove="store.removeChecklistItem(task.id, resolveLiveRowSelector(task.id, getChecklistStableKey(task.value.checklistItems ?? [], index), task.value.checklistItems ?? [], index))"
+            @drag-start="(event) => checklistReorder.onDragStart(index, event)"
+            @drag-over="(event) => checklistReorder.onDragOver(index, event)"
+            @drop="(event) => checklistReorder.onDrop(index, event)"
+            @drag-end="checklistReorder.onDragEnd()"
+            @row-pointer-down="(event) => checklistReorder.onRowPointerDown(index, event)"
+            @handle-pointer-down="(event) => checklistReorder.onHandlePointerDown(index, event)"
+            @handle-keydown="(event) => checklistReorder.onHandleKeydown(index, event)"
+          />
         </ul>
 
         <form class="flex gap-2 items-center" @submit.prevent="handleAddStep">

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { ChecklistRenameOutcome } from '../todos/ChecklistStepRow.vue'
 import type { SharedTaskChecklistItem, SharedTaskLinkedResource, SharedTaskRecord, SharedTaskValue } from './types'
 import type { TodoStatus } from '@/features/sync'
 import type { ChecklistReorderEvent } from '@/features/todos/use-checklist-reorder'
@@ -17,6 +18,7 @@ import {
 import { STATUS_LABELS } from '@/features/todos/store'
 import { useChecklistReorder } from '@/features/todos/use-checklist-reorder'
 import { useToast } from '@/features/todos/use-toast'
+import ChecklistStepRow from '../todos/ChecklistStepRow.vue'
 import TagColorMenu from '../todos/TagColorMenu.vue'
 import MemberAvatar from './MemberAvatar.vue'
 import { canDeleteSharedTask, useSharedListsStore } from './store'
@@ -48,6 +50,7 @@ const deleting = shallowRef(false)
 let saveQueue: Promise<unknown> = Promise.resolve()
 let inFlightSaves = 0
 const selfSavedVersionEdges = new Map<string, Map<number, number>>()
+const checklistResetToken = shallowRef(0)
 
 function recordSelfSavedVersionEdge(taskKey: string, fromVersion: number, toVersion: number) {
   if (toVersion <= fromVersion)
@@ -298,16 +301,14 @@ function buildCleanValueFrom(base: SharedTaskValue, overrides: Partial<SharedTas
   return merged
 }
 
-async function saveMutation(
+async function saveMutationForOrigin(
+  targetListId: string,
+  targetTaskId: string,
+  origin: ReturnType<typeof captureOriginScope>,
   buildOrValue: SharedTaskValue | null | ((latest: SharedTaskRecord) => SharedTaskValue | null),
   versionOverride?: number,
   options?: { resolvingConflict?: boolean },
 ): Promise<SharedTaskRecord | null> {
-  const targetListId = listId.value
-  const targetTaskId = task.value?.id
-  if (!targetListId || !targetTaskId)
-    return null
-  const origin = captureOriginScope(targetListId)
   const taskKey = `${targetListId}::${origin.membershipInstanceId ?? ''}::${targetTaskId}`
   const run = async (): Promise<SharedTaskRecord | null> => {
     if (
@@ -353,6 +354,25 @@ async function saveMutation(
   const queued = saveQueue.then(run, run)
   saveQueue = queued.catch(() => null)
   return queued
+}
+
+async function saveMutation(
+  buildOrValue: SharedTaskValue | null | ((latest: SharedTaskRecord) => SharedTaskValue | null),
+  versionOverride?: number,
+  options?: { resolvingConflict?: boolean },
+): Promise<SharedTaskRecord | null> {
+  const targetListId = listId.value
+  const targetTaskId = task.value?.id
+  if (!targetListId || !targetTaskId)
+    return null
+  return await saveMutationForOrigin(
+    targetListId,
+    targetTaskId,
+    captureOriginScope(targetListId),
+    buildOrValue,
+    versionOverride,
+    options,
+  )
 }
 
 async function handleSaveTitle() {
@@ -487,6 +507,63 @@ async function handleToggleStep(stepId: string) {
         ? { ...item, isChecked: !item.isChecked }
         : item
     ))
+    return buildCleanValueFrom(latest.value!, { checklistItems: nextItems })
+  })
+}
+
+function makeSharedStepRenameCommit(originListId: string, originTaskId: string, originStepId: string) {
+  const origin = captureOriginScope(originListId)
+  return async (nextName: string, baseVersion: number | null): Promise<ChecklistRenameOutcome> => {
+    const trimmed = nextName.trim()
+    if (!trimmed || Array.from(trimmed).length > 512)
+      return 'failed'
+
+    let skippedUnchanged = false
+    const saved = await saveMutationForOrigin(
+      originListId,
+      originTaskId,
+      origin,
+      (latest) => {
+        const current = latest.value!.checklistItems ?? []
+        const idx = current.findIndex(item => item.id === originStepId)
+        if (idx === -1)
+          return null
+        if (current[idx]!.displayName === trimmed) {
+          skippedUnchanged = true
+          return null
+        }
+        const nextItems = current.map((item, i) => (
+          i === idx
+            ? { ...item, displayName: trimmed }
+            : item
+        ))
+        return buildCleanValueFrom(latest.value!, { checklistItems: nextItems })
+      },
+      baseVersion ?? undefined,
+    )
+    if (saved)
+      return 'saved'
+    if (skippedUnchanged)
+      return 'unchanged'
+    if (sharedStore.conflictState?.listId === originListId && sharedStore.conflictState?.taskId === originTaskId)
+      return 'conflict'
+    return 'failed'
+  }
+}
+
+async function moveSharedStep(stepId: string, delta: number) {
+  const current = task.value?.value?.checklistItems
+  if (!current || current.length <= 1)
+    return
+  await saveMutation((latest) => {
+    const items = latest.value!.checklistItems ?? []
+    const idx = items.findIndex(item => item.id === stepId)
+    const toIdx = idx + delta
+    if (idx < 0 || toIdx < 0 || toIdx >= items.length)
+      return null
+    const nextItems = [...items]
+    const [moved] = nextItems.splice(idx, 1)
+    nextItems.splice(toIdx, 0, moved!)
     return buildCleanValueFrom(latest.value!, { checklistItems: nextItems })
   })
 }
@@ -722,6 +799,7 @@ async function handleUseLatestFromConflict() {
     dueDateDraft.value = extractDueDateInput(c.serverTask.value) ?? ''
     tagsDraft.value = readTaskValueTags(c.serverTask.value as { tags?: unknown, categories?: unknown })
   }
+  checklistResetToken.value += 1
   if (listId.value)
     await sharedStore.refreshSnapshot(listId.value, { force: true }).catch(() => null)
 }
@@ -909,50 +987,35 @@ async function handleOverwriteFromConflict() {
       <section class="p-3 border border-border/75 rounded-ylf-sm bg-surface space-y-2.5">
         <span class="text-xs text-fg-muted font-medium block">子步骤</span>
         <ul v-if="task.value.checklistItems?.length" class="space-y-1.5">
-          <li
+          <ChecklistStepRow
             v-for="(step, idx) in task.value.checklistItems"
-            :key="step.id"
-            :ref="(el) => sharedChecklistReorder.setItemRef(idx, el)"
-            data-testid="shared-checklist-item"
-            :draggable="canReorderSharedChecklist || undefined"
-            class="text-xs flex gap-1.5 transition-opacity items-center"
-            :class="sharedChecklistReorder.rowIndicatorClass(idx)"
-            @dragstart="canReorderSharedChecklist && sharedChecklistReorder.onDragStart(idx, $event)"
-            @dragover="canReorderSharedChecklist && sharedChecklistReorder.onDragOver(idx, $event)"
-            @drop="canReorderSharedChecklist && sharedChecklistReorder.onDrop(idx, $event)"
-            @dragend="sharedChecklistReorder.onDragEnd()"
-            @pointerdown="canReorderSharedChecklist && sharedChecklistReorder.onRowPointerDown(idx, $event)"
-          >
-            <button
-              v-if="canReorderSharedChecklist"
-              type="button"
-              data-testid="shared-checklist-drag-handle"
-              aria-label="拖动调整步骤顺序，或按上下方向键移动"
-              title="拖动排序（或按 ↑/↓ 移动）"
-              class="text-fg-subtle/70 rounded-ylf-2xs shrink-0 grid h-5 w-4 cursor-grab transition place-items-center touch-none focus-visible:text-brand hover:text-fg -ml-1 focus-visible:outline-none hover:bg-fg/5 active:cursor-grabbing focus-visible:ring-2 focus-visible:ring-brand/30"
-              @pointerdown="sharedChecklistReorder.onHandlePointerDown(idx, $event)"
-              @keydown="sharedChecklistReorder.onHandleKeydown(idx, $event)"
-            >
-              <span class="i-lucide-grip-vertical size-3" />
-            </button>
-            <input
-              type="checkbox"
-              :checked="step.isChecked"
-              class="accent-brand cursor-pointer"
-              @change="handleToggleStep(step.id)"
-            >
-            <span class="flex-1 break-words" :class="step.isChecked ? 'line-through text-fg-muted' : 'text-fg'">
-              {{ step.displayName }}
-            </span>
-            <button
-              type="button"
-              aria-label="删除子步骤"
-              class="text-fg-subtle p-1 cursor-pointer hover:text-danger-text"
-              @click="handleRemoveStep(step.id)"
-            >
-              <span class="i-lucide-x size-3" />
-            </button>
-          </li>
+            :key="`${listId ?? ''}::${task.id}::${step.id}`"
+            :set-item-ref="(el) => sharedChecklistReorder.setItemRef(idx, el)"
+            :display-name="step.displayName"
+            :is-checked="step.isChecked"
+            :can-reorder="canReorderSharedChecklist"
+            :can-move-up="idx > 0"
+            :can-move-down="idx < (task.value.checklistItems?.length ?? 0) - 1"
+            :row-class="sharedChecklistReorder.rowIndicatorClass(idx)"
+            :reset-token="checklistResetToken"
+            :on-commit-rename="makeSharedStepRenameCommit(listId ?? '', task.id, step.id)"
+            :on-start-edit="() => task?.version ?? null"
+            variant="shared"
+            item-test-id="shared-checklist-item"
+            handle-test-id="shared-checklist-drag-handle"
+            input-test-id="shared-checklist-step-input"
+            @toggle="handleToggleStep(step.id)"
+            @move-up="moveSharedStep(step.id, -1)"
+            @move-down="moveSharedStep(step.id, 1)"
+            @remove="handleRemoveStep(step.id)"
+            @drag-start="(event) => sharedChecklistReorder.onDragStart(idx, event)"
+            @drag-over="(event) => sharedChecklistReorder.onDragOver(idx, event)"
+            @drop="(event) => sharedChecklistReorder.onDrop(idx, event)"
+            @drag-end="sharedChecklistReorder.onDragEnd()"
+            @row-pointer-down="(event) => sharedChecklistReorder.onRowPointerDown(idx, event)"
+            @handle-pointer-down="(event) => sharedChecklistReorder.onHandlePointerDown(idx, event)"
+            @handle-keydown="(event) => sharedChecklistReorder.onHandleKeydown(idx, event)"
+          />
         </ul>
         <form class="flex gap-1.5" @submit.prevent="handleAddStep">
           <input

@@ -2,6 +2,102 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum MacPersonalChecklistHelper {
+    struct StepRow: Identifiable, Equatable {
+        let id: String
+        var item: TodoChecklistItem
+    }
+
+    struct StepEditOrigin: Equatable {
+        let id: String?
+        let displayName: String
+        let occurrence: Int
+        let wasUniqueId: Bool
+    }
+
+    static func captureOrigin(items: [TodoChecklistItem], index: Int) -> StepEditOrigin {
+        let item = items[index]
+        if let rawId = item.id, !rawId.isEmpty {
+            let totalSame = items.filter { $0.id == rawId }.count
+            let occurrence = items.prefix(index).filter { $0.id == rawId }.count
+            return StepEditOrigin(id: rawId, displayName: item.displayName, occurrence: occurrence, wasUniqueId: totalSame == 1)
+        }
+        let occurrence = items.prefix(index).filter { ($0.id?.isEmpty != false) && $0.displayName == item.displayName }.count
+        return StepEditOrigin(id: nil, displayName: item.displayName, occurrence: occurrence, wasUniqueId: false)
+    }
+
+    static func resolveTargetIndex(
+        items: [TodoChecklistItem],
+        origin: StepEditOrigin
+    ) -> (index: Int, useUniqueId: String?)? {
+        if let originId = origin.id, !originId.isEmpty {
+            let matches = items.indices.filter { items[$0].id == originId }
+            if origin.wasUniqueId {
+                return matches.count == 1 ? (matches[0], originId) : nil
+            }
+            guard matches.indices.contains(origin.occurrence),
+                  items[matches[origin.occurrence]].displayName == origin.displayName
+            else {
+                return nil
+            }
+            return (matches[origin.occurrence], nil)
+        }
+        var seen = 0
+        for idx in items.indices {
+            if (items[idx].id?.isEmpty != false) && items[idx].displayName == origin.displayName {
+                if seen == origin.occurrence {
+                    return (idx, nil)
+                }
+                seen += 1
+            }
+        }
+        return nil
+    }
+
+    static func buildDraftRows(
+        from items: [TodoChecklistItem],
+        preserving existing: [StepRow]
+    ) -> [StepRow] {
+        var usedExisting = Set<Int>()
+        return items.map { item in
+            let explicitId = item.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let explicitId, !explicitId.isEmpty {
+                let rawCount = items.filter { $0.id == item.id }.count
+                if rawCount == 1 {
+                    if let matchIdx = existing.indices.first(where: {
+                        !usedExisting.contains($0)
+                            && existing[$0].item.id == item.id
+                            && existing.filter({ $0.item.id == item.id }).count == 1
+                    }) {
+                        usedExisting.insert(matchIdx)
+                        return StepRow(id: existing[matchIdx].id, item: item)
+                    }
+                    return StepRow(id: "id:\(explicitId)", item: item)
+                }
+                if let matchIdx = existing.indices.first(where: {
+                    !usedExisting.contains($0)
+                        && existing[$0].item.id == item.id
+                        && existing[$0].item.displayName == item.displayName
+                }) {
+                    usedExisting.insert(matchIdx)
+                    return StepRow(id: existing[matchIdx].id, item: item)
+                }
+                return StepRow(id: "dup:\(UUID().uuidString.lowercased())", item: item)
+            }
+            if let matchIdx = existing.indices.first(where: {
+                !usedExisting.contains($0)
+                    && ($0 < existing.count)
+                    && (existing[$0].item.id?.isEmpty != false)
+                    && existing[$0].item.displayName == item.displayName
+            }) {
+                usedExisting.insert(matchIdx)
+                return StepRow(id: existing[matchIdx].id, item: item)
+            }
+            return StepRow(id: "row:\(UUID().uuidString.lowercased())", item: item)
+        }
+    }
+}
+
 private struct MacPersonalStepDragPayload: Codable {
     let taskId: String
     let stepId: String?
@@ -38,6 +134,7 @@ struct MacTodoInspectorView: View {
     private enum FocusField: Hashable {
         case title
         case note
+        case step(String)
     }
 
     @FocusState private var focusedField: FocusField?
@@ -54,6 +151,10 @@ struct MacTodoInspectorView: View {
     @State private var textSaveTask: Task<Void, Never>?
     @State private var didDelete: Bool = false
     @State private var newStepTitle: String = ""
+    @State private var checklistRows: [MacPersonalChecklistHelper.StepRow] = []
+    @State private var stepNameDrafts: [String: String] = [:]
+    @State private var stepEditOriginals: [String: MacPersonalChecklistHelper.StepEditOrigin] = [:]
+    @State private var stepErrorMessage: String? = nil
     @State private var dropTargetStepIndex: Int?
     @State private var newTagText: String = ""
     @State private var tagErrorMessage: String? = nil
@@ -407,73 +508,69 @@ struct MacTodoInspectorView: View {
             }
 
             Section("子步骤（\(task.value.checklistDone)/\(task.value.checklistTotal)）") {
-                let stepCount = task.value.checklistItems.count
-                ForEach(Array(task.value.checklistItems.enumerated()), id: \.element.localIdentity) { index, item in
-                    HStack(spacing: 6) {
-                        if stepCount > 1 {
-                            Image(systemName: "line.3.horizontal")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .help("拖动以调整步骤顺序")
-                                .accessibilityHidden(true)
-                        }
-
-                        Button {
-                            guard let updated = repo.toggleChecklistItem(taskId: task.id, itemIndex: index),
-                                  updated.value.checklistItems.indices.contains(index) else { return }
-                            if updated.value.checklistItems[index].isChecked {
+                let stepCount = checklistRows.count
+                ForEach(Array(checklistRows.enumerated()), id: \.element.id) { index, row in
+                    let item = row.item
+                    let rowId = row.id
+                    MacInspectorChecklistRow(
+                        stepKey: rowId,
+                        displayName: item.displayName,
+                        isChecked: item.isChecked,
+                        draftText: Binding(
+                            get: { stepNameDrafts[rowId] ?? item.displayName },
+                            set: { next in
+                                if stepEditOriginals[rowId] == nil {
+                                    stepEditOriginals[rowId] = MacPersonalChecklistHelper.captureOrigin(
+                                        items: task.value.checklistItems,
+                                        index: index
+                                    )
+                                }
+                                stepNameDrafts[rowId] = next
+                                if stepErrorMessage != nil, next.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count <= 512 {
+                                    stepErrorMessage = nil
+                                }
+                            }
+                        ),
+                        focusedField: $focusedField,
+                        focusValue: .step(rowId),
+                        canReorder: stepCount > 1,
+                        canMoveUp: index > 0,
+                        canMoveDown: index < stepCount - 1,
+                        idPrefix: "mac_step",
+                        onToggle: {
+                            guard let liveIdx = task.value.checklistItems.indices.contains(index) ? index : nil,
+                                  let updated = repo.toggleChecklistItem(taskId: task.id, itemIndex: liveIdx),
+                                  updated.value.checklistItems.indices.contains(liveIdx) else { return }
+                            if updated.value.checklistItems[liveIdx].isChecked {
                                 TodoFeedbackEngine.shared.playSubtaskCompleted()
                             } else {
                                 TodoFeedbackEngine.shared.playSubtaskUncompleted()
                             }
-                        } label: {
-                            Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(item.isChecked ? TodoColors.todayGreen : .secondary)
-                        }
-                        .buttonStyle(.borderless)
-
-                        Text(item.displayName)
-                            .strikethrough(item.isChecked)
-                            .foregroundStyle(item.isChecked ? .secondary : .primary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if stepCount > 1 {
-                            Button {
-                                _ = repo.moveChecklistItem(taskId: task.id, fromIndex: index, toIndex: index - 1)
-                            } label: {
-                                Image(systemName: "chevron.up")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                        },
+                        onSubmit: {
+                            if flushStepName(rowId) {
+                                focusedField = nil
                             }
-                            .buttonStyle(.borderless)
-                            .disabled(index == 0)
-                            .accessibilityIdentifier("mac_step_move_up_\(item.localIdentity)")
-                            .help("上移步骤")
-
-                            Button {
-                                _ = repo.moveChecklistItem(taskId: task.id, fromIndex: index, toIndex: index + 1)
-                            } label: {
-                                Image(systemName: "chevron.down")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(index >= stepCount - 1)
-                            .accessibilityIdentifier("mac_step_move_down_\(item.localIdentity)")
-                            .help("下移步骤")
-                        }
-
-                        Button {
+                        },
+                        onRevert: {
+                            stepNameDrafts[rowId] = nil
+                            stepEditOriginals[rowId] = nil
+                            stepErrorMessage = nil
+                            focusedField = nil
+                        },
+                        onMoveUp: {
+                            _ = repo.moveChecklistItem(taskId: task.id, fromIndex: index, toIndex: index - 1)
+                        },
+                        onMoveDown: {
+                            _ = repo.moveChecklistItem(taskId: task.id, fromIndex: index, toIndex: index + 1)
+                        },
+                        onDelete: {
+                            stepNameDrafts[rowId] = nil
+                            stepEditOriginals[rowId] = nil
+                            stepErrorMessage = nil
                             _ = repo.removeChecklistItem(taskId: task.id, itemIndex: index)
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("删除子步骤 \(item.displayName)")
-                        .help("删除子步骤")
-                    }
+                    )
                     .padding(.vertical, 2)
                     .padding(.horizontal, 4)
                     .background(
@@ -483,8 +580,11 @@ struct MacTodoInspectorView: View {
                                 lineWidth: 1.5
                             )
                     )
-                    .accessibilityIdentifier("mac_step_row_\(item.localIdentity)")
-                    .draggable(MacPersonalStepDragPayload(taskId: task.id, stepId: item.id, index: index).encoded()) {
+                    .accessibilityIdentifier("mac_step_row_\(rowId)")
+                    .conditionalDraggable(
+                        focusedField != .step(rowId),
+                        payload: MacPersonalStepDragPayload(taskId: task.id, stepId: item.id, index: index).encoded()
+                    ) {
                         Text(item.displayName)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
@@ -502,7 +602,10 @@ struct MacTodoInspectorView: View {
                         }
                         let currentItems = task.value.checklistItems
                         let sourceIndex: Int?
-                        if let payloadStepId = payload.stepId, !payloadStepId.isEmpty {
+                        if let payloadStepId = payload.stepId,
+                           !payloadStepId.isEmpty,
+                           currentItems.filter({ $0.id == payloadStepId }).count == 1
+                        {
                             sourceIndex = currentItems.firstIndex(where: { $0.id == payloadStepId })
                         } else if currentItems.indices.contains(payload.index) {
                             sourceIndex = payload.index
@@ -523,28 +626,12 @@ struct MacTodoInspectorView: View {
                             dropTargetStepIndex = nil
                         }
                     }
-                    .contextMenu {
-                        if stepCount > 1 {
-                            Button {
-                                _ = repo.moveChecklistItem(taskId: task.id, fromIndex: index, toIndex: index - 1)
-                            } label: {
-                                Label("上移", systemImage: "arrow.up")
-                            }
-                            .disabled(index == 0)
+                }
 
-                            Button {
-                                _ = repo.moveChecklistItem(taskId: task.id, fromIndex: index, toIndex: index + 1)
-                            } label: {
-                                Label("下移", systemImage: "arrow.down")
-                            }
-                            .disabled(index >= stepCount - 1)
-                        }
-                        Button(role: .destructive) {
-                            _ = repo.removeChecklistItem(taskId: task.id, itemIndex: index)
-                        } label: {
-                            Label("删除", systemImage: "trash")
-                        }
-                    }
+                if let stepErrorMessage {
+                    Text(stepErrorMessage)
+                        .font(.caption)
+                        .foregroundStyle(TodoColors.overdueRed)
                 }
 
                 HStack(spacing: 8) {
@@ -666,6 +753,8 @@ struct MacTodoInspectorView: View {
                 flushTitle(revertIfEmpty: true)
             } else if previous == .note && current != .note {
                 flushNote()
+            } else if case .step(let key) = previous, current != .step(key) {
+                _ = flushStepName(key)
             }
         }
         .onChange(of: task.id) { _, nextId in
@@ -679,6 +768,13 @@ struct MacTodoInspectorView: View {
             syncDraftsFromTask(force: true)
         }
         .onChange(of: task.updatedAt) { _, _ in syncDraftsFromTask(force: false) }
+        .onChange(of: task.value.checklistItems) { _, nextItems in
+            let nextRows = MacPersonalChecklistHelper.buildDraftRows(from: nextItems, preserving: checklistRows)
+            checklistRows = nextRows
+            let validKeys = Set(nextRows.map(\.id))
+            stepNameDrafts = stepNameDrafts.filter { validKeys.contains($0.key) }
+            stepEditOriginals = stepEditOriginals.filter { validKeys.contains($0.key) }
+        }
         .onDisappear {
             textSaveTask?.cancel()
             if !loadedTaskId.isEmpty && !didDelete {
@@ -762,6 +858,10 @@ struct MacTodoInspectorView: View {
         defer { isSyncingFromTask = false }
         if force {
             dropTargetStepIndex = nil
+            stepNameDrafts.removeAll()
+            stepEditOriginals.removeAll()
+            stepErrorMessage = nil
+            checklistRows = MacPersonalChecklistHelper.buildDraftRows(from: task.value.checklistItems, preserving: [])
             titleDirty = false
             noteDirty = false
             showCustomDuePicker = false
@@ -769,6 +869,12 @@ struct MacTodoInspectorView: View {
             newTagText = ""
             tagErrorMessage = nil
             notificationDeniedHint = nil
+        } else {
+            let nextRows = MacPersonalChecklistHelper.buildDraftRows(from: task.value.checklistItems, preserving: checklistRows)
+            checklistRows = nextRows
+            let validKeys = Set(nextRows.map(\.id))
+            stepNameDrafts = stepNameDrafts.filter { validKeys.contains($0.key) }
+            stepEditOriginals = stepEditOriginals.filter { validKeys.contains($0.key) }
         }
         let serverTitle = task.value.title
         let preserveFocusedTrailingSpace =
@@ -921,6 +1027,73 @@ struct MacTodoInspectorView: View {
             }
             noteDirty = false
         }
+        for key in Array(stepNameDrafts.keys) {
+            _ = flushStepName(key, taskId: taskId, expectedUid: expectedUid)
+        }
+        stepNameDrafts.removeAll()
+        stepEditOriginals.removeAll()
+        stepErrorMessage = nil
+    }
+
+    @discardableResult
+    private func flushStepName(
+        _ rowId: String,
+        taskId overrideTaskId: String? = nil,
+        expectedUid: String? = nil
+    ) -> Bool {
+        guard !didDelete, let draft = stepNameDrafts[rowId] else { return true }
+        let tid = overrideTaskId ?? loadedTaskId
+        let uid = expectedUid ?? loadedUid
+        guard !tid.isEmpty, repo.activeUid == uid else { return false }
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            stepNameDrafts[rowId] = nil
+            stepEditOriginals[rowId] = nil
+            stepErrorMessage = nil
+            return true
+        }
+        let scalarCount = trimmed.unicodeScalars.count
+        if scalarCount > 512 {
+            stepErrorMessage = "子步骤最多 512 个字符（当前 \(scalarCount)）"
+            return false
+        }
+        guard let currentTask = repo.getTask(taskId: tid) else {
+            stepNameDrafts[rowId] = nil
+            stepEditOriginals[rowId] = nil
+            stepErrorMessage = nil
+            return true
+        }
+        let items = currentTask.value.checklistItems
+        guard let origin = stepEditOriginals[rowId],
+              let target = MacPersonalChecklistHelper.resolveTargetIndex(items: items, origin: origin)
+        else {
+            stepNameDrafts[rowId] = nil
+            stepEditOriginals[rowId] = nil
+            stepErrorMessage = nil
+            return true
+        }
+        let index = target.index
+        let useIdRename = target.useUniqueId
+        if items[index].displayName == trimmed {
+            stepNameDrafts[rowId] = nil
+            stepEditOriginals[rowId] = nil
+            stepErrorMessage = nil
+            return true
+        }
+        let saved: Bool
+        if let stepId = useIdRename {
+            saved = repo.updateTask(taskId: tid, checklistChanges: [.renamed(id: stepId, displayName: trimmed)]) != nil
+        } else {
+            var nextItems = items
+            nextItems[index].displayName = trimmed
+            saved = repo.updateTask(taskId: tid, checklistItems: .set(nextItems)) != nil
+        }
+        if saved {
+            stepNameDrafts[rowId] = nil
+            stepEditOriginals[rowId] = nil
+            stepErrorMessage = nil
+        }
+        return saved
     }
 
     private func addChecklistStep() {

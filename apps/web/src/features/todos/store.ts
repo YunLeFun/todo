@@ -75,7 +75,7 @@ import { useToast } from './use-toast'
 export type SmartViewKey = 'today' | 'important' | 'planned' | 'inbox' | 'all' | 'completed'
 export type { TodoSortMode } from './task-view'
 export type SyncOutcome = 'synced' | 'pending' | 'offline' | 'unauthenticated' | 'reauth_required' | 'conflict' | 'error' | 'aborted'
-export type ChecklistItemSelector = number | { id?: string, displayName: string, occurrence?: number }
+export type ChecklistItemSelector = number | { id?: string, displayName: string, occurrence?: number, wasUniqueId?: boolean }
 
 export interface TodoFilterTarget {
   type: 'smart'
@@ -2247,8 +2247,25 @@ export const useTodoStore = defineStore('todo', () => {
         ? selector
         : -1
     }
-    if (selector.id)
-      return items.findIndex(item => item.id === selector.id)
+    if (selector.id) {
+      const matches: number[] = []
+      for (let idx = 0; idx < items.length; idx++) {
+        if (items[idx]!.id === selector.id)
+          matches.push(idx)
+      }
+      if (selector.wasUniqueId !== false && matches.length === 1)
+        return matches[0]!
+      if (selector.wasUniqueId === false || matches.length > 1) {
+        const targetOccurrence = selector.occurrence ?? 0
+        const candidateIdx = matches[targetOccurrence]
+        if (candidateIdx === undefined)
+          return -1
+        if (items[candidateIdx]!.displayName !== selector.displayName)
+          return -1
+        return candidateIdx
+      }
+      return -1
+    }
 
     const targetOccurrence = selector.occurrence ?? 0
     let seen = 0
@@ -2261,6 +2278,55 @@ export const useTodoStore = defineStore('todo', () => {
       }
     }
     return -1
+  }
+
+  async function renameChecklistItem(
+    taskId: string,
+    selector: ChecklistItemSelector,
+    rawDisplayName: string,
+    expectedUid?: string,
+    expectedSessionId?: string | null,
+  ): Promise<boolean> {
+    const trimmed = rawDisplayName.trim()
+    if (!trimmed || Array.from(trimmed).length > 512)
+      return false
+    if (expectedUid !== undefined && activeUid.value !== expectedUid)
+      return false
+    if (expectedSessionId !== undefined && (getAuth().sessionId ?? null) !== (expectedSessionId ?? null))
+      return false
+    const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      if (expectedUid !== undefined && targetUid !== expectedUid)
+        return false
+      if (expectedSessionId !== undefined && (getAuth().sessionId ?? null) !== (expectedSessionId ?? null))
+        return false
+      const current = getTaskById(taskId)
+      const list = current?.value.checklistItems
+      if (!current || !list)
+        return false
+      return await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveTask(persisted, (task) => {
+          const persistedList = task.checklistItems
+          if (!persistedList)
+            return undefined
+          const index = resolveChecklistIndex(persistedList, selector)
+          if (index === -1 || persistedList[index]!.displayName === trimmed)
+            return undefined
+          const items = persistedList.map((item, idx) =>
+            idx === index
+              ? { ...item, displayName: trimmed }
+              : item,
+          )
+          return buildUpdatedTaskValue(task, { checklistItems: items })
+        }),
+      )
+    })
+    return Boolean(committed)
   }
 
   async function toggleChecklistItem(taskId: string, selector: ChecklistItemSelector): Promise<boolean> {
@@ -4308,6 +4374,7 @@ export const useTodoStore = defineStore('todo', () => {
     toggleTaskMyDay,
     addTaskToMyDay,
     addChecklistItem,
+    renameChecklistItem,
     toggleChecklistItem,
     removeChecklistItem,
     reorderChecklistItems,

@@ -271,14 +271,7 @@ struct TaskDetailSheet: View {
                     ForEach(checklistRows) { row in
                         let item = row.item
                         let rowIndex = checklistRows.firstIndex(where: { $0.id == row.id })
-                        HStack(spacing: 8) {
-                            if checklistRows.count > 1 {
-                                Image(systemName: "line.3.horizontal")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                                    .accessibilityHidden(true)
-                            }
-
+                        HStack(alignment: .top, spacing: 8) {
                             TaskCompletionCheckbox(
                                 isCompleted: item.isChecked,
                                 accentColor: TodoColors.accent,

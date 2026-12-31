@@ -1108,6 +1108,193 @@ public sealed class TodoRepository : IAsyncDisposable
         }, cancellationToken);
     }
 
+    public const int MaxChecklistStepLength = 512;
+
+    public static int CountCodePoints(string text) => text.EnumerateRunes().Count();
+
+    private static int ResolveChecklistTargetIndex(
+        IReadOnlyList<TodoChecklistItem> list,
+        string? expectedStepId,
+        string? expectedOriginalDisplayName,
+        int expectedOccurrence,
+        bool wasUniqueId)
+    {
+        if (!string.IsNullOrEmpty(expectedStepId))
+        {
+            var matches = new List<int>();
+            for (var i = 0; i < list.Count; i++)
+            {
+                if (string.Equals(list[i].Id, expectedStepId, StringComparison.Ordinal))
+                    matches.Add(i);
+            }
+            if (wasUniqueId)
+                return matches.Count == 1 ? matches[0] : -1;
+            if (expectedOccurrence >= 0
+                && expectedOccurrence < matches.Count
+                && expectedOriginalDisplayName is not null
+                && string.Equals(list[matches[expectedOccurrence]].DisplayName, expectedOriginalDisplayName, StringComparison.Ordinal))
+            {
+                return matches[expectedOccurrence];
+            }
+            return -1;
+        }
+        if (expectedOriginalDisplayName is not null)
+        {
+            var seen = 0;
+            for (var i = 0; i < list.Count; i++)
+            {
+                if (string.IsNullOrEmpty(list[i].Id)
+                    && string.Equals(list[i].DisplayName, expectedOriginalDisplayName, StringComparison.Ordinal))
+                {
+                    if (seen == expectedOccurrence)
+                        return i;
+                    seen++;
+                }
+            }
+        }
+        return -1;
+    }
+
+    public Task<bool> AddChecklistStepAsync(
+        string taskId,
+        string displayName,
+        CancellationToken cancellationToken = default)
+    {
+        var trimmed = displayName.Trim();
+        if (string.IsNullOrEmpty(trimmed) || CountCodePoints(trimmed) > MaxChecklistStepLength)
+            return Task.FromResult(false);
+
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp();
+        return Task.Run(async () =>
+        {
+            var changed = false;
+            await store.MutateRecordAndEnqueueAsync(
+                taskId,
+                TodoRecordKind.Task,
+                localOnly,
+                createdAtMs,
+                nowIso,
+                existing =>
+                {
+                    var current = existing is { DeletedAt: null } ? TodoJson.ParseTaskValue(existing.ValueJson) : null;
+                    if (current is null)
+                        return null;
+                    var next = (current.ChecklistItems ?? []).ToList();
+                    next.Add(new TodoChecklistItem
+                    {
+                        Id = Guid.NewGuid().ToString("D").ToLowerInvariant(),
+                        DisplayName = trimmed,
+                        IsChecked = false,
+                    });
+                    changed = true;
+                    return new MutationDraft(TodoJson.SerializeTaskValue(current with { ChecklistItems = next }));
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            return changed;
+        }, cancellationToken);
+    }
+
+    public Task<bool> RemoveChecklistStepAsync(
+        string taskId,
+        string? expectedStepId,
+        string? expectedOriginalDisplayName,
+        int expectedOccurrence,
+        bool wasUniqueId = true,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp();
+        return Task.Run(async () =>
+        {
+            var changed = false;
+            await store.MutateRecordAndEnqueueAsync(
+                taskId,
+                TodoRecordKind.Task,
+                localOnly,
+                createdAtMs,
+                nowIso,
+                existing =>
+                {
+                    var current = existing is { DeletedAt: null } ? TodoJson.ParseTaskValue(existing.ValueJson) : null;
+                    var list = current?.ChecklistItems;
+                    if (current is null || list is null || list.Count == 0)
+                        return null;
+
+                    var targetIdx = ResolveChecklistTargetIndex(
+                        list,
+                        expectedStepId,
+                        expectedOriginalDisplayName,
+                        expectedOccurrence,
+                        wasUniqueId);
+                    if (targetIdx < 0)
+                        return null;
+
+                    var next = list.ToList();
+                    next.RemoveAt(targetIdx);
+                    changed = true;
+                    return new MutationDraft(TodoJson.SerializeTaskValue(current with { ChecklistItems = next }));
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            return changed;
+        }, cancellationToken);
+    }
+
+    public Task<bool> RenameChecklistStepAsync(
+        string taskId,
+        int index,
+        string? expectedStepId,
+        string newDisplayName,
+        string? expectedOriginalDisplayName = null,
+        int expectedOccurrence = 0,
+        bool wasUniqueId = true,
+        CancellationToken cancellationToken = default)
+    {
+        _ = index;
+        var trimmed = newDisplayName.Trim();
+        if (string.IsNullOrEmpty(trimmed) || CountCodePoints(trimmed) > MaxChecklistStepLength)
+            return Task.FromResult(false);
+
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp();
+        return Task.Run(async () =>
+        {
+            var changed = false;
+            await store.MutateRecordAndEnqueueAsync(
+                taskId,
+                TodoRecordKind.Task,
+                localOnly,
+                createdAtMs,
+                nowIso,
+                existing =>
+                {
+                    var current = existing is { DeletedAt: null } ? TodoJson.ParseTaskValue(existing.ValueJson) : null;
+                    var list = current?.ChecklistItems;
+                    if (current is null || list is null || list.Count == 0)
+                        return null;
+
+                    var targetIdx = ResolveChecklistTargetIndex(
+                        list,
+                        expectedStepId,
+                        expectedOriginalDisplayName,
+                        expectedOccurrence,
+                        wasUniqueId);
+                    if (targetIdx < 0)
+                        return null;
+
+                    if (string.Equals(list[targetIdx].DisplayName, trimmed, StringComparison.Ordinal))
+                        return null;
+
+                    var next = list.ToList();
+                    next[targetIdx] = next[targetIdx] with { DisplayName = trimmed };
+                    changed = true;
+                    return new MutationDraft(TodoJson.SerializeTaskValue(current with { ChecklistItems = next }));
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            return changed;
+        }, cancellationToken);
+    }
+
     public Task<bool> MoveChecklistStepAsync(
         string taskId,
         int fromIndex,

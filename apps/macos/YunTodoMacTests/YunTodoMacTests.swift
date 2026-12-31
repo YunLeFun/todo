@@ -851,4 +851,109 @@ nonisolated final class YunTodoMacTests: XCTestCase {
             XCTAssertLessThan(hcUnfocused, hcFocused)
         }
     }
+
+    @MainActor
+    func testRenameChecklistStepPreservesCompletionAndSkipsChimeOnMacOS() throws {
+        let suite = "fun.yunle.todo.mac.tests.\(UUID().uuidString.lowercased())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let dbUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunle-mac-rename-\(UUID().uuidString.lowercased()).sqlite")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dbUrl)
+        }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbUrl)
+        let api = MockTodoApiClient()
+        let repo = TodoRepository(
+            localStore: store,
+            syncEngine: TodoSyncEngine(localStore: store, apiClient: api),
+            activeUidDefaults: defaults, onDataChanged: {}
+        )
+        var plays = 0
+        let feedback = TodoFeedbackEngine(defaults: defaults) { plays += 1 }
+        repo.onTaskCompleted = { feedback.playCompletionSound() }
+        let task = try XCTUnwrap(repo.createTask(title: "macOS 步骤重命名"))
+        let first = try XCTUnwrap(repo.addChecklistItem(taskId: task.id, displayName: "旧步骤"))
+        let stepId = try XCTUnwrap(first.value.checklistItems.first?.id)
+        _ = repo.toggleChecklistItem(taskId: task.id, itemIndex: 0)
+        _ = repo.addChecklistItem(taskId: task.id, displayName: "保留步骤")
+        let playsBeforeRename = plays
+
+        let renamed = try XCTUnwrap(repo.updateTask(taskId: task.id, checklistChanges: [
+            .renamed(id: stepId, displayName: "新步骤"),
+            .renamed(id: "missing-id", displayName: "不应插入"),
+        ]))
+        XCTAssertEqual(renamed.value.checklistItems.map(\.displayName), ["新步骤", "保留步骤"])
+        XCTAssertEqual(renamed.value.checklistItems.map(\.isChecked), [true, false])
+        XCTAssertEqual(renamed.value.checklistItems.first?.id, stepId)
+        XCTAssertEqual(plays, playsBeforeRename)
+    }
+
+    @MainActor
+    func testChecklistStepScalarLengthBoundaryAndDuplicateIdFallback() throws {
+        let suite = "fun.yunle.todo.mac.tests.\(UUID().uuidString.lowercased())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let dbUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunle-mac-step-dup-\(UUID().uuidString.lowercased()).sqlite")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dbUrl)
+        }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbUrl)
+        let api = MockTodoApiClient()
+        let repo = TodoRepository(
+            localStore: store,
+            syncEngine: TodoSyncEngine(localStore: store, apiClient: api),
+            activeUidDefaults: defaults, onDataChanged: {}
+        )
+        let task = try XCTUnwrap(repo.createTask(title: "边界检查"))
+        let seeded: [TodoChecklistItem] = [
+            TodoChecklistItem(id: "dup", displayName: "重复一", isChecked: false),
+            TodoChecklistItem(id: "dup", displayName: "重复二", isChecked: true),
+            TodoChecklistItem(id: nil, displayName: "无ID", isChecked: false),
+        ]
+        _ = try XCTUnwrap(repo.updateTask(taskId: task.id, checklistItems: .set(seeded)))
+        var items = try XCTUnwrap(repo.getTask(taskId: task.id)?.value.checklistItems)
+        let exactly512 = String(repeating: "😀", count: 512)
+        XCTAssertEqual(exactly512.unicodeScalars.count, 512)
+        items[1].displayName = exactly512
+        let updated = try XCTUnwrap(repo.updateTask(taskId: task.id, checklistItems: .set(items)))
+        XCTAssertEqual(updated.value.checklistItems.map(\.displayName), ["重复一", exactly512, "无ID"])
+        XCTAssertEqual(updated.value.checklistItems.map(\.isChecked), [false, true, false])
+
+        // Directly verify MacPersonalChecklistHelper reconciliation and target resolution (M3/S8)
+        let dupInitial: [TodoChecklistItem] = [
+            TodoChecklistItem(id: "dup", displayName: "第一", isChecked: false),
+            TodoChecklistItem(id: "dup", displayName: "第二", isChecked: true),
+        ]
+        let originSecond = MacPersonalChecklistHelper.captureOrigin(items: dupInitial, index: 1)
+        XCTAssertFalse(originSecond.wasUniqueId)
+        XCTAssertEqual(originSecond.occurrence, 1)
+        // Second duplicate deleted -> surviving first must NOT be targeted
+        let dupAfterDelete = [dupInitial[0]]
+        XCTAssertNil(MacPersonalChecklistHelper.resolveTargetIndex(items: dupAfterDelete, origin: originSecond))
+
+        // ID-less remote deletion preserves identity by displayName, not index
+        let idlessInitial: [TodoChecklistItem] = [
+            TodoChecklistItem(id: nil, displayName: "甲", isChecked: false),
+            TodoChecklistItem(id: nil, displayName: "乙", isChecked: false),
+        ]
+        let rowsBefore = MacPersonalChecklistHelper.buildDraftRows(from: idlessInitial, preserving: [])
+        let rowsAfter = MacPersonalChecklistHelper.buildDraftRows(from: [idlessInitial[1]], preserving: rowsBefore)
+        XCTAssertEqual(rowsAfter.count, 1)
+        XCTAssertEqual(rowsAfter[0].id, rowsBefore[1].id)
+        XCTAssertNotEqual(rowsAfter[0].id, rowsBefore[0].id)
+
+        // Unique ID reordered still resolves correctly
+        let uniqueInitial: [TodoChecklistItem] = [
+            TodoChecklistItem(id: "u1", displayName: "一", isChecked: false),
+            TodoChecklistItem(id: "u2", displayName: "二", isChecked: false),
+        ]
+        let uniqueOrigin = MacPersonalChecklistHelper.captureOrigin(items: uniqueInitial, index: 0)
+        let resolved = MacPersonalChecklistHelper.resolveTargetIndex(items: [uniqueInitial[1], uniqueInitial[0]], origin: uniqueOrigin)
+        XCTAssertEqual(resolved?.index, 1)
+        XCTAssertEqual(resolved?.useUniqueId, "u1")
+    }
 }

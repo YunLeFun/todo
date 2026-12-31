@@ -15,6 +15,7 @@ import `fun`.yunle.todo.data.model.MutationSuccessResponse
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.QueuedMutation
 import `fun`.yunle.todo.data.model.SyncPageResponse
+import `fun`.yunle.todo.data.model.TodoChecklistChange
 import `fun`.yunle.todo.data.model.TodoDateTime
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
@@ -1079,5 +1080,67 @@ class TodoRepositoryTest {
         assertEquals(1, successor.value.additionalReminders.size)
         assertEquals("rem-eve", successor.value.additionalReminders[0].id)
         assertTrue(successor.value.additionalReminders[0].dateTime.startsWith("2027-02-14T"))
+    }
+
+    @Test
+    fun renameChecklistStepPreservesCompletionAndOtherSteps() {
+        var plays = 0
+        val repo = createRepository(onCompleted = { plays++ })
+        val task = repo.createTask(title = "编辑步骤")!!
+        val first = repo.addChecklistItem(task.id, "原文")!!
+        val stepId = first.value.checklistItems.first().id!!
+        repo.toggleChecklistItem(task.id, 0)
+        repo.addChecklistItem(task.id, "新增")
+        val playsBeforeRename = plays
+
+        val updated = repo.updateTask(
+            task.id,
+            checklistChanges = listOf(
+                TodoChecklistChange.Renamed(stepId, "修改后"),
+                TodoChecklistChange.Renamed("deleted", "已删除"),
+            ),
+        )!!
+        assertEquals(listOf("修改后", "新增"), updated.value.checklistItems.map { it.displayName })
+        assertEquals(listOf(true, false), updated.value.checklistItems.map { it.isChecked })
+        assertEquals(stepId, updated.value.checklistItems.first().id)
+        assertEquals(playsBeforeRename, plays)
+    }
+
+    @Test
+    fun reorderedAndRenamedChangesApplyTogetherAndCodePointLimitHandlesEmoji() {
+        val repo = createRepository(onCompleted = {})
+        val task = repo.createTask(title = "排序并重命名")!!
+        val first = repo.addChecklistItem(task.id, "步骤A")!!.value.checklistItems.first().id!!
+        val second = repo.addChecklistItem(task.id, "步骤B")!!.value.checklistItems.last().id!!
+        val emoji512 = "😀".repeat(512)
+        assertEquals(512, emoji512.codePointCount(0, emoji512.length))
+        val emoji513 = "😀".repeat(513)
+        assertEquals(513, emoji513.codePointCount(0, emoji513.length))
+
+        val updated = repo.updateTask(
+            task.id,
+            checklistChanges = listOf(
+                TodoChecklistChange.Reordered(listOf(second, first)),
+                TodoChecklistChange.Renamed(first, emoji512),
+            ),
+        )!!
+        assertEquals(listOf(second, first), updated.value.checklistItems.map { it.id })
+        assertEquals(listOf("步骤B", emoji512), updated.value.checklistItems.map { it.displayName })
+
+        // Verify TaskDetailDraft reconciliation prunes deleted ID-less draft keys instead of transferring by index (M3/S8)
+        val idlessBefore = listOf(
+            `fun`.yunle.todo.data.model.TodoChecklistItem(id = null, displayName = "甲", isChecked = false),
+            `fun`.yunle.todo.data.model.TodoChecklistItem(id = null, displayName = "乙", isChecked = false),
+        )
+        val taskBefore = task.copy(value = task.value.copy(checklistItems = idlessBefore))
+        val draftBefore = `fun`.yunle.todo.ui.TaskDetailDraft.fromTask(taskBefore)
+        val keyFirst = draftBefore.checklistRows[0].key
+        val keySecond = draftBefore.checklistRows[1].key
+        val draftWithPending = draftBefore.copy(stepNameDrafts = mapOf(keyFirst to "待提交甲"))
+        val taskAfterDelete = task.copy(value = task.value.copy(checklistItems = listOf(idlessBefore[1])))
+        val reconciled = draftWithPending.reconcile(taskAfterDelete)
+        assertEquals(1, reconciled.checklistRows.size)
+        assertEquals(keySecond, reconciled.checklistRows[0].key)
+        assertTrue(reconciled.stepNameDrafts.isEmpty())
     }
 }

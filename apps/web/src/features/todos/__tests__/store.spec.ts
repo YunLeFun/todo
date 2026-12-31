@@ -190,6 +190,62 @@ describe('useTodoStore', () => {
     await store.toggleChecklistItem(taskId, 0)
     expect(store.tasks[0].value.checklistItems?.[0].isChecked).toBe(true)
 
+    const origStepId = store.tasks[0].value.checklistItems?.[0].id
+    expect(await store.renameChecklistItem(taskId, 0, '   ')).toBe(false)
+    expect(await store.renameChecklistItem(taskId, 0, '检查 CSP 策略')).toBe(false)
+    expect(await store.renameChecklistItem(taskId, 0, '  检查安全头  ')).toBe(true)
+    expect(store.tasks[0].value.checklistItems?.[0].displayName).toBe('检查安全头')
+    expect(store.tasks[0].value.checklistItems?.[0].isChecked).toBe(true)
+    expect(store.tasks[0].value.checklistItems?.[0].id).toBe(origStepId)
+
+    // Duplicate IDs resolve by occurrence and reject mismatched displayName
+    await storage.putRecords(store.activeUid, [
+      {
+        id: 'task-dup-ids',
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '重复步骤 ID',
+          status: 'notStarted',
+          checklistItems: [
+            { id: 'dup', displayName: '第一条', isChecked: false },
+            { id: 'dup', displayName: '第二条', isChecked: true },
+          ],
+        },
+        updatedAt: new Date().toISOString(),
+        deletedAt: null,
+      },
+    ])
+    await store.switchPartition(null)
+    expect(await store.renameChecklistItem('task-dup-ids', { id: 'dup', displayName: '第二条', occurrence: 1 }, '第二条改')).toBe(true)
+    expect(store.tasks.find(t => t.id === 'task-dup-ids')?.value.checklistItems).toEqual([
+      { id: 'dup', displayName: '第一条', isChecked: false },
+      { id: 'dup', displayName: '第二条改', isChecked: true },
+    ])
+    expect(await store.renameChecklistItem('task-dup-ids', { id: 'dup', displayName: '过期文案', occurrence: 1 }, '不应写入')).toBe(false)
+    // 512 code points (including emoji) allowed, 513 rejected
+    const exactly512 = '😀'.repeat(512)
+    const tooLong513 = '😀'.repeat(513)
+    expect(await store.renameChecklistItem('task-dup-ids', { id: 'dup', displayName: '第一条', occurrence: 0 }, tooLong513)).toBe(false)
+    expect(await store.renameChecklistItem('task-dup-ids', { id: 'dup', displayName: '第一条', occurrence: 0 }, exactly512)).toBe(true)
+    expect(store.tasks.find(t => t.id === 'task-dup-ids')?.value.checklistItems?.[0].displayName).toBe(exactly512)
+
+    // Duplicate ID that becomes unique must NOT mutate the surviving duplicate (M3)
+    expect(await store.renameChecklistItem('task-dup-ids', {
+      id: 'dup',
+      displayName: '被删第二条',
+      occurrence: 1,
+      wasUniqueId: false,
+    }, '不应覆盖幸存项')).toBe(false)
+    // Session mismatch rejects rename even with identical uid (S3)
+    expect(await store.renameChecklistItem('task-dup-ids', {
+      id: 'dup',
+      displayName: exactly512,
+      occurrence: 0,
+      wasUniqueId: false,
+    }, '跨会话', store.activeUid, 'stale-session')).toBe(false)
+    expect(store.tasks.find(t => t.id === 'task-dup-ids')?.value.checklistItems?.[0].displayName).toBe(exactly512)
+
     // Non-empty lists cannot be deleted before moving or deleting their tasks.
     await store.deleteList(listId)
     expect(store.lists).toHaveLength(1)

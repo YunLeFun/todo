@@ -93,7 +93,7 @@ describe('checklist step reordering UI', () => {
     const getStepNames = () => [
       ...host.querySelectorAll('[data-testid="checklist-item"]'),
     ]
-      .map(el => el.textContent?.trim() ?? '')
+      .map(el => el.querySelector<HTMLTextAreaElement>('[data-testid="checklist-step-input"]')?.value ?? el.textContent?.trim() ?? '')
 
     expect(getStepNames()).toEqual(['第一', '第二', '第三'])
 
@@ -418,5 +418,754 @@ describe('checklist step reordering UI', () => {
       .toEqual(['带空格', '无空格', '数字ID'])
 
     mounted.unmount()
+  })
+
+  it('supports inline editing for personal and shared checklist steps with Enter commit and Escape revert', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const activeStore = useTodoStore()
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    activeStore.configureDeps({
+      storage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await storage.putRecords('guest', [
+      {
+        id: 'task-inline-rename',
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '行内编辑步骤',
+          status: 'notStarted',
+          checklistItems: [
+            { id: 's1', displayName: '原标题', isChecked: true },
+          ],
+        },
+        updatedAt: new Date().toISOString(),
+        deletedAt: null,
+      },
+    ])
+    await activeStore.switchPartition(null)
+    activeStore.selectedTaskId = 'task-inline-rename'
+
+    const personalMount = createApp(TaskDetailDrawer)
+    personalMount.use(pinia)
+    personalMount.mount(host)
+    await flushUi()
+
+    const input = host.querySelector<HTMLTextAreaElement>('[data-testid="checklist-step-input"]')!
+    expect(input.value).toBe('原标题')
+    input.focus()
+    input.value = '放弃修改'
+    input.dispatchEvent(new Event('input'))
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(input.value).toBe('原标题')
+    expect(activeStore.tasks.find(t => t.id === 'task-inline-rename')?.value.checklistItems?.[0].displayName).toBe('原标题')
+
+    input.focus()
+    input.value = '  已修改  '
+    input.dispatchEvent(new Event('input'))
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(activeStore.tasks.find(t => t.id === 'task-inline-rename')?.value.checklistItems?.[0]).toEqual({
+      id: 's1',
+      displayName: '已修改',
+      isChecked: true,
+    })
+    personalMount.unmount()
+
+    const sharedPinia = createPinia()
+    setActivePinia(sharedPinia)
+    const sharedStore = useSharedListsStore()
+    const listId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const sharedTaskId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const sharedTask: SharedTaskRecord = {
+      id: sharedTaskId,
+      version: 1,
+      value: {
+        title: '共享步骤编辑',
+        status: 'notStarted',
+        checklistItems: [
+          { id: 'sh1', displayName: '共享原名', isChecked: true },
+        ],
+      },
+      createdByUid: 'u1',
+      updatedByUid: 'u1',
+      completedByUid: null,
+      completedAt: null,
+      createdAt: '2026-12-30T00:00:00Z',
+      updatedAt: '2026-12-30T00:00:00Z',
+      deletedAt: null,
+    }
+    const snapshot: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: '共享清单',
+        ownerUid: 'u1',
+        role: 'owner',
+        membershipInstanceId: 'm1',
+        listRevision: '1',
+        allowCollaboratorDelete: false,
+        updatedAt: '2026-12-30T00:00:00Z',
+      },
+      members: [
+        {
+          uid: 'u1',
+          displayName: 'Owner',
+          role: 'owner',
+          active: true,
+          joinedAt: '2026-12-30T00:00:00Z',
+        },
+      ],
+      tasks: [sharedTask],
+    }
+    const mutateTask = vi.fn().mockImplementation(async (_lid: string, payload: { expectedVersion: number, value: SharedTaskRecord['value'] }) => ({
+      task: { ...sharedTask, version: payload.expectedVersion + 1, value: payload.value },
+      listRevision: '2',
+    }))
+    sharedStore.configureDeps({
+      apiClient: {
+        upsertProfile: vi.fn(),
+        listSharedLists: vi.fn().mockResolvedValue([
+          {
+            ...snapshot.list,
+            activeTaskCount: 1,
+            completedTaskCount: 0,
+            memberCount: 1,
+            membersPreview: [],
+          },
+        ]),
+        createSharedList: vi.fn(),
+        updateSharedList: vi.fn(),
+        renameSharedListTag: vi.fn(),
+        renameSharedList: vi.fn(),
+        deleteSharedList: vi.fn(),
+        getSnapshot: vi.fn().mockResolvedValue({ status: 'ok', snapshot }),
+        mutateTask,
+        createInvite: vi.fn(),
+        listInvites: vi.fn(),
+        revokeInvite: vi.fn(),
+        previewInvite: vi.fn(),
+        joinInvite: vi.fn(),
+        setAdmin: vi.fn(),
+        removeMember: vi.fn(),
+      },
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: 'u1',
+        sessionId: 's1',
+        profile: null,
+        profileScopeGranted: true,
+      }),
+      getDeploymentId: () => 'dep-step-rename',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    sharedStore.selectedTaskId = sharedTaskId
+
+    const sharedHost = document.createElement('div')
+    document.body.appendChild(sharedHost)
+    const sharedMount = createApp(SharedTaskDetailDrawer)
+    sharedMount.use(sharedPinia)
+    sharedMount.mount(sharedHost)
+    await flushUi()
+
+    const sharedInput = sharedHost.querySelector<HTMLTextAreaElement>('[data-testid="shared-checklist-step-input"]')!
+    sharedInput.focus()
+    sharedInput.value = '共享新名'
+    sharedInput.dispatchEvent(new Event('input'))
+    sharedInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+    expect(mutateTask.mock.calls[0]![1].value.checklistItems).toEqual([
+      { id: 'sh1', displayName: '共享新名', isChecked: true },
+    ])
+    sharedMount.unmount()
+  })
+
+  it('handles personal task switch, remote deletion, duplicate Enter, IME, and length validation', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const activeStore = useTodoStore()
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    activeStore.configureDeps({
+      storage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await storage.putRecords('guest', [
+      {
+        id: 'task-a',
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '任务 A',
+          status: 'notStarted',
+          checklistItems: [
+            { displayName: 'same', isChecked: false },
+            { displayName: 'same', isChecked: false },
+          ],
+        },
+        updatedAt: new Date().toISOString(),
+        deletedAt: null,
+      },
+      {
+        id: 'task-b',
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '任务 B',
+          status: 'notStarted',
+          checklistItems: [
+            { id: 'b1', displayName: 'B原步骤', isChecked: false },
+          ],
+        },
+        updatedAt: new Date().toISOString(),
+        deletedAt: null,
+      },
+    ])
+    await activeStore.switchPartition(null)
+    activeStore.selectedTaskId = 'task-a'
+
+    const mounted = createApp(TaskDetailDrawer)
+    mounted.use(pinia)
+    mounted.mount(host)
+    await flushUi()
+
+    // 1. IME composition: Enter and Escape (isComposing / keyCode 229) neither commit nor blur
+    const inputsA = host.querySelectorAll<HTMLTextAreaElement>('[data-testid="checklist-step-input"]')
+    inputsA[0]!.focus()
+    inputsA[0]!.value = '拼音中'
+    inputsA[0]!.dispatchEvent(new Event('input'))
+    inputsA[0]!.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter',
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    }))
+    inputsA[0]!.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Escape',
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    }))
+    const legacyEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    Object.defineProperty(legacyEnter, 'keyCode', { value: 229 })
+    inputsA[0]!.dispatchEvent(legacyEnter)
+    await flushUi()
+    expect(document.activeElement).toBe(inputsA[0])
+    expect(activeStore.tasks.find(t => t.id === 'task-a')?.value.checklistItems?.map(s => s.displayName)).toEqual(['same', 'same'])
+
+    // 2. Enter commits once on duplicate ID-less steps (only first renamed)
+    inputsA[0]!.value = 'only-first'
+    inputsA[0]!.dispatchEvent(new Event('input'))
+    inputsA[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(activeStore.tasks.find(t => t.id === 'task-a')?.value.checklistItems?.map(s => s.displayName)).toEqual(['only-first', 'same'])
+
+    // 3. Length > 512 code points rejected with alert, no silent truncation
+    const inputsAfterEnter = host.querySelectorAll<HTMLTextAreaElement>('[data-testid="checklist-step-input"]')
+    inputsAfterEnter[1]!.focus()
+    inputsAfterEnter[1]!.value = '😀'.repeat(513)
+    inputsAfterEnter[1]!.dispatchEvent(new Event('input'))
+    inputsAfterEnter[1]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('512')
+    expect(inputsAfterEnter[1]!.value).toBe('😀'.repeat(513))
+    expect(activeStore.tasks.find(t => t.id === 'task-a')?.value.checklistItems?.[1].displayName).toBe('same')
+
+    // Valid 512 emoji draft survives task switch A -> B without mutating B
+    inputsAfterEnter[1]!.value = '😀'.repeat(512)
+    inputsAfterEnter[1]!.dispatchEvent(new Event('input'))
+    activeStore.selectedTaskId = 'task-b'
+    await flushUi()
+    expect(activeStore.tasks.find(t => t.id === 'task-a')?.value.checklistItems?.[1].displayName).toBe('😀'.repeat(512))
+    expect(activeStore.tasks.find(t => t.id === 'task-b')?.value.checklistItems?.[0].displayName).toBe('B原步骤')
+
+    // 4. Remote removal of focused step throws no error; failed save reverts draft
+    const inputB = host.querySelector<HTMLTextAreaElement>('[data-testid="checklist-step-input"]')!
+    inputB.focus()
+    inputB.value = '会被删除'
+    inputB.dispatchEvent(new Event('input'))
+    const taskB = activeStore.tasks.find(t => t.id === 'task-b')!
+    await storage.putRecords('guest', [
+      {
+        ...taskB,
+        kind: 'task',
+        deletedAt: null,
+        version: 2,
+        value: { ...taskB.value, checklistItems: [] },
+      },
+    ])
+    await activeStore.switchPartition(null)
+    await flushUi()
+    expect(activeStore.tasks.find(t => t.id === 'task-b')?.value.checklistItems).toEqual([])
+
+    mounted.unmount()
+
+    // 5. Failed personal save reverts draft
+    activeStore.selectedTaskId = 'task-a'
+    const mountedFail = createApp(TaskDetailDrawer)
+    mountedFail.use(pinia)
+    mountedFail.mount(host)
+    await flushUi()
+    vi.spyOn(activeStore, 'renameChecklistItem').mockResolvedValueOnce(false)
+    const inputFail = host.querySelector<HTMLTextAreaElement>('[data-testid="checklist-step-input"]')!
+    inputFail.focus()
+    inputFail.value = '保存失败名'
+    inputFail.dispatchEvent(new Event('input'))
+    inputFail.blur()
+    await flushUi()
+    expect(inputFail.value).toBe('only-first')
+    mountedFail.unmount()
+  })
+
+  it('protects shared checklist editing against untouched overwrite, stale versions, failures, and delayed A->B->A acks', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const sharedStore = useSharedListsStore()
+    const listId = 'aaaaaaaa-aaaa-4aaa-8aaa-111111111111'
+    const taskId = 'bbbbbbbb-bbbb-4bbb-8bbb-111111111111'
+    const baseTask: SharedTaskRecord = {
+      id: taskId,
+      version: 1,
+      value: {
+        title: '共享并发',
+        status: 'notStarted',
+        checklistItems: [
+          { id: 'st1', displayName: 'A', isChecked: false },
+        ],
+      },
+      createdByUid: 'u1',
+      updatedByUid: 'u1',
+      completedByUid: null,
+      completedAt: null,
+      createdAt: '2026-12-30T00:00:00Z',
+      updatedAt: '2026-12-30T00:00:00Z',
+      deletedAt: null,
+    }
+    const baseSnapshot: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: '协作',
+        ownerUid: 'u1',
+        role: 'owner',
+        membershipInstanceId: 'm1',
+        listRevision: '1',
+        allowCollaboratorDelete: false,
+        updatedAt: '2026-12-30T00:00:00Z',
+      },
+      members: [
+        {
+          uid: 'u1',
+          displayName: 'Owner',
+          role: 'owner',
+          active: true,
+          joinedAt: '2026-12-30T00:00:00Z',
+        },
+      ],
+      tasks: [baseTask],
+    }
+    const mutateTask = vi.fn()
+    sharedStore.configureDeps({
+      apiClient: {
+        upsertProfile: vi.fn(),
+        listSharedLists: vi.fn().mockResolvedValue([
+          {
+            ...baseSnapshot.list,
+            activeTaskCount: 1,
+            completedTaskCount: 0,
+            memberCount: 1,
+            membersPreview: [],
+          },
+        ]),
+        createSharedList: vi.fn(),
+        updateSharedList: vi.fn(),
+        renameSharedListTag: vi.fn(),
+        renameSharedList: vi.fn(),
+        deleteSharedList: vi.fn(),
+        getSnapshot: vi.fn().mockResolvedValue({ status: 'ok', snapshot: baseSnapshot }),
+        mutateTask,
+        createInvite: vi.fn(),
+        listInvites: vi.fn(),
+        revokeInvite: vi.fn(),
+        previewInvite: vi.fn(),
+        joinInvite: vi.fn(),
+        setAdmin: vi.fn(),
+        removeMember: vi.fn(),
+      },
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: 'u1',
+        sessionId: 's1',
+        profile: null,
+        profileScopeGranted: true,
+      }),
+      getDeploymentId: () => 'dep-shared-concurrency',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    sharedStore.selectedTaskId = taskId
+
+    const mounted = createApp(SharedTaskDetailDrawer)
+    mounted.use(pinia)
+    mounted.mount(host)
+    await flushUi()
+
+    // 1. Untouched focused row receives collaborator v2 rename -> adopts v2 and blur sends 0 mutations
+    const input = host.querySelector<HTMLTextAreaElement>('[data-testid="shared-checklist-step-input"]')!
+    input.focus()
+    const pushSnap = (version: number, name: string) => {
+      const m = new Map(sharedStore.snapshotsByListId)
+      const snap = m.get(listId)!
+      m.set(listId, {
+        ...snap,
+        tasks: [
+          {
+            ...snap.tasks[0]!,
+            version,
+            value: {
+              ...snap.tasks[0]!.value!,
+              checklistItems: [
+                { id: 'st1', displayName: name, isChecked: false },
+              ],
+            },
+          },
+        ],
+      })
+      sharedStore.snapshotsByListId = m
+    }
+    pushSnap(2, 'collab')
+    await flushUi()
+    expect(input.value).toBe('collab')
+    input.blur()
+    await flushUi()
+    expect(mutateTask).not.toHaveBeenCalled()
+
+    // 2. Actively edited row on v2 receiving collaborator v3 submits expectedVersion: 2
+    input.focus()
+    input.value = 'mine'
+    input.dispatchEvent(new Event('input'))
+    pushSnap(3, 'collab-v3')
+    await flushUi()
+    expect(input.value).toBe('mine')
+    mutateTask.mockResolvedValueOnce({
+      task: {
+        ...baseTask,
+        version: 4,
+        value: {
+          ...baseTask.value!,
+          checklistItems: [
+            { id: 'st1', displayName: 'mine', isChecked: false },
+          ],
+        },
+      },
+      listRevision: '4',
+    })
+    input.blur()
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+    expect(mutateTask.mock.calls[0]![1].expectedVersion).toBe(2)
+
+    // 3. Delayed A -> B -> A ack submits A after B
+    pushSnap(4, 'A')
+    await flushUi()
+    let resolveB!: (v: unknown) => void
+    let resolveA!: (v: unknown) => void
+    mutateTask
+      .mockImplementationOnce(() => new Promise((res) => { resolveB = res }))
+      .mockImplementationOnce(() => new Promise((res) => { resolveA = res }))
+
+    input.focus()
+    input.value = 'B'
+    input.dispatchEvent(new Event('input'))
+    input.blur()
+    await flushUi()
+
+    input.focus()
+    input.value = 'A'
+    input.dispatchEvent(new Event('input'))
+    input.blur()
+    await flushUi()
+
+    expect(mutateTask).toHaveBeenCalledTimes(2)
+    pushSnap(5, 'B')
+    resolveB({
+      task: {
+        ...baseTask,
+        version: 5,
+        value: {
+          ...baseTask.value!,
+          checklistItems: [
+            { id: 'st1', displayName: 'B', isChecked: false },
+          ],
+        },
+      },
+      listRevision: '5',
+    })
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(3)
+    resolveA({
+      task: {
+        ...baseTask,
+        version: 6,
+        value: {
+          ...baseTask.value!,
+          checklistItems: [
+            { id: 'st1', displayName: 'A', isChecked: false },
+          ],
+        },
+      },
+      listRevision: '6',
+    })
+    await flushUi()
+    pushSnap(6, 'A')
+    await flushUi()
+    expect(input.value).toBe('A')
+    expect(mutateTask.mock.calls[2]![1].value.checklistItems[0].displayName).toBe('A')
+
+    // 4. Failed shared save reverts draft
+    mutateTask.mockRejectedValueOnce(new Error('network'))
+    input.focus()
+    input.value = 'broken'
+    input.dispatchEvent(new Event('input'))
+    input.blur()
+    await flushUi()
+    expect(input.value).toBe('A')
+
+    // 5. Conflict "采用最新版本" resets editor text to latest server value (S1)
+    sharedStore.conflictState = {
+      listId,
+      taskId,
+      serverTask: {
+        ...baseTask,
+        version: 7,
+        value: {
+          ...baseTask.value!,
+          checklistItems: [
+            { id: 'st1', displayName: 'server-latest', isChecked: false },
+          ],
+        },
+      },
+      draftValue: {
+        ...baseTask.value!,
+        checklistItems: [
+          { id: 'st1', displayName: 'local-conflict', isChecked: false },
+        ],
+      },
+      isDeletedOnServer: false,
+    }
+    input.focus()
+    input.value = 'local-conflict'
+    input.dispatchEvent(new Event('input'))
+    await flushUi()
+    pushSnap(7, 'server-latest')
+    await flushUi()
+    const useLatestBtn = [
+      ...host.querySelectorAll('button'),
+    ].find(b => b.textContent?.includes('采用最新版本'))!
+    useLatestBtn.click()
+    await flushUi()
+    expect(input.value).toBe('server-latest')
+
+    // 6. Task switch A -> B preserves A's edit-start expectedVersion even after collaborator v8 update (M2)
+    const taskB: SharedTaskRecord = {
+      ...baseTask,
+      id: 'bbbbbbbb-bbbb-4bbb-8bbb-222222222222',
+      version: 1,
+      value: {
+        title: '共享 B',
+        status: 'notStarted',
+        checklistItems: [
+          { id: 'stb1', displayName: 'B原名', isChecked: false },
+        ],
+      },
+    }
+    const snapWithB = new Map(sharedStore.snapshotsByListId)
+    const curSnapWithB = snapWithB.get(listId)!
+    snapWithB.set(listId, {
+      ...curSnapWithB,
+      tasks: [curSnapWithB.tasks[0]!, taskB],
+    })
+    sharedStore.snapshotsByListId = snapWithB
+    await flushUi()
+
+    input.focus()
+    input.value = 'A-edited-on-v7'
+    input.dispatchEvent(new Event('input'))
+    const snapCollab = new Map(sharedStore.snapshotsByListId)
+    const curCollab = snapCollab.get(listId)!
+    snapCollab.set(listId, {
+      ...curCollab,
+      tasks: [
+        {
+          ...curCollab.tasks[0]!,
+          version: 8,
+          value: {
+            ...curCollab.tasks[0]!.value!,
+            checklistItems: [
+              { id: 'st1', displayName: 'collab-v8', isChecked: false },
+            ],
+          },
+        },
+        taskB,
+      ],
+    })
+    sharedStore.snapshotsByListId = snapCollab
+    await flushUi()
+    mutateTask.mockClear()
+    mutateTask.mockResolvedValueOnce({
+      task: {
+        ...baseTask,
+        version: 9,
+        value: {
+          ...baseTask.value!,
+          checklistItems: [
+            { id: 'st1', displayName: 'A-edited-on-v7', isChecked: false },
+          ],
+        },
+      },
+      listRevision: '9',
+    })
+    sharedStore.selectedTaskId = taskB.id
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+    expect(mutateTask.mock.calls[0]![1].taskId).toBe(taskId)
+    expect(mutateTask.mock.calls[0]![1].expectedVersion).toBe(7)
+
+    // 7. Right-click unfocused step row opens context menu; focused textarea preserves native menu (S5)
+    const rowB = host.querySelector<HTMLLIElement>('[data-testid="shared-checklist-item"]')!
+    rowB.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true,
+      cancelable: true,
+      clientX: 12,
+      clientY: 34,
+    }))
+    await flushUi()
+    expect(document.body.querySelector('[data-testid="checklist-context-menu"]')).not.toBeNull()
+    const inputB = host.querySelector<HTMLTextAreaElement>('[data-testid="shared-checklist-step-input"]')!
+    inputB.focus()
+    await flushUi()
+    const nativeMenuEvent = new MouseEvent('contextmenu', {
+      bubbles: true,
+      cancelable: true,
+      clientX: 12,
+      clientY: 34,
+    })
+    inputB.dispatchEvent(nativeMenuEvent)
+    await flushUi()
+    expect(nativeMenuEvent.defaultPrevented).toBe(false)
+    expect(document.body.querySelector('[data-testid="checklist-context-menu"]')).toBeNull()
+
+    mounted.unmount()
+  })
+
+  it('keeps focus on IME Escape with workspace keydown listener and avoids ID-less double-rename mismatch', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const activeStore = useTodoStore()
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    activeStore.configureDeps({
+      storage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await storage.putRecords('guest', [
+      {
+        id: 'task-idless-seq',
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '无 ID 连续改名',
+          status: 'notStarted',
+          checklistItems: [
+            { displayName: 'same', isChecked: false },
+            { displayName: 'same', isChecked: false },
+          ],
+        },
+        updatedAt: new Date().toISOString(),
+        deletedAt: null,
+      },
+    ])
+    await activeStore.switchPartition(null)
+    activeStore.selectedTaskId = 'task-idless-seq'
+
+    const workspaceEscapeListener = (event: KeyboardEvent) => {
+      if (event.defaultPrevented)
+        return
+      if (event.isComposing || event.keyCode === 229)
+        return
+      if (event.key === 'Escape' && event.target instanceof HTMLElement)
+        event.target.blur()
+    }
+    window.addEventListener('keydown', workspaceEscapeListener)
+
+    const mounted = createApp(TaskDetailDrawer)
+    mounted.use(pinia)
+    mounted.mount(host)
+    await flushUi()
+
+    try {
+      const inputs = host.querySelectorAll<HTMLTextAreaElement>('[data-testid="checklist-step-input"]')
+      inputs[0]!.focus()
+      inputs[0]!.value = '输入法候选'
+      inputs[0]!.dispatchEvent(new Event('input'))
+      inputs[0]!.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Escape',
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }))
+      await flushUi()
+      expect(document.activeElement).toBe(inputs[0])
+
+      // Sequential rename same -> B -> C + immediate toggle on step 0 affects only step 0 (M3)
+      inputs[0]!.value = 'B'
+      inputs[0]!.dispatchEvent(new Event('input'))
+      inputs[0]!.blur()
+      inputs[0]!.focus()
+      inputs[0]!.value = 'C'
+      inputs[0]!.dispatchEvent(new Event('input'))
+      inputs[0]!.blur()
+      const toggleFirst = host.querySelector<HTMLButtonElement>('[data-testid="checklist-item"] button[role="checkbox"]')!
+      toggleFirst.click()
+      await flushUi()
+      await new Promise(r => setTimeout(r, 20))
+      await flushUi()
+      expect(activeStore.tasks.find(t => t.id === 'task-idless-seq')?.value.checklistItems).toEqual([
+        { displayName: 'C', isChecked: true },
+        { displayName: 'same', isChecked: false },
+      ])
+    }
+    finally {
+      window.removeEventListener('keydown', workspaceEscapeListener)
+      mounted.unmount()
+    }
   })
 })

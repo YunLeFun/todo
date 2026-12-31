@@ -2315,6 +2315,12 @@ class TodoRepository(
                         }
                         result.add(change.item)
                     }
+                    is TodoChecklistChange.Renamed -> {
+                        val idx = result.indexOfFirst { it.id == change.id }
+                        if (idx != -1) {
+                            result[idx] = result[idx].copy(displayName = change.displayName)
+                        }
+                    }
                     is TodoChecklistChange.SetChecked -> {
                         val idx = result.indexOfFirst { it.id == change.id }
                         if (idx != -1) {

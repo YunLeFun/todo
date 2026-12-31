@@ -70,6 +70,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.R
+import `fun`.yunle.todo.data.TodoRepository
+import `fun`.yunle.todo.ui.ChecklistStepRow
 import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.shared.SharedApiException
 import `fun`.yunle.todo.data.shared.SharedChecklistItem
@@ -124,6 +126,7 @@ fun SharedTaskDetailSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val capturedUid = remember(task.id) { sharedState.activeUid }
     val capturedSessionId = remember(task.id) { sharedState.activeSessionId }
+    val capturedMembershipInstanceId = remember(task.id) { snapshot.list.membershipInstanceId }
 
     val initialVal = task.value
     var title by remember(task.id) { mutableStateOf(initialVal?.title.orEmpty()) }
@@ -137,6 +140,7 @@ fun SharedTaskDetailSheet(
     var assigneeUid by remember(task.id) { mutableStateOf(initialVal?.assigneeUid.orEmpty()) }
     var noteText by remember(task.id) { mutableStateOf(initialVal?.body?.content.orEmpty()) }
     var checklistItems by remember(task.id) { mutableStateOf(initialVal?.checklistItems.orEmpty()) }
+    var stepNameDrafts by remember(task.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var linkedResources by remember(task.id) { mutableStateOf(initialVal?.linkedResources.orEmpty()) }
     var tags by remember(task.id) {
         mutableStateOf(TodoTagHelper.readTaskTags(initialVal?.tags.orEmpty()))
@@ -195,6 +199,7 @@ fun SharedTaskDetailSheet(
         assigneeUid = v?.assigneeUid.orEmpty()
         noteText = v?.body?.content.orEmpty()
         checklistItems = v?.checklistItems.orEmpty()
+        stepNameDrafts = emptyMap()
         linkedResources = v?.linkedResources.orEmpty()
         tags = TodoTagHelper.readTaskTags(v?.tags.orEmpty())
         tagsDirty = false
@@ -205,7 +210,7 @@ fun SharedTaskDetailSheet(
     }
 
     LaunchedEffect(task) {
-        if (!isDirty && !isSaving && !isDraggingChecklist) {
+        if (!isDirty && stepNameDrafts.isEmpty() && !isSaving && !isDraggingChecklist) {
             syncFromServerTask(task)
         }
     }
@@ -246,13 +251,20 @@ fun SharedTaskDetailSheet(
             effectiveTagsDirty = tagsDirty
         }
         val cleanedNote = noteText.trim()
-        val cleanedChecklist = checklistItems.mapNotNull { item ->
+        val cleanedChecklist = ArrayList<SharedChecklistItem>(checklistItems.size)
+        for (item in checklistItems) {
             val name = item.displayName.trim()
-            if (name.isEmpty()) return@mapNotNull null
-            SharedChecklistItem(
-                id = item.id.trim().ifEmpty { UUID.randomUUID().toString().lowercase() },
-                displayName = name.take(500),
-                isChecked = item.isChecked,
+            if (name.isEmpty()) continue
+            val nameLen = name.codePointCount(0, name.length)
+            if (nameLen > TodoRepository.MAX_TITLE_LENGTH) {
+                return SharedTaskPayloadBuild(null, validationError = "子步骤最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符（当前 $nameLen）", hardError = true)
+            }
+            cleanedChecklist.add(
+                SharedChecklistItem(
+                    id = item.id.trim().ifEmpty { UUID.randomUUID().toString().lowercase() },
+                    displayName = name,
+                    isChecked = item.isChecked,
+                ),
             )
         }
         val cleanedLinks = linkedResources.mapNotNull { link ->
@@ -366,6 +378,7 @@ fun SharedTaskDetailSheet(
                             value = valueToSave,
                             expectedUid = capturedUid,
                             expectedSessionId = capturedSessionId,
+                            expectedMembershipInstanceId = capturedMembershipInstanceId,
                         )
                         val saved = outcome.task
                         if (saved != null) {
@@ -450,6 +463,37 @@ fun SharedTaskDetailSheet(
         scheduleAutoSave(immediate = immediate)
     }
 
+    fun commitSharedStepName(stepId: String): Boolean {
+        val raw = stepNameDrafts[stepId] ?: return true
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            stepNameDrafts = stepNameDrafts - stepId
+            if (!isDirty && stepNameDrafts.isEmpty()) {
+                syncFromServerTask(task)
+            }
+            return true
+        }
+        val len = trimmed.codePointCount(0, trimmed.length)
+        if (len > TodoRepository.MAX_TITLE_LENGTH) {
+            errorMessage = "子步骤最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符（当前 $len）"
+            return false
+        }
+        val liveIdx = checklistItems.indexOfFirst { it.id == stepId }
+        if (liveIdx == -1 || checklistItems[liveIdx].displayName == trimmed) {
+            stepNameDrafts = stepNameDrafts - stepId
+            if (!isDirty && stepNameDrafts.isEmpty()) {
+                syncFromServerTask(task)
+            }
+            return true
+        }
+        checklistItems = checklistItems.toMutableList().apply {
+            set(liveIdx, checklistItems[liveIdx].copy(displayName = trimmed))
+        }
+        stepNameDrafts = stepNameDrafts - stepId
+        markDirtyAndSave(immediate = true)
+        return true
+    }
+
     fun performDeleteTask() {
         debounceJob?.cancel()
         clearPendingSaveState()
@@ -466,6 +510,7 @@ fun SharedTaskDetailSheet(
                     value = null,
                     expectedUid = capturedUid,
                     expectedSessionId = capturedSessionId,
+                    expectedMembershipInstanceId = capturedMembershipInstanceId,
                 )
                 onDismiss()
             } catch (e: SharedApiException) {
@@ -493,6 +538,12 @@ fun SharedTaskDetailSheet(
             return
         }
         if (isClosing) return
+        for (stepId in stepNameDrafts.keys.toList()) {
+            if (!commitSharedStepName(stepId)) {
+                saveScope.launch { sheetState.show() }
+                return
+            }
+        }
         if (latestConflict != null) {
             if (!isDirty && newTagText.isBlank()) {
                 onDismiss()
@@ -949,9 +1000,10 @@ fun SharedTaskDetailSheet(
                             )
                         }
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
+                    ChecklistStepRow(
+                        displayName = stepNameDrafts[item.id] ?: item.displayName,
+                        isChecked = item.isChecked,
+                        rowModifier = Modifier
                             .testTag("shared_checklist_step_${item.id}")
                             .checklistReorderContainer(
                                 state = dragState,
@@ -972,81 +1024,32 @@ fun SharedTaskDetailSheet(
                                 onSwap = ::swapSharedStepAtomically,
                                 onDragEnd = ::finishSharedStepReorder,
                             ),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        if (checklistItems.size > 1) {
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .testTag("shared_checklist_drag_${item.id}")
-                                    .checklistHandleReorder(
-                                        enabled = true,
-                                        state = dragState,
-                                        rowKey = item.id,
-                                        currentKeys = currentKeysProvider,
-                                        onSwap = ::swapSharedStepAtomically,
-                                        onDragEnd = ::finishSharedStepReorder,
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_drag_handle),
-                                    contentDescription = "拖动调整步骤顺序",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-                        IconButton(onClick = {
+                        inputTestTag = "shared_checklist_title_${item.id}",
+                        deleteIconRes = R.drawable.ic_delete,
+                        deleteContentDescription = "删除子步骤",
+                        onToggle = {
                             val liveIdx = latestSharedSteps.indexOfFirst { it.id == item.id }
-                            if (liveIdx == -1) return@IconButton
+                            if (liveIdx == -1) return@ChecklistStepRow
                             checklistItems = checklistItems.toMutableList().apply {
                                 set(liveIdx, item.copy(isChecked = !item.isChecked))
                             }
                             markDirtyAndSave(immediate = true)
-                        }) {
-                            Icon(
-                                painter = painterResource(
-                                    if (item.isChecked) R.drawable.ic_checkbox_checked else R.drawable.ic_checkbox_unchecked,
-                                ),
-                                contentDescription = null,
-                            )
-                        }
-                        var hadStepFocus by remember(item.id) { mutableStateOf(false) }
-                        OutlinedTextField(
-                            value = item.displayName,
-                            onValueChange = { nextName ->
-                                val liveIdx = latestSharedSteps.indexOfFirst { it.id == item.id }
-                                if (liveIdx == -1) return@OutlinedTextField
-                                checklistItems = checklistItems.toMutableList().apply {
-                                    set(liveIdx, item.copy(displayName = nextName))
-                                }
-                                markDirtyAndSave(immediate = false)
-                            },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                            keyboardActions = KeyboardActions(
-                                onDone = {
-                                    if (isDirty) scheduleAutoSave(immediate = true)
-                                },
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .onFocusChanged { focusState ->
-                                    if (hadStepFocus && !focusState.isFocused && isDirty) {
-                                        scheduleAutoSave(immediate = true)
-                                    }
-                                    hadStepFocus = focusState.isFocused
-                                },
-                        )
-                        IconButton(onClick = {
+                        },
+                        onValueChange = { nextName ->
+                            stepNameDrafts = stepNameDrafts + (item.id to nextName)
+                            if (errorMessage != null && nextName.trim().let { it.codePointCount(0, it.length) <= TodoRepository.MAX_TITLE_LENGTH }) {
+                                errorMessage = null
+                            }
+                        },
+                        onCommit = {
+                            commitSharedStepName(item.id)
+                        },
+                        onRemove = {
+                            stepNameDrafts = stepNameDrafts - item.id
                             checklistItems = checklistItems.filterNot { it.id == item.id }
                             markDirtyAndSave(immediate = true)
-                        }) {
-                            Icon(painterResource(R.drawable.ic_delete), contentDescription = "删除子步骤")
-                        }
-                    }
+                        },
+                    )
                 }
             }
 
@@ -1065,13 +1068,18 @@ fun SharedTaskDetailSheet(
                         onDone = {
                             val trimmed = newChecklistTitle.trim()
                             if (trimmed.isNotEmpty()) {
-                                checklistItems = checklistItems + SharedChecklistItem(
-                                    id = UUID.randomUUID().toString().lowercase(),
-                                    displayName = trimmed.take(500),
-                                    isChecked = false,
-                                )
-                                newChecklistTitle = ""
-                                markDirtyAndSave(immediate = true)
+                                val len = trimmed.codePointCount(0, trimmed.length)
+                                if (len > TodoRepository.MAX_TITLE_LENGTH) {
+                                    errorMessage = "子步骤最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符（当前 $len）"
+                                } else {
+                                    checklistItems = checklistItems + SharedChecklistItem(
+                                        id = UUID.randomUUID().toString().lowercase(),
+                                        displayName = trimmed,
+                                        isChecked = false,
+                                    )
+                                    newChecklistTitle = ""
+                                    markDirtyAndSave(immediate = true)
+                                }
                             }
                         },
                     ),
@@ -1081,13 +1089,18 @@ fun SharedTaskDetailSheet(
                     onClick = {
                         val trimmed = newChecklistTitle.trim()
                         if (trimmed.isNotEmpty()) {
-                            checklistItems = checklistItems + SharedChecklistItem(
-                                id = UUID.randomUUID().toString().lowercase(),
-                                displayName = trimmed.take(500),
-                                isChecked = false,
-                            )
-                            newChecklistTitle = ""
-                            markDirtyAndSave(immediate = true)
+                            val len = trimmed.codePointCount(0, trimmed.length)
+                            if (len > TodoRepository.MAX_TITLE_LENGTH) {
+                                errorMessage = "子步骤最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符（当前 $len）"
+                            } else {
+                                checklistItems = checklistItems + SharedChecklistItem(
+                                    id = UUID.randomUUID().toString().lowercase(),
+                                    displayName = trimmed,
+                                    isChecked = false,
+                                )
+                                newChecklistTitle = ""
+                                markDirtyAndSave(immediate = true)
+                            }
                         }
                     },
                     enabled = newChecklistTitle.trim().isNotEmpty(),

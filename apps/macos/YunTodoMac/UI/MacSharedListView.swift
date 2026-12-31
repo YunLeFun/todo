@@ -1044,6 +1044,7 @@ struct MacSharedTaskInspectorView: View {
     @State private var draftRevision: Int = 0
     @State private var checklistDraft: [SharedChecklistItem] = []
     @State private var checklistDirty: Bool = false
+    @State private var stepNameDrafts: [String: String] = [:]
     @State private var dropTargetStepIndex: Int?
     @State private var newStepTitle: String = ""
     @State private var newLinkUrl: String = ""
@@ -1234,95 +1235,62 @@ struct MacSharedTaskInspectorView: View {
             Section("子步骤") {
                 let stepCount = checklistDraft.count
                 ForEach(Array(checklistDraft.enumerated()), id: \.element.id) { index, item in
-                    HStack(spacing: 6) {
-                        if stepCount > 1 {
-                            Image(systemName: "line.3.horizontal")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .help("拖动以调整步骤顺序")
-                                .accessibilityHidden(true)
-                        }
-
-                        Button {
+                    MacInspectorChecklistRow(
+                        stepKey: item.id,
+                        displayName: item.displayName,
+                        isChecked: item.isChecked,
+                        draftText: Binding(
+                            get: { stepNameDrafts[item.id] ?? item.displayName },
+                            set: { next in
+                                guard !isSyncingFromTask else { return }
+                                stepNameDrafts[item.id] = next
+                            }
+                        ),
+                        focusedField: $focusedField,
+                        focusValue: .step(item.id),
+                        canReorder: stepCount > 1,
+                        canMoveUp: index > 0,
+                        canMoveDown: index < stepCount - 1,
+                        idPrefix: "mac_shared_step",
+                        onToggle: {
                             if let idx = checklistDraft.firstIndex(where: { $0.id == item.id }) {
                                 checklistDraft[idx].isChecked.toggle()
                                 checklistDirty = true
                                 draftRevision += 1
                                 scheduleAutoSave(immediate: true)
                             }
-                        } label: {
-                            Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(item.isChecked ? TodoColors.todayGreen : .secondary)
-                        }
-                        .buttonStyle(.borderless)
-
-                        TextField("子步骤", text: Binding(
-                            get: {
-                                checklistDraft.first(where: { $0.id == item.id })?.displayName ?? item.displayName
-                            },
-                            set: { next in
-                                guard !isSyncingFromTask else { return }
-                                if let idx = checklistDraft.firstIndex(where: { $0.id == item.id }) {
-                                    checklistDraft[idx].displayName = next
-                                    checklistDirty = true
-                                    draftRevision += 1
-                                    scheduleAutoSave(immediate: false)
-                                }
+                        },
+                        onSubmit: {
+                            if commitSharedStepName(id: item.id) {
+                                focusedField = nil
                             }
-                        ))
-                        .focused($focusedField, equals: .step(item.id))
-                        .onSubmit {
-                            if hasAnyDirtyDraft { scheduleAutoSave(immediate: true) }
-                        }
-
-                        if stepCount > 1 {
-                            Button {
-                                guard index > 0 else { return }
-                                checklistDraft.swapAt(index, index - 1)
-                                checklistDirty = true
-                                draftRevision += 1
-                                scheduleAutoSave(immediate: true)
-                            } label: {
-                                Image(systemName: "chevron.up")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(index == 0)
-                            .accessibilityIdentifier("mac_shared_step_move_up_\(item.id)")
-                            .help("上移步骤")
-
-                            Button {
-                                guard index < stepCount - 1 else { return }
-                                checklistDraft.swapAt(index, index + 1)
-                                checklistDirty = true
-                                draftRevision += 1
-                                scheduleAutoSave(immediate: true)
-                            } label: {
-                                Image(systemName: "chevron.down")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(index >= stepCount - 1)
-                            .accessibilityIdentifier("mac_shared_step_move_down_\(item.id)")
-                            .help("下移步骤")
-                        }
-
-                        Button {
+                        },
+                        onRevert: {
+                            revertSharedStepName(id: item.id)
+                            focusedField = nil
+                        },
+                        onMoveUp: {
+                            guard index > 0 else { return }
+                            checklistDraft.swapAt(index, index - 1)
+                            checklistDirty = true
+                            draftRevision += 1
+                            scheduleAutoSave(immediate: true)
+                        },
+                        onMoveDown: {
+                            guard index < stepCount - 1 else { return }
+                            checklistDraft.swapAt(index, index + 1)
+                            checklistDirty = true
+                            draftRevision += 1
+                            scheduleAutoSave(immediate: true)
+                        },
+                        onDelete: {
+                            stepNameDrafts[item.id] = nil
                             checklistDraft.removeAll { $0.id == item.id }
                             checklistDirty = true
                             draftRevision += 1
                             scheduleAutoSave(immediate: true)
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("删除子步骤 \(item.displayName)")
-                        .help("删除子步骤")
-                    }
+                    )
                     .padding(.vertical, 2)
                     .padding(.horizontal, 4)
                     .background(
@@ -1333,7 +1301,10 @@ struct MacSharedTaskInspectorView: View {
                             )
                     )
                     .accessibilityIdentifier("mac_shared_step_row_\(item.id)")
-                    .draggable(MacSharedStepDragPayload(taskId: task.id, stepId: item.id).encoded()) {
+                    .conditionalDraggable(
+                        focusedField != .step(item.id),
+                        payload: MacSharedStepDragPayload(taskId: task.id, stepId: item.id).encoded()
+                    ) {
                         Text(item.displayName)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
@@ -1363,39 +1334,6 @@ struct MacSharedTaskInspectorView: View {
                             dropTargetStepIndex = index
                         } else if dropTargetStepIndex == index {
                             dropTargetStepIndex = nil
-                        }
-                    }
-                    .contextMenu {
-                        if stepCount > 1 {
-                            Button {
-                                guard index > 0 else { return }
-                                checklistDraft.swapAt(index, index - 1)
-                                checklistDirty = true
-                                draftRevision += 1
-                                scheduleAutoSave(immediate: true)
-                            } label: {
-                                Label("上移", systemImage: "arrow.up")
-                            }
-                            .disabled(index == 0)
-
-                            Button {
-                                guard index < stepCount - 1 else { return }
-                                checklistDraft.swapAt(index, index + 1)
-                                checklistDirty = true
-                                draftRevision += 1
-                                scheduleAutoSave(immediate: true)
-                            } label: {
-                                Label("下移", systemImage: "arrow.down")
-                            }
-                            .disabled(index >= stepCount - 1)
-                        }
-                        Button(role: .destructive) {
-                            checklistDraft.removeAll { $0.id == item.id }
-                            checklistDirty = true
-                            draftRevision += 1
-                            scheduleAutoSave(immediate: true)
-                        } label: {
-                            Label("删除", systemImage: "trash")
                         }
                     }
                 }
@@ -1506,7 +1444,9 @@ struct MacSharedTaskInspectorView: View {
             syncFromTask(force: true)
         }
         .onChange(of: focusedField) { previous, current in
-            if previous != nil && current != previous && hasAnyDirtyDraft {
+            if case .step(let stepId) = previous, current != .step(stepId) {
+                _ = commitSharedStepName(id: stepId)
+            } else if previous != nil && current != previous && hasAnyDirtyDraft {
                 scheduleAutoSave(immediate: true)
             }
         }
@@ -1514,6 +1454,7 @@ struct MacSharedTaskInspectorView: View {
             debounceTask?.cancel()
             debounceTask = nil
             if !loadedTaskId.isEmpty && loadedTaskId != nextTaskId && !didDelete {
+                commitAllSharedStepDrafts(scheduleSave: false)
                 flushPendingEditsSerialized(
                     targetListId: loadedListId,
                     targetTaskId: loadedTaskId,
@@ -1540,6 +1481,7 @@ struct MacSharedTaskInspectorView: View {
             debounceTask?.cancel()
             debounceTask = nil
             if !loadedTaskId.isEmpty && !didDelete {
+                commitAllSharedStepDrafts(scheduleSave: false)
                 flushPendingEditsSerialized(
                     targetListId: loadedListId,
                     targetTaskId: loadedTaskId,
@@ -1569,11 +1511,15 @@ struct MacSharedTaskInspectorView: View {
             || linksDirty
     }
 
+    private var hasUncommittedStepDrafts: Bool {
+        !stepNameDrafts.isEmpty
+    }
+
     private func syncFromTask(force: Bool = false) {
         isSyncingFromTask = true
         defer { isSyncingFromTask = false }
         let val = task.value
-        let shouldResetBaseVersion = force || !hasAnyDirtyDraft
+        let shouldResetBaseVersion = force || (!hasAnyDirtyDraft && !hasUncommittedStepDrafts)
         if force || !titleDirty {
             titleDraft = val?.title ?? ""
             titleDirty = false
@@ -1607,6 +1553,7 @@ struct MacSharedTaskInspectorView: View {
             tagsDirty = false
         }
         if force {
+            stepNameDrafts.removeAll()
             dropTargetStepIndex = nil
             showDueDatePopover = false
             newTagText = ""
@@ -1660,6 +1607,59 @@ struct MacSharedTaskInspectorView: View {
             linksDirty = true
             let hasConflict = store.conflictState?.listId == listId && store.conflictState?.taskId == task.id
             errorMessage = (hasConflict || recovered.isConflict) ? nil : "上次保存失败，已恢复未保存修改，可点击重试"
+        }
+    }
+
+    @discardableResult
+    private func commitSharedStepName(id: String, scheduleSave: Bool = true) -> Bool {
+        guard let raw = stepNameDrafts[id] else { return true }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            stepNameDrafts[id] = nil
+            if !hasAnyDirtyDraft && stepNameDrafts.isEmpty {
+                syncFromTask(force: false)
+            }
+            return true
+        }
+        let scalarCount = trimmed.unicodeScalars.count
+        if scalarCount > 512 {
+            errorMessage = "子步骤最多 512 个字符（当前 \(scalarCount)）"
+            return false
+        }
+        guard let idx = checklistDraft.firstIndex(where: { $0.id == id }) else {
+            stepNameDrafts[id] = nil
+            if !hasAnyDirtyDraft && stepNameDrafts.isEmpty {
+                syncFromTask(force: false)
+            }
+            return true
+        }
+        if checklistDraft[idx].displayName == trimmed {
+            stepNameDrafts[id] = nil
+            if !hasAnyDirtyDraft && stepNameDrafts.isEmpty {
+                syncFromTask(force: false)
+            }
+            return true
+        }
+        checklistDraft[idx].displayName = trimmed
+        stepNameDrafts[id] = nil
+        checklistDirty = true
+        draftRevision += 1
+        if scheduleSave {
+            scheduleAutoSave(immediate: true)
+        }
+        return true
+    }
+
+    private func commitAllSharedStepDrafts(scheduleSave: Bool = false) {
+        for id in Array(stepNameDrafts.keys) {
+            _ = commitSharedStepName(id: id, scheduleSave: scheduleSave)
+        }
+    }
+
+    private func revertSharedStepName(id: String) {
+        stepNameDrafts[id] = nil
+        if !hasAnyDirtyDraft && stepNameDrafts.isEmpty {
+            syncFromTask(force: false)
         }
     }
 

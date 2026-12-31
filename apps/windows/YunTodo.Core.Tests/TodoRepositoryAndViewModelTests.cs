@@ -126,6 +126,97 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RenameChecklistStepPreservesCompletionAndIgnoresBlankOrDeleted()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(TodoPartitionKey.Guest());
+        var prefs = new StartupViewPreferencesStore(Path.Combine(_tempDir, "rename-feedback.json"));
+        var plays = 0;
+        var feedback = new CompletionFeedback(prefs, () => plays++);
+        var vm = new TodoWorkspaceViewModel(repo, () => null, playCompletionSound: feedback.Play);
+
+        var id = await repo.CreateTaskAsync("编辑步骤");
+        await vm.ReloadSnapshotAsync();
+        vm.SelectTask(vm.GetAllTasksSnapshot().Single(t => t.Id == id));
+        await vm.AddChecklistStepAsync("原文");
+        await vm.AddChecklistStepAsync("新增");
+        var stepId = vm.SelectedChecklistItems[0].Id;
+        Assert.NotNull(stepId);
+        await vm.ToggleChecklistStepAsync(stepId!);
+        Assert.Equal(1, plays);
+
+        Assert.False(await vm.RenameChecklistStepAsync(0, "   "));
+        Assert.False(await repo.RenameChecklistStepAsync(id, 0, "deleted-step-id", "不应生效"));
+        Assert.True(await vm.RenameChecklistStepAsync(0, "  修改后  "));
+        Assert.Equal(["修改后", "新增"], vm.SelectedChecklistItems.Select(s => s.DisplayName).ToArray());
+        Assert.Equal([true, false], vm.SelectedChecklistItems.Select(s => s.IsChecked).ToArray());
+        Assert.Equal(stepId, vm.SelectedChecklistItems[0].Id);
+        Assert.Equal(1, plays);
+
+        // Duplicate IDs and ID-less steps verify original displayName and occurrence
+        var dupTaskId = await repo.CreateTaskAsync("重复步骤");
+        await repo.UpdateTaskDetailsAsync(dupTaskId, checklistItems:
+        [
+            new TodoChecklistItem { Id = "dup", DisplayName = "第一", IsChecked = false },
+            new TodoChecklistItem { Id = "dup", DisplayName = "第二", IsChecked = true },
+            new TodoChecklistItem { Id = "", DisplayName = "same", IsChecked = false },
+            new TodoChecklistItem { Id = "", DisplayName = "same", IsChecked = true },
+        ]);
+        Assert.False(await repo.RenameChecklistStepAsync(dupTaskId, 1, "dup", "过期", "错误原名", 1, wasUniqueId: false));
+        Assert.True(await repo.RenameChecklistStepAsync(dupTaskId, 1, "dup", "第二改", "第二", 1, wasUniqueId: false));
+        Assert.True(await repo.RenameChecklistStepAsync(dupTaskId, 3, null, "same2", "same", 1, wasUniqueId: false));
+        var emoji512 = string.Concat(Enumerable.Repeat("😀", 512));
+        var emoji513 = string.Concat(Enumerable.Repeat("😀", 513));
+        Assert.False(await repo.RenameChecklistStepAsync(dupTaskId, 0, "dup", emoji513, "第一", 0, wasUniqueId: false));
+        Assert.True(await repo.RenameChecklistStepAsync(dupTaskId, 0, "dup", emoji512, "第一", 0, wasUniqueId: false));
+        await vm.ReloadSnapshotAsync();
+        vm.SelectTask(vm.GetAllTasksSnapshot().Single(t => t.Id == dupTaskId));
+        Assert.Equal([emoji512, "第二改", "same", "same2"], vm.SelectedChecklistItems.Select(s => s.DisplayName).ToArray());
+        Assert.Equal([false, true, false, true], vm.SelectedChecklistItems.Select(s => s.IsChecked).ToArray());
+        Assert.Equal(1, plays);
+
+        // Concurrent rename + add are serialized without losing either edit
+        await Task.WhenAll(
+            vm.RenameChecklistStepAsync(2, "same-renamed"),
+            vm.AddChecklistStepAsync("并发新增"));
+        Assert.Contains(vm.SelectedChecklistItems, s => s.DisplayName == "same-renamed");
+        Assert.Contains(vm.SelectedChecklistItems, s => s.DisplayName == "并发新增");
+
+        // Duplicate ID that becomes unique must NOT rename surviving duplicate (M3)
+        await repo.RemoveChecklistStepAsync(dupTaskId, "dup", "第二改", 1, wasUniqueId: false);
+        Assert.False(await repo.RenameChecklistStepAsync(dupTaskId, 1, "dup", "误伤", "第二改", 1, wasUniqueId: false));
+
+        // Occurrence-aware deletion removes only the targeted duplicate / ID-less item (S7)
+        var s7TaskId = await repo.CreateTaskAsync("精确删除");
+        await repo.UpdateTaskDetailsAsync(s7TaskId, checklistItems:
+        [
+            new TodoChecklistItem { Id = "same-id", DisplayName = "留一", IsChecked = false },
+            new TodoChecklistItem { Id = "same-id", DisplayName = "删二", IsChecked = true },
+            new TodoChecklistItem { Id = "", DisplayName = "无ID留", IsChecked = false },
+            new TodoChecklistItem { Id = "", DisplayName = "无ID删", IsChecked = true },
+        ]);
+        await vm.ReloadSnapshotAsync();
+        vm.SelectTask(vm.GetAllTasksSnapshot().Single(t => t.Id == s7TaskId));
+        await vm.RemoveChecklistStepAtAsync(1);
+        Assert.Equal(["留一", "无ID留", "无ID删"], vm.SelectedChecklistItems.Select(s => s.DisplayName).ToArray());
+        await vm.RemoveChecklistStepAtAsync(2);
+        Assert.Equal(["留一", "无ID留"], vm.SelectedChecklistItems.Select(s => s.DisplayName).ToArray());
+
+        // Serialized add queued on task A stays on task A even if selection switches to task B immediately (M5)
+        var taskBId = await repo.CreateTaskAsync("任务 B");
+        await vm.ReloadSnapshotAsync();
+        var taskA = vm.GetAllTasksSnapshot().Single(t => t.Id == s7TaskId);
+        var taskB = vm.GetAllTasksSnapshot().Single(t => t.Id == taskBId);
+        vm.SelectTask(taskA);
+        var addOnATask = vm.AddChecklistStepAsync("属于 A");
+        vm.SelectTask(taskB);
+        await addOnATask;
+        await vm.ReloadSnapshotAsync();
+        Assert.Contains(vm.GetAllTasksSnapshot().Single(t => t.Id == s7TaskId).ChecklistItems, s => s.DisplayName == "属于 A");
+        Assert.DoesNotContain(vm.GetAllTasksSnapshot().Single(t => t.Id == taskBId).ChecklistItems, s => s.DisplayName == "属于 A");
+    }
+
+    [Fact]
     public async Task ChimePlaysOnlyForSuccessfulActiveCompletions()
     {
         await using var repo = new TodoRepository(_tempDir);
@@ -176,12 +267,12 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
 
         var completed = await repo.ToggleTaskCompletedAsync(id, DateOnly.FromDateTime(DateTime.Now));
         Assert.NotNull(completed);
-        var afterComplete = TodoJson.ParseTaskValue(completed!.UpdatedParent.ValueJson);
+        var afterComplete = TodoJson.ParseTaskValue(completed!.UpdatedTask.ValueJson);
         Assert.Equal(TodoStatus.Completed, afterComplete?.Status);
 
         var reopened = await repo.ToggleTaskCompletedAsync(id, DateOnly.FromDateTime(DateTime.Now));
         Assert.NotNull(reopened);
-        var afterReopen = TodoJson.ParseTaskValue(reopened!.UpdatedParent.ValueJson);
+        var afterReopen = TodoJson.ParseTaskValue(reopened!.UpdatedTask.ValueJson);
         Assert.Equal(TodoStatus.NotStarted, afterReopen?.Status);
     }
 

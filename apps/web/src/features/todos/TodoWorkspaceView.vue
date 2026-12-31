@@ -625,6 +625,8 @@ useEventListener(document, 'focusin', (event: FocusEvent) => {
 useEventListener(window, 'keydown', (event: KeyboardEvent) => {
   if (event.defaultPrevented)
     return
+  if (event.isComposing || event.keyCode === 229)
+    return
 
   const target = event.target as HTMLElement | null
   const tagName = target?.tagName

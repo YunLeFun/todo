@@ -25,6 +25,7 @@ using YunTodo.Core.Config;
 using YunTodo.Core.Models;
 using YunTodo.Core.Repository;
 using YunTodo.Core.SharedLists;
+using YunTodo.Core.Storage;
 using YunTodo.Core.ViewModels;
 using YunTodo.Core.Widgets;
 
@@ -576,6 +577,8 @@ public sealed partial class MainWindow : Window
     {
         if (!_allowExit && _desktopShell?.IsTrayRegistered == true)
         {
+            if (_activeChecklistStepDraft is { IsDirty: true })
+                _ = CommitActiveChecklistStepDraftAsync();
             if (_inspectorHasUnsavedEdits)
                 _ = FlushPersonalTextDraftAsync(revertEmptyTitle: true);
             if (_sharedInspectorHasUnsavedEdits)
@@ -588,6 +591,8 @@ public sealed partial class MainWindow : Window
 
         var hasPendingFlush = _inspectorHasUnsavedEdits
             || _sharedInspectorHasUnsavedEdits
+            || _activeChecklistStepDraft is { IsDirty: true }
+            || _activeChecklistStepRenameTask is { IsCompleted: false }
             || _activePersonalFlushTask is { IsCompleted: false }
             || _activeSharedSaveLoopTask is { IsCompleted: false }
             || _pendingSharedSaves.Count > 0;
@@ -617,13 +622,18 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var tasks = new List<Task>(2);
+            var tasks = new List<Task>(3);
+            if (_activeChecklistStepDraft is { IsShared: false, IsDirty: true })
+                tasks.Add(CommitActiveChecklistStepDraftAsync());
+            else if (_activeChecklistStepRenameTask is { IsCompleted: false } activeRename)
+                tasks.Add(activeRename);
+
             if (_inspectorHasUnsavedEdits)
                 tasks.Add(FlushPersonalTextDraftAsync(revertEmptyTitle: true));
             else if (_activePersonalFlushTask is { IsCompleted: false } activePersonal)
                 tasks.Add(activePersonal);
 
-            if (_sharedInspectorHasUnsavedEdits)
+            if (_sharedInspectorHasUnsavedEdits || HasActiveSharedStepDraft)
                 tasks.Add(FlushSharedAutoSaveAsync());
             else if (_activeSharedSaveLoopTask is { IsCompleted: false } activeShared)
                 tasks.Add(activeShared);
@@ -2542,9 +2552,9 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void MarkSharedInspectorDraftDirty()
+    private void MarkSharedInspectorDraftDirty(bool bypassSuppression = false)
     {
-        if (!_suppressInspectorEvents && _selectedSharedTask is not null)
+        if ((bypassSuppression || !_suppressInspectorEvents) && _selectedSharedTask is not null)
         {
             _sharedDraftRevision++;
             _sharedActiveDraftRevision = _sharedDraftRevision;
@@ -2617,6 +2627,8 @@ public sealed partial class MainWindow : Window
         RecoverablePersonalDraft? recoveredPersonal = null;
         if (!isSameTask)
         {
+            if (_activeChecklistStepDraft is { IsShared: false, IsDirty: true })
+                _ = CommitActiveChecklistStepDraftAsync();
             _personalDraftAutoSaveTimer?.Stop();
             _inspectorLoadedTaskId = task.Id;
             _personalHasSavedOnce = false;
@@ -2813,7 +2825,7 @@ public sealed partial class MainWindow : Window
         var hasRetryBanner = SharedInspectorRetryBtn.Visibility == Visibility.Visible;
         var hasConflictBanner = SharedInspectorConflictBanner.Visibility == Visibility.Visible;
         var shouldResetSharedDrafts = !isSameSharedTask
-            || (!_sharedInspectorHasUnsavedEdits && !isTaskSaveActive && !hasConflictBanner && !hasRetryBanner);
+            || (!_sharedInspectorHasUnsavedEdits && !HasActiveSharedStepDraft && !isTaskSaveActive && !hasConflictBanner && !hasRetryBanner);
 
         InspectorContentScroll.Visibility = Visibility.Collapsed;
         InspectorFooterPanel.Visibility = Visibility.Collapsed;
@@ -5884,7 +5896,10 @@ public sealed partial class MainWindow : Window
 
     private async void OnRemoveChecklistStepClick(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement { Tag: string stepId })
+        var idx = ResolveChecklistItemIndex(ChecklistView, sender, ViewModel.SelectedChecklistItems);
+        if (idx >= 0)
+            await ViewModel.RemoveChecklistStepAtAsync(idx);
+        else if (sender is FrameworkElement { Tag: string stepId })
             await ViewModel.RemoveChecklistStepAsync(stepId);
     }
 
@@ -5924,6 +5939,427 @@ public sealed partial class MainWindow : Window
             }
         }
         return -1;
+    }
+
+    private sealed class ActiveChecklistStepDraft
+    {
+        public required bool IsShared { get; init; }
+        public required TodoPartitionKey Partition { get; init; }
+        public string? ListId { get; init; }
+        public string? MembershipInstanceId { get; init; }
+        public required string TaskId { get; init; }
+        public required int Index { get; init; }
+        public string? StepId { get; init; }
+        public required bool WasUniqueId { get; init; }
+        public required string OriginalDisplayName { get; init; }
+        public required int Occurrence { get; init; }
+        public required string CurrentText { get; set; }
+        public bool IsDirty { get; set; }
+        public bool IsComposing { get; set; }
+        public bool TerminalActionHandled { get; set; }
+        public required TextBox EditorBox { get; init; }
+    }
+
+    private ActiveChecklistStepDraft? _activeChecklistStepDraft;
+    private Task<bool>? _activeChecklistStepRenameTask;
+    private Grid? _hoveredChecklistStepGrid;
+
+    private bool HasActiveSharedStepDraft => _activeChecklistStepDraft is { IsShared: true, IsDirty: true };
+
+    private static StackPanel? FindStepRowActionsPanel(DependencyObject? element)
+    {
+        var current = element;
+        while (current is not null)
+        {
+            if (current is Grid grid)
+            {
+                foreach (var child in grid.Children)
+                {
+                    if (child is StackPanel panel && string.Equals(panel.Tag as string, "StepRowActions", StringComparison.Ordinal))
+                        return panel;
+                }
+            }
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return null;
+    }
+
+    private static void SetStepRowActionsVisibility(FrameworkElement? rowElement, bool visible)
+    {
+        if (FindStepRowActionsPanel(rowElement) is { } panel)
+            panel.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void RestoreHoverActionsIfStillHovered(TextBox box)
+    {
+        if (_hoveredChecklistStepGrid is { } grid
+            && ReferenceEquals(VisualTreeHelper.GetParent(box), grid))
+        {
+            SetStepRowActionsVisibility(grid, true);
+        }
+    }
+
+    private void OnChecklistStepRowPointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is Grid grid)
+        {
+            _hoveredChecklistStepGrid = grid;
+            var isFocusedRow = _activeChecklistStepDraft is { EditorBox: var box }
+                && ReferenceEquals(VisualTreeHelper.GetParent(box), grid);
+            SetStepRowActionsVisibility(grid, !isFocusedRow);
+        }
+    }
+
+    private void OnChecklistStepRowPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is Grid grid)
+        {
+            if (ReferenceEquals(_hoveredChecklistStepGrid, grid))
+                _hoveredChecklistStepGrid = null;
+            SetStepRowActionsVisibility(grid, false);
+        }
+    }
+
+    private static int ComputeChecklistOccurrence(
+        ObservableCollection<TodoChecklistItem> items,
+        int index,
+        string? rawId,
+        string displayName)
+    {
+        var occurrence = 0;
+        if (!string.IsNullOrEmpty(rawId))
+        {
+            for (var i = 0; i < index; i++)
+            {
+                if (string.Equals(items[i].Id, rawId, StringComparison.Ordinal))
+                    occurrence++;
+            }
+            return occurrence;
+        }
+        for (var i = 0; i < index; i++)
+        {
+            if (string.IsNullOrEmpty(items[i].Id)
+                && string.Equals(items[i].DisplayName, displayName, StringComparison.Ordinal))
+            {
+                occurrence++;
+            }
+        }
+        return occurrence;
+    }
+
+    private void BeginChecklistStepEdit(
+        bool isShared,
+        ListView listView,
+        ObservableCollection<TodoChecklistItem> items,
+        TextBox box)
+    {
+        var idx = ResolveChecklistItemIndex(listView, box, items);
+        if (idx < 0 || idx >= items.Count)
+            return;
+        var taskId = isShared ? _selectedSharedTask?.Id : ViewModel.SelectedTask?.Id;
+        if (string.IsNullOrWhiteSpace(taskId))
+            return;
+
+        if (_activeChecklistStepDraft is { } prev && !ReferenceEquals(prev.EditorBox, box) && prev.IsDirty && !prev.TerminalActionHandled)
+        {
+            prev.TerminalActionHandled = true;
+            _ = CommitActiveChecklistStepDraftAsync();
+        }
+
+        var item = items[idx];
+        var rawId = string.IsNullOrEmpty(item.Id) ? null : item.Id;
+        var wasUniqueId = rawId is not null
+            && items.Count(x => string.Equals(x.Id, rawId, StringComparison.Ordinal)) == 1;
+        _activeChecklistStepDraft = new ActiveChecklistStepDraft
+        {
+            IsShared = isShared,
+            Partition = ViewModel.ActivePartition,
+            ListId = isShared ? _activeSharedSnapshot?.List.Id : null,
+            MembershipInstanceId = isShared ? _activeSharedSnapshot?.List.MembershipInstanceId : null,
+            TaskId = taskId,
+            Index = idx,
+            StepId = rawId,
+            WasUniqueId = wasUniqueId,
+            OriginalDisplayName = item.DisplayName,
+            Occurrence = ComputeChecklistOccurrence(items, idx, rawId, item.DisplayName),
+            CurrentText = box.Text,
+            IsDirty = false,
+            IsComposing = false,
+            TerminalActionHandled = false,
+            EditorBox = box,
+        };
+        SetStepRowActionsVisibility(box, false);
+    }
+
+    private void OnChecklistStepTextGotFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is TextBox box)
+            BeginChecklistStepEdit(isShared: false, ChecklistView, ViewModel.SelectedChecklistItems, box);
+    }
+
+    private void OnSharedChecklistStepTextGotFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is TextBox box)
+            BeginChecklistStepEdit(isShared: true, SharedChecklistView, _sharedChecklistItems, box);
+    }
+
+    private void OnChecklistStepTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (sender is TextBox box
+            && _activeChecklistStepDraft is { } draft
+            && ReferenceEquals(draft.EditorBox, box))
+        {
+            draft.CurrentText = box.Text;
+            draft.IsDirty = true;
+        }
+    }
+
+    private void OnSharedChecklistStepTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (sender is TextBox box
+            && _activeChecklistStepDraft is { } draft
+            && ReferenceEquals(draft.EditorBox, box))
+        {
+            draft.CurrentText = box.Text;
+            draft.IsDirty = true;
+        }
+    }
+
+    private void OnChecklistStepTextCompositionStarted(TextBox sender, TextCompositionStartedEventArgs args)
+    {
+        if (_activeChecklistStepDraft is { } draft && ReferenceEquals(draft.EditorBox, sender))
+            draft.IsComposing = true;
+    }
+
+    private void OnChecklistStepTextCompositionEnded(TextBox sender, TextCompositionEndedEventArgs args)
+    {
+        if (_activeChecklistStepDraft is { } draft && ReferenceEquals(draft.EditorBox, sender))
+            draft.IsComposing = false;
+    }
+
+    private void HandleChecklistStepKeyDown(
+        ListView listView,
+        TextBox box,
+        KeyRoutedEventArgs e)
+    {
+        if (_activeChecklistStepDraft is not { } draft || !ReferenceEquals(draft.EditorBox, box))
+            return;
+        if (draft.IsComposing)
+            return;
+
+        if (e.Key == VirtualKey.Escape)
+        {
+            e.Handled = true;
+            draft.TerminalActionHandled = true;
+            draft.IsDirty = false;
+            box.Text = draft.OriginalDisplayName;
+            _activeChecklistStepDraft = null;
+            RestoreHoverActionsIfStillHovered(box);
+            listView.Focus(FocusState.Programmatic);
+        }
+        else if (e.Key == VirtualKey.Enter)
+        {
+            e.Handled = true;
+            draft.TerminalActionHandled = true;
+            _ = CommitActiveChecklistStepDraftAsync();
+            RestoreHoverActionsIfStillHovered(box);
+            listView.Focus(FocusState.Programmatic);
+        }
+    }
+
+    private void HandleChecklistStepLostFocus(TextBox box)
+    {
+        if (_activeChecklistStepDraft is not { } draft || !ReferenceEquals(draft.EditorBox, box))
+            return;
+        if (draft.TerminalActionHandled)
+        {
+            _activeChecklistStepDraft = null;
+            RestoreHoverActionsIfStillHovered(box);
+            return;
+        }
+        draft.TerminalActionHandled = true;
+        _ = CommitActiveChecklistStepDraftAsync();
+        RestoreHoverActionsIfStillHovered(box);
+    }
+
+    private void ApplyPendingSharedStepDraftForFlush()
+    {
+        if (_activeChecklistStepDraft is not { IsShared: true, IsDirty: true } draft)
+            return;
+        _activeChecklistStepDraft = null;
+        var trimmed = draft.CurrentText.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            if (draft.EditorBox.IsLoaded)
+                draft.EditorBox.Text = draft.OriginalDisplayName;
+            return;
+        }
+        var codePoints = TodoRepository.CountCodePoints(trimmed);
+        if (codePoints > TodoRepository.MaxChecklistStepLength)
+        {
+            SharedInspectorAutoSaveStatusText.Text = $"子步骤最多 {TodoRepository.MaxChecklistStepLength} 个字符（当前 {codePoints}）";
+            return;
+        }
+        if (string.Equals(trimmed, draft.OriginalDisplayName, StringComparison.Ordinal))
+            return;
+        if (!string.Equals(_activeSharedSnapshot?.List.Id, draft.ListId, StringComparison.Ordinal)
+            || !string.Equals(_activeSharedSnapshot?.List.MembershipInstanceId, draft.MembershipInstanceId, StringComparison.Ordinal)
+            || !string.Equals(_selectedSharedTask?.Id, draft.TaskId, StringComparison.Ordinal))
+        {
+            return;
+        }
+        var targetIdx = -1;
+        if (!string.IsNullOrEmpty(draft.StepId))
+        {
+            for (var i = 0; i < _sharedChecklistItems.Count; i++)
+            {
+                if (string.Equals(_sharedChecklistItems[i].Id, draft.StepId, StringComparison.Ordinal))
+                {
+                    targetIdx = i;
+                    break;
+                }
+            }
+        }
+        else if (draft.Index >= 0 && draft.Index < _sharedChecklistItems.Count)
+        {
+            targetIdx = draft.Index;
+        }
+        if (targetIdx < 0)
+            return;
+        _sharedChecklistItems[targetIdx] = _sharedChecklistItems[targetIdx] with { DisplayName = trimmed };
+        MarkSharedInspectorDraftDirty(bypassSuppression: true);
+    }
+
+    private Task<bool> CommitActiveChecklistStepDraftAsync()
+    {
+        var draft = _activeChecklistStepDraft;
+        _activeChecklistStepDraft = null;
+        if (draft is null || !draft.IsDirty)
+            return Task.FromResult(true);
+
+        var trimmed = draft.CurrentText.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            if (draft.EditorBox.IsLoaded)
+                draft.EditorBox.Text = draft.OriginalDisplayName;
+            return Task.FromResult(true);
+        }
+        var codePoints = TodoRepository.CountCodePoints(trimmed);
+        if (codePoints > TodoRepository.MaxChecklistStepLength)
+        {
+            var message = $"子步骤最多 {TodoRepository.MaxChecklistStepLength} 个字符（当前 {codePoints}）";
+            if (draft.IsShared)
+                SharedInspectorAutoSaveStatusText.Text = message;
+            else
+                ViewModel.StatusBannerMessage = message;
+            return Task.FromResult(false);
+        }
+        if (string.Equals(trimmed, draft.OriginalDisplayName, StringComparison.Ordinal))
+        {
+            if (draft.EditorBox.IsLoaded && !string.Equals(draft.EditorBox.Text, trimmed, StringComparison.Ordinal))
+                draft.EditorBox.Text = trimmed;
+            return Task.FromResult(true);
+        }
+
+        if (draft.IsShared)
+        {
+            if (!string.Equals(_activeSharedSnapshot?.List.Id, draft.ListId, StringComparison.Ordinal)
+                || !string.Equals(_activeSharedSnapshot?.List.MembershipInstanceId, draft.MembershipInstanceId, StringComparison.Ordinal)
+                || !string.Equals(_selectedSharedTask?.Id, draft.TaskId, StringComparison.Ordinal))
+            {
+                return Task.FromResult(false);
+            }
+            var targetIdx = -1;
+            if (!string.IsNullOrEmpty(draft.StepId))
+            {
+                for (var i = 0; i < _sharedChecklistItems.Count; i++)
+                {
+                    if (string.Equals(_sharedChecklistItems[i].Id, draft.StepId, StringComparison.Ordinal))
+                    {
+                        targetIdx = i;
+                        break;
+                    }
+                }
+            }
+            else if (draft.Index >= 0 && draft.Index < _sharedChecklistItems.Count)
+            {
+                targetIdx = draft.Index;
+            }
+            if (targetIdx < 0)
+                return Task.FromResult(false);
+            CommitSharedChecklistStepRename(targetIdx, trimmed);
+            return Task.FromResult(true);
+        }
+
+        var previous = _activeChecklistStepRenameTask;
+        async Task<bool> RunPersonalRenameAsync()
+        {
+            if (previous is not null)
+            {
+                try
+                {
+                    await previous;
+                }
+                catch
+                {
+                    // Continue with newer rename attempt.
+                }
+            }
+            try
+            {
+                return await ViewModel.RenameChecklistStepAsync(
+                    draft.TaskId,
+                    draft.Index,
+                    draft.StepId,
+                    draft.OriginalDisplayName,
+                    draft.Occurrence,
+                    trimmed,
+                    expectedPartition: draft.Partition,
+                    wasUniqueId: draft.WasUniqueId);
+            }
+            catch (Exception ex)
+            {
+                ViewModel.StatusBannerMessage = $"保存子步骤失败：{ex.Message}";
+                return false;
+            }
+        }
+
+        var nextTask = RunPersonalRenameAsync();
+        _activeChecklistStepRenameTask = nextTask;
+        return nextTask;
+    }
+
+    private void OnChecklistStepTextKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (sender is TextBox box)
+            HandleChecklistStepKeyDown(ChecklistView, box, e);
+    }
+
+    private void OnChecklistStepTextLostFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is TextBox box)
+            HandleChecklistStepLostFocus(box);
+    }
+
+    private void OnSharedChecklistStepTextKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (sender is TextBox box)
+            HandleChecklistStepKeyDown(SharedChecklistView, box, e);
+    }
+
+    private void OnSharedChecklistStepTextLostFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is TextBox box)
+            HandleChecklistStepLostFocus(box);
+    }
+
+    private void CommitSharedChecklistStepRename(int idx, string trimmed)
+    {
+        if (idx < 0 || idx >= _sharedChecklistItems.Count)
+            return;
+        _sharedChecklistItems[idx] = _sharedChecklistItems[idx] with { DisplayName = trimmed };
+        MarkSharedInspectorDraftDirty();
+        RequestSharedAutoSave(immediate: true);
     }
 
     private async void OnMoveChecklistStepUpClick(object sender, RoutedEventArgs e)
@@ -6266,6 +6702,8 @@ public sealed partial class MainWindow : Window
 
     private Task<bool> FlushPersonalTextDraftAsync(bool revertEmptyTitle, bool throwOnError = false)
     {
+        if (_activeChecklistStepDraft is { IsShared: false, IsDirty: true })
+            _ = CommitActiveChecklistStepDraftAsync();
         _personalDraftAutoSaveTimer?.Stop();
         var taskId = _inspectorLoadedTaskId;
         if (string.IsNullOrWhiteSpace(taskId) || !_inspectorHasUnsavedEdits)
@@ -7627,7 +8065,7 @@ public sealed partial class MainWindow : Window
                 && !string.Equals(_sharedInspectorLoadedTaskId, selected.Id, StringComparison.Ordinal))
             {
                 PreserveConflictedSharedDraftIfVisible();
-                if (_sharedInspectorHasUnsavedEdits)
+                if (_sharedInspectorHasUnsavedEdits || HasActiveSharedStepDraft)
                     _ = FlushSharedAutoSaveAsync();
             }
             _selectedSharedTask = selected;
@@ -7814,6 +8252,7 @@ public sealed partial class MainWindow : Window
 
     private Task<bool> FlushSharedAutoSaveAsync(int? expectedVersionOverride = null)
     {
+        ApplyPendingSharedStepDraftForFlush();
         _sharedDraftAutoSaveTimer?.Stop();
         if (!expectedVersionOverride.HasValue && !_sharedInspectorHasUnsavedEdits)
             return Task.FromResult(false);

@@ -44,6 +44,7 @@ struct SharedTaskDetailSheet: View {
     @State private var newTagText: String = ""
     @State private var noteText: String
     @State private var checklistItems: [SharedChecklistItem]
+    @State private var stepNameDrafts: [String: String] = [:]
     @State private var linkedResources: [SharedLinkedResource]
     @State private var newChecklistTitle: String = ""
     @State private var newLinkUrl: String = ""
@@ -449,12 +450,14 @@ struct SharedTaskDetailSheet: View {
                 }
             }
             .onChange(of: focusedField) { previous, current in
-                if previous != nil && current != previous && isDirty {
+                if case .step(let stepId) = previous, current != .step(stepId) {
+                    _ = commitSharedStepName(id: stepId)
+                } else if previous != nil && current != previous && isDirty {
                     scheduleAutoSave(immediate: true, showValidationError: previous == .title)
                 }
             }
             .onChange(of: latestTask) { _, updatedTask in
-                if !isDirty && !isSaving {
+                if !isDirty && stepNameDrafts.isEmpty && !isSaving {
                     syncFromTask(updatedTask)
                 }
             }
@@ -472,24 +475,14 @@ struct SharedTaskDetailSheet: View {
     private func checklistRowView(for item: SharedChecklistItem, rowIndex: Int?) -> some View {
         let stepBinding = Binding<String>(
             get: {
-                checklistItems.first(where: { $0.id == item.id })?.displayName ?? item.displayName
+                stepNameDrafts[item.id] ?? checklistItems.first(where: { $0.id == item.id })?.displayName ?? item.displayName
             },
             set: { next in
                 guard !isSyncingFromTask else { return }
-                if let idx = checklistItems.firstIndex(where: { $0.id == item.id }) {
-                    checklistItems[idx].displayName = next
-                    markDirtyAndSave(immediate: false)
-                }
+                stepNameDrafts[item.id] = next
             }
         )
-        HStack(spacing: 8) {
-            if checklistItems.count > 1 {
-                Image(systemName: "line.3.horizontal")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
-            }
-
+        HStack(alignment: .top, spacing: 8) {
             Button {
                 if let idx = checklistItems.firstIndex(where: { $0.id == item.id }) {
                     checklistItems[idx].isChecked.toggle()
@@ -500,16 +493,22 @@ struct SharedTaskDetailSheet: View {
                     .foregroundStyle(item.isChecked ? TodoColors.todayGreen : .secondary)
             }
             .buttonStyle(.plain)
+            .padding(.top, 2)
 
-            TextField("子步骤", text: stepBinding)
+            TextField("子步骤", text: stepBinding, axis: .vertical)
                 .focused($focusedField, equals: .step(item.id))
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .submitLabel(.done)
                 .onSubmit {
-                    if isDirty { scheduleAutoSave(immediate: true, showValidationError: false) }
+                    if commitSharedStepName(id: item.id) {
+                        focusedField = nil
+                    }
                 }
-                .strikethrough(item.isChecked)
+                .strikethrough(item.isChecked && focusedField != .step(item.id))
 
             Button(role: .destructive) {
+                stepNameDrafts[item.id] = nil
                 checklistItems.removeAll { $0.id == item.id }
                 markDirtyAndSave(immediate: true)
             } label: {
@@ -517,6 +516,7 @@ struct SharedTaskDetailSheet: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .padding(.top, 2)
         }
         .accessibilityIdentifier("shared_checklist_row_\(item.id)")
         .accessibilityAction(named: "上移") {
@@ -581,6 +581,7 @@ struct SharedTaskDetailSheet: View {
         newTagText = ""
         noteText = val?.body?.content ?? ""
         checklistItems = val?.checklistItems ?? []
+        stepNameDrafts.removeAll()
         linkedResources = val?.linkedResources ?? []
         draftBaseVersion = task.version
         isDirty = false
@@ -612,13 +613,77 @@ struct SharedTaskDetailSheet: View {
         markDirtyAndSave(immediate: true)
     }
 
+    private var currentServerTask: SharedTaskRecord {
+        let latestSnapshot = store.snapshotsByListId[listId] ?? snapshot
+        return latestSnapshot.tasks.first(where: { $0.id == initialTask.id }) ?? initialTask
+    }
+
+    @discardableResult
+    private func commitSharedStepName(id: String, scheduleSave: Bool = true) -> Bool {
+        guard let raw = stepNameDrafts[id] else { return true }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            stepNameDrafts[id] = nil
+            if !isDirty && stepNameDrafts.isEmpty {
+                syncFromTask(currentServerTask)
+            }
+            return true
+        }
+        let scalarCount = trimmed.unicodeScalars.count
+        if scalarCount > 512 {
+            failedOperation = .save
+            errorMessage = "子步骤最多 512 个字符（当前 \(scalarCount)）"
+            return false
+        }
+        guard let idx = checklistItems.firstIndex(where: { $0.id == id }) else {
+            stepNameDrafts[id] = nil
+            if !isDirty && stepNameDrafts.isEmpty {
+                syncFromTask(currentServerTask)
+            }
+            return true
+        }
+        if checklistItems[idx].displayName == trimmed {
+            stepNameDrafts[id] = nil
+            if !isDirty && stepNameDrafts.isEmpty {
+                syncFromTask(currentServerTask)
+            }
+            return true
+        }
+        checklistItems[idx].displayName = trimmed
+        stepNameDrafts[id] = nil
+        if scheduleSave {
+            markDirtyAndSave(immediate: true)
+        } else {
+            failedOperation = .save
+            isDirty = true
+            draftRevision += 1
+        }
+        return true
+    }
+
+    private func commitAllSharedStepDrafts(scheduleSave: Bool = false) -> Bool {
+        var allValid = true
+        for id in Array(stepNameDrafts.keys) {
+            if !commitSharedStepName(id: id, scheduleSave: scheduleSave) {
+                allValid = false
+            }
+        }
+        return allValid
+    }
+
     private func appendChecklistItem() {
         let trimmed = newChecklistTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let scalarCount = trimmed.unicodeScalars.count
+        if scalarCount > 512 {
+            failedOperation = .save
+            errorMessage = "子步骤最多 512 个字符（当前 \(scalarCount)）"
+            return
+        }
         checklistItems.append(
             SharedChecklistItem(
                 id: UUID().uuidString.lowercased(),
-                displayName: String(trimmed.prefix(500)),
+                displayName: trimmed,
                 isChecked: false
             )
         )
@@ -688,14 +753,22 @@ struct SharedTaskDetailSheet: View {
             }
         }
         let cleanedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanedChecklist = checklistItems.compactMap { item -> SharedChecklistItem? in
+        var cleanedChecklist: [SharedChecklistItem] = []
+        cleanedChecklist.reserveCapacity(checklistItems.count)
+        for item in checklistItems {
             let name = item.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { return nil }
+            guard !name.isEmpty else { continue }
+            let scalarCount = name.unicodeScalars.count
+            if scalarCount > 512 {
+                return (nil, "子步骤最多 512 个字符（当前 \(scalarCount)）", true)
+            }
             let id = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
-            return SharedChecklistItem(
-                id: id.isEmpty ? UUID().uuidString.lowercased() : id,
-                displayName: String(name.prefix(500)),
-                isChecked: item.isChecked
+            cleanedChecklist.append(
+                SharedChecklistItem(
+                    id: id.isEmpty ? UUID().uuidString.lowercased() : id,
+                    displayName: name,
+                    isChecked: item.isChecked
+                )
             )
         }
         let cleanedLinks = linkedResources.compactMap { link -> SharedLinkedResource? in
@@ -863,6 +936,9 @@ struct SharedTaskDetailSheet: View {
             dismiss()
             return
         }
+        guard commitAllSharedStepDrafts(scheduleSave: false) else {
+            return
+        }
         let hasConflict = store.conflictState?.listId == listId && store.conflictState?.taskId == initialTask.id
         let hasPendingTag = !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if hasConflict {
@@ -902,6 +978,7 @@ struct SharedTaskDetailSheet: View {
 
     private func handleDisappearFlush() {
         guard !didDelete, !didCompleteFinalFlush else { return }
+        _ = commitAllSharedStepDrafts(scheduleSave: false)
         let hasPendingTag = !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard isDirty || hasPendingTag else { return }
         let built = buildPayload(includePendingTag: true)

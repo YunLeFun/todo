@@ -1398,25 +1398,68 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         return createdId;
     }
 
+    private readonly SemaphoreSlim _checklistMutationGate = new(1, 1);
+
+    private static (string? StepId, string OriginalDisplayName, int Occurrence, bool WasUniqueId) CaptureChecklistIdentity(
+        IReadOnlyList<TodoChecklistItem> items,
+        int index)
+    {
+        var target = items[index];
+        var rawStepId = target.Id;
+        if (!string.IsNullOrEmpty(rawStepId))
+        {
+            var total = 0;
+            var occurrence = 0;
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (string.Equals(items[i].Id, rawStepId, StringComparison.Ordinal))
+                {
+                    if (i < index)
+                        occurrence++;
+                    total++;
+                }
+            }
+            return (rawStepId, target.DisplayName, occurrence, total == 1);
+        }
+        var idlessOccurrence = 0;
+        for (var i = 0; i < index; i++)
+        {
+            if (string.IsNullOrEmpty(items[i].Id)
+                && string.Equals(items[i].DisplayName, target.DisplayName, StringComparison.Ordinal))
+            {
+                idlessOccurrence++;
+            }
+        }
+        return (null, target.DisplayName, idlessOccurrence, false);
+    }
+
     public async Task AddChecklistStepAsync(string stepTitle, CancellationToken cancellationToken = default)
     {
         if (SelectedTask is null || string.IsNullOrWhiteSpace(stepTitle))
             return;
 
-        var nextItems = SelectedChecklistItems.ToList();
-        nextItems.Add(new TodoChecklistItem
+        var trimmed = stepTitle.Trim();
+        if (TodoRepository.CountCodePoints(trimmed) > TodoRepository.MaxChecklistStepLength)
         {
-            Id = Guid.NewGuid().ToString("D").ToLowerInvariant(),
-            DisplayName = stepTitle.Trim(),
-            IsChecked = false,
-        });
+            StatusBannerMessage = $"子步骤最多 {TodoRepository.MaxChecklistStepLength} 个字符";
+            return;
+        }
+        var taskId = SelectedTask.Id;
+        var expectedPartition = _repository.ActivePartition;
 
-        await _repository.UpdateTaskDetailsAsync(
-            SelectedTask.Id,
-            checklistItems: nextItems,
-            today: _todayProvider(),
-            cancellationToken: cancellationToken);
-        await ReloadSnapshotAsync(cancellationToken);
+        await _checklistMutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_repository.ActivePartition != expectedPartition)
+                return;
+            var changed = await _repository.AddChecklistStepAsync(taskId, trimmed, cancellationToken);
+            if (changed && _repository.ActivePartition == expectedPartition)
+                await ReloadSnapshotAsync(cancellationToken);
+        }
+        finally
+        {
+            _checklistMutationGate.Release();
+        }
     }
 
     public async Task ToggleChecklistStepAsync(string stepId, CancellationToken cancellationToken = default)
@@ -1424,28 +1467,159 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         if (SelectedTask is null)
             return;
 
+        var taskId = SelectedTask.Id;
+        var expectedPartition = _repository.ActivePartition;
         var generation = _repository.PartitionGeneration;
-        var newlyChecked = await _repository.ToggleChecklistStepAsync(SelectedTask.Id, stepId, cancellationToken);
-        await ReloadSnapshotAsync(cancellationToken);
-        if (newlyChecked && generation == _repository.PartitionGeneration)
-            _playCompletionSound?.Invoke();
+
+        await _checklistMutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_repository.ActivePartition != expectedPartition)
+                return;
+            var newlyChecked = await _repository.ToggleChecklistStepAsync(taskId, stepId, cancellationToken);
+            if (_repository.ActivePartition == expectedPartition)
+                await ReloadSnapshotAsync(cancellationToken);
+            if (newlyChecked && generation == _repository.PartitionGeneration)
+                _playCompletionSound?.Invoke();
+        }
+        finally
+        {
+            _checklistMutationGate.Release();
+        }
     }
 
     public async Task RemoveChecklistStepAsync(string stepId, CancellationToken cancellationToken = default)
     {
-        if (SelectedTask is null)
+        if (SelectedTask is null || string.IsNullOrEmpty(stepId))
             return;
 
-        var nextItems = SelectedChecklistItems
-            .Where(item => !string.Equals(item.Id, stepId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
+        var taskId = SelectedTask.Id;
+        var expectedPartition = _repository.ActivePartition;
+        var matchIdx = -1;
+        for (var i = 0; i < SelectedChecklistItems.Count; i++)
+        {
+            if (string.Equals(SelectedChecklistItems[i].Id, stepId, StringComparison.Ordinal))
+            {
+                matchIdx = i;
+                break;
+            }
+        }
+        var identity = matchIdx >= 0
+            ? CaptureChecklistIdentity(SelectedChecklistItems, matchIdx)
+            : (StepId: (string?)stepId, OriginalDisplayName: (string?)null, Occurrence: 0, WasUniqueId: true);
 
-        await _repository.UpdateTaskDetailsAsync(
+        await _checklistMutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_repository.ActivePartition != expectedPartition)
+                return;
+            var changed = await _repository.RemoveChecklistStepAsync(
+                taskId,
+                identity.StepId,
+                identity.OriginalDisplayName,
+                identity.Occurrence,
+                identity.WasUniqueId,
+                cancellationToken);
+            if (changed && _repository.ActivePartition == expectedPartition)
+                await ReloadSnapshotAsync(cancellationToken);
+        }
+        finally
+        {
+            _checklistMutationGate.Release();
+        }
+    }
+
+    public async Task RemoveChecklistStepAtAsync(int index, CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is null || index < 0 || index >= SelectedChecklistItems.Count)
+            return;
+
+        var taskId = SelectedTask.Id;
+        var expectedPartition = _repository.ActivePartition;
+        var identity = CaptureChecklistIdentity(SelectedChecklistItems, index);
+
+        await _checklistMutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_repository.ActivePartition != expectedPartition)
+                return;
+            var changed = await _repository.RemoveChecklistStepAsync(
+                taskId,
+                identity.StepId,
+                identity.OriginalDisplayName,
+                identity.Occurrence,
+                identity.WasUniqueId,
+                cancellationToken);
+            if (changed && _repository.ActivePartition == expectedPartition)
+                await ReloadSnapshotAsync(cancellationToken);
+        }
+        finally
+        {
+            _checklistMutationGate.Release();
+        }
+    }
+
+    public Task<bool> RenameChecklistStepAsync(int index, string newDisplayName, CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is null || index < 0 || index >= SelectedChecklistItems.Count)
+            return Task.FromResult(false);
+
+        var identity = CaptureChecklistIdentity(SelectedChecklistItems, index);
+        return RenameChecklistStepAsync(
             SelectedTask.Id,
-            checklistItems: nextItems,
-            today: _todayProvider(),
+            index,
+            identity.StepId,
+            identity.OriginalDisplayName,
+            identity.Occurrence,
+            newDisplayName,
+            expectedPartition: _repository.ActivePartition,
+            wasUniqueId: identity.WasUniqueId,
             cancellationToken: cancellationToken);
-        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task<bool> RenameChecklistStepAsync(
+        string taskId,
+        int index,
+        string? expectedStepId,
+        string? expectedOriginalDisplayName,
+        int expectedOccurrence,
+        string newDisplayName,
+        TodoPartitionKey? expectedPartition = null,
+        bool wasUniqueId = true,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(taskId))
+            return false;
+
+        var trimmed = newDisplayName.Trim();
+        if (string.IsNullOrEmpty(trimmed) || TodoRepository.CountCodePoints(trimmed) > TodoRepository.MaxChecklistStepLength)
+            return false;
+
+        await _checklistMutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (expectedPartition is { } expected && _repository.ActivePartition != expected)
+                return false;
+
+            var changed = await _repository.RenameChecklistStepAsync(
+                taskId,
+                index,
+                expectedStepId,
+                trimmed,
+                expectedOriginalDisplayName,
+                expectedOccurrence,
+                wasUniqueId,
+                cancellationToken);
+            if (expectedPartition is { } expectedAfter && _repository.ActivePartition != expectedAfter)
+                return false;
+            if (changed)
+                await ReloadSnapshotAsync(cancellationToken);
+            return changed;
+        }
+        finally
+        {
+            _checklistMutationGate.Release();
+        }
     }
 
     public async Task<bool> MoveChecklistStepAsync(int fromIndex, int toIndex, CancellationToken cancellationToken = default)
@@ -1458,22 +1632,36 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         if (fromIndex == targetIndex)
             return false;
 
+        var taskId = SelectedTask.Id;
+        var expectedPartition = _repository.ActivePartition;
         var rawStepId = SelectedChecklistItems[fromIndex].Id;
         var expectedStepId = !string.IsNullOrEmpty(rawStepId)
             && SelectedChecklistItems.Count(item => string.Equals(item.Id, rawStepId, StringComparison.Ordinal)) == 1
             ? rawStepId
             : null;
+        var today = _todayProvider();
 
-        var changed = await _repository.MoveChecklistStepAsync(
-            SelectedTask.Id,
-            fromIndex,
-            targetIndex,
-            expectedStepId: expectedStepId,
-            today: _todayProvider(),
-            cancellationToken: cancellationToken);
-        if (changed)
-            await ReloadSnapshotAsync(cancellationToken);
-        return changed;
+        await _checklistMutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_repository.ActivePartition != expectedPartition)
+                return false;
+
+            var changed = await _repository.MoveChecklistStepAsync(
+                taskId,
+                fromIndex,
+                targetIndex,
+                expectedStepId: expectedStepId,
+                today: today,
+                cancellationToken: cancellationToken);
+            if (changed && _repository.ActivePartition == expectedPartition)
+                await ReloadSnapshotAsync(cancellationToken);
+            return changed;
+        }
+        finally
+        {
+            _checklistMutationGate.Release();
+        }
     }
 
     public async Task<bool> CommitChecklistOrderAsync(CancellationToken cancellationToken = default)
@@ -1481,6 +1669,8 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         if (SelectedTask is null)
             return false;
 
+        var taskId = SelectedTask.Id;
+        var expectedPartition = _repository.ActivePartition;
         var current = SelectedChecklistItems.ToList();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         List<string>? orderedUniqueIds = new(current.Count);
@@ -1493,16 +1683,28 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             }
             orderedUniqueIds.Add(item.Id);
         }
+        var today = _todayProvider();
 
-        var changed = await _repository.CommitChecklistOrderAsync(
-            SelectedTask.Id,
-            orderedUniqueIds,
-            current,
-            today: _todayProvider(),
-            cancellationToken: cancellationToken);
-        if (changed)
-            await ReloadSnapshotAsync(cancellationToken);
-        return changed;
+        await _checklistMutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_repository.ActivePartition != expectedPartition)
+                return false;
+
+            var changed = await _repository.CommitChecklistOrderAsync(
+                taskId,
+                orderedUniqueIds,
+                current,
+                today: today,
+                cancellationToken: cancellationToken);
+            if (changed && _repository.ActivePartition == expectedPartition)
+                await ReloadSnapshotAsync(cancellationToken);
+            return changed;
+        }
+        finally
+        {
+            _checklistMutationGate.Release();
+        }
     }
 
     public async Task DeleteSelectedTaskAsync(CancellationToken cancellationToken = default)
