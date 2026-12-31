@@ -335,4 +335,169 @@ public sealed class TodoAuthCoordinatorTests
                 File.Delete(reasonPath);
         }
     }
+
+    private sealed class GatedHttpMessageHandler(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            handler(request, cancellationToken);
+    }
+
+    private sealed class FlakyAuthSessionStorage(IAuthSessionStorage inner) : IAuthSessionStorage
+    {
+        public int FailRemainingWrites { get; set; }
+        public int SaveAttempts { get; private set; }
+
+        public Task<PersistedAuthSession?> LoadSessionAsync(string storageNamespace, CancellationToken cancellationToken = default) =>
+            inner.LoadSessionAsync(storageNamespace, cancellationToken);
+
+        public Task SaveSessionAsync(PersistedAuthSession session, CancellationToken cancellationToken = default)
+        {
+            SaveAttempts++;
+            if (FailRemainingWrites > 0)
+            {
+                FailRemainingWrites--;
+                throw new IOException("Transient DPAPI failure");
+            }
+            return inner.SaveSessionAsync(session, cancellationToken);
+        }
+
+        public Task DeleteSessionAsync(string storageNamespace, CancellationToken cancellationToken = default) =>
+            inner.DeleteSessionAsync(storageNamespace, cancellationToken);
+
+        public Task<PersistedPendingFlow?> LoadPendingFlowAsync(string storageNamespace, CancellationToken cancellationToken = default) =>
+            inner.LoadPendingFlowAsync(storageNamespace, cancellationToken);
+
+        public Task SavePendingFlowAsync(PersistedPendingFlow flow, CancellationToken cancellationToken = default) =>
+            inner.SavePendingFlowAsync(flow, cancellationToken);
+
+        public Task DeletePendingFlowAsync(string storageNamespace, CancellationToken cancellationToken = default) =>
+            inner.DeletePendingFlowAsync(storageNamespace, cancellationToken);
+    }
+
+    [Fact]
+    public async Task ResilientStorageRejectsFailedNewSignInAndBuffersAcceptedSessionRotation()
+    {
+        var inner = new InMemoryAuthSessionStorage();
+        var flaky = new FlakyAuthSessionStorage(inner);
+        var resilient = new ResilientAuthSessionStorage(flaky, maxRetries: 1, retryDelay: TimeSpan.Zero);
+        var config = TodoDeploymentConfig.Official.ToYunleAuthConfig();
+
+        // 1. New login / account-switch failure MUST throw and MUST NOT queue a deferred write.
+        flaky.FailRemainingWrites = 5;
+        var failedNewSession = new PersistedAuthSession(
+            config.StorageNamespace, config.IssuerUrl, config.ClientId, config.Resource,
+            "sess-new", "uid-b", "rt-b", new AuthProfile("uid-b", "B", null, 100), 100);
+        await Assert.ThrowsAsync<IOException>(() => resilient.SaveSessionAsync(failedNewSession));
+        Assert.False(resilient.HasPendingWrite);
+        Assert.Equal(2, flaky.SaveAttempts);
+        Assert.Null(await inner.LoadSessionAsync(config.StorageNamespace));
+
+        // 2. Establish an accepted session first.
+        flaky.FailRemainingWrites = 0;
+        var initial = new PersistedAuthSession(
+            config.StorageNamespace, config.IssuerUrl, config.ClientId, config.Resource,
+            "sess-a", "uid-a", "rt-a1", new AuthProfile("uid-a", "A", null, 100), 100);
+        await resilient.SaveSessionAsync(initial);
+        Assert.False(resilient.HasPendingWrite);
+
+        // 3. Rotation update for the accepted session buffers pending write AND returns cleanly
+        // so YunleAuthClient advances its live _activeSession to rt-a2.
+        flaky.FailRemainingWrites = 5;
+        var rotated = initial with { RefreshToken = "rt-a2", UpdatedAtMs = 200 };
+        await resilient.SaveSessionAsync(rotated);
+        Assert.True(resilient.HasPendingWrite);
+
+        // Once underlying storage recovers, TryFlushPendingWriteAsync persists without re-refreshing.
+        flaky.FailRemainingWrites = 0;
+        var flushed = await resilient.TryFlushPendingWriteAsync();
+        Assert.True(flushed);
+        Assert.False(resilient.HasPendingWrite);
+        Assert.Equal("rt-a2", (await inner.LoadSessionAsync(config.StorageNamespace))?.RefreshToken);
+    }
+
+    [Fact]
+    public async Task DetachedTokenAcquisitionPersistsAfterWaiterCancellationAndClassifiesTerminalFailure()
+    {
+        var now = 1_700_000_000_000L;
+        var storage = new InMemoryAuthSessionStorage();
+        var config = TodoDeploymentConfig.Official.ToYunleAuthConfig();
+        await storage.SaveSessionAsync(new PersistedAuthSession(
+            config.StorageNamespace, config.IssuerUrl, config.ClientId, config.Resource,
+            "sess-1", "uid-1", "rt-1", new AuthProfile("uid-1", "Tester", null, now), now));
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var http = new HttpClient(new GatedHttpMessageHandler(async (req, ct) =>
+        {
+            started.TrySetResult();
+            await release.Task;
+            ct.ThrowIfCancellationRequested();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"access_token":"acc-2","refresh_token":"rt-2","token_type":"Bearer","expires_in":300}""", Encoding.UTF8, "application/json"),
+            };
+        }));
+
+        var coordinator = new TodoAuthCoordinator(TodoDeploymentConfig.Official, storage, http, () => now);
+        await coordinator.AuthClient.InitializeAsync();
+
+        using var callerCts = new CancellationTokenSource();
+        var waiter = TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(
+            coordinator.AuthClient, "uid-1", forceRefresh: true, callerCts.Token);
+        await started.Task;
+        callerCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiter);
+
+        // BeginShutdown closes admission to new calls while draining the active refresh safely.
+        var drainTask = coordinator.DrainShutdownAsync(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(
+                coordinator.AuthClient, "uid-1", forceRefresh: true));
+
+        release.TrySetResult();
+        Assert.True(await drainTask);
+        Assert.Equal("rt-2", (await storage.LoadSessionAsync(config.StorageNamespace))?.RefreshToken);
+        await coordinator.RetireAndDisposeAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public async Task CancelledLastWaiterStillClassifiesTerminal403ReauthReason()
+    {
+        var now = 1_700_000_000_000L;
+        var storage = new InMemoryAuthSessionStorage();
+        var config = TodoDeploymentConfig.Official.ToYunleAuthConfig();
+        await storage.SaveSessionAsync(new PersistedAuthSession(
+            config.StorageNamespace, config.IssuerUrl, config.ClientId, config.Resource,
+            "sess-1", "uid-1", "rt-1", new AuthProfile("uid-1", "Tester", null, now), now));
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var http = new HttpClient(new GatedHttpMessageHandler(async (_, _) =>
+        {
+            started.TrySetResult();
+            await release.Task;
+            return new HttpResponseMessage(HttpStatusCode.Forbidden)
+            {
+                Content = new StringContent("""{"error":"PHONE_VERIFICATION_REQUIRED","error_description":"policy"}""", Encoding.UTF8, "application/json"),
+            };
+        }));
+
+        using var coordinator = new TodoAuthCoordinator(TodoDeploymentConfig.Official, storage, http, () => now);
+        await coordinator.AuthClient.InitializeAsync();
+
+        using var cts = new CancellationTokenSource();
+        var waiter = TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(
+            coordinator.AuthClient, "uid-1", forceRefresh: true, cts.Token);
+        await started.Task;
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiter);
+
+        var drainTask = coordinator.DrainShutdownAsync(TimeSpan.FromSeconds(2));
+        release.TrySetResult();
+        await drainTask;
+
+        Assert.Equal(AuthSessionStatus.ReauthRequired, coordinator.AuthClient.CurrentSnapshot.Status);
+        Assert.Equal(AuthReauthReason.PhoneVerificationRequired, coordinator.GetClassifiedReauthReason("uid-1"));
+    }
 }

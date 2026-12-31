@@ -1118,6 +1118,180 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         managerEn.markReauthRequired(errorMessage: nil, expectedUid: "uid-en", expectedSessionId: "sess-en")
         XCTAssertEqual(managerEn.snapshot.reauthReason, .sessionEnded)
     }
+
+    func testBeginTerminationClosesAdmissionAndDrainsRotatedTokenToStorage() async throws {
+        let clock = ClockBox(1_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage.writeSession(
+            PersistedAuthSession(uid: "uid-term", sessionId: "sess-term", refreshToken: "rt-old", updatedAt: 100)
+        )
+
+        let tokenStarted = TestSignal()
+        let allowTokenRespond = TestSignal()
+        let events = EventBox()
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/oauth2/token") {
+                events.append("token-start")
+                await tokenStarted.signal()
+                await allowTokenRespond.wait()
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"access_token":"acc-new","refresh_token":"rt-new","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+            }
+            throw URLError(.badURL)
+        })
+
+        let manager = TodoAuthManager(
+            storage: storage,
+            oauthClient: oauthClient,
+            nowMs: { clock.get() },
+            backgroundExecutionProtector: { name in
+                events.append("bg-begin:\(name)")
+                return {
+                    events.append("bg-end:\(name)")
+                }
+            }
+        )
+
+        // Idle check before starting any refresh.
+        let idleCapture = await manager.waitForInFlightRefreshToPersist(timeout: .milliseconds(50))
+        XCTAssertEqual(idleCapture, .idle)
+
+        let refreshTask = Task {
+            try? await manager.getAccessToken(forceRefresh: true)
+        }
+        await tokenStarted.wait()
+
+        // Atomically close admission and capture in-flight refresh.
+        let capture = manager.beginTermination()
+        XCTAssertTrue(capture.hasWork)
+
+        // Late caller after beginTermination() must fail with CancellationError and never mark reauth.
+        do {
+            _ = try await manager.getAccessToken(forceRefresh: true)
+            XCTFail("Expected CancellationError after beginTermination")
+        } catch is CancellationError {
+            // Expected
+        }
+        XCTAssertEqual(manager.snapshot.status, .authenticated)
+
+        let drainTask = Task {
+            await manager.drainAfterTerminationCapture(capture, timeout: .seconds(2))
+        }
+        await allowTokenRespond.signal()
+        let outcome = await drainTask.value
+        _ = await refreshTask.value
+
+        XCTAssertEqual(outcome, .persisted)
+        XCTAssertFalse(manager.hasInFlightRefresh)
+        XCTAssertFalse(manager.hasPendingDurableSession)
+
+        // Verify durability with a fresh manager reading the same storage.
+        let restarted = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { clock.get() })
+        XCTAssertEqual(restarted.snapshot.status, .authenticated)
+        XCTAssertEqual(try storage.readSession()?.refreshToken, "rt-new")
+
+        let recorded = events.values()
+        XCTAssertTrue(recorded.contains("bg-begin:FinishAuthRefresh"))
+        XCTAssertTrue(recorded.contains("bg-end:FinishAuthRefresh"))
+    }
+
+    func testDrainTimesOutBoundedlyAndFlushesPendingDurableSessionWhenRecovered() async throws {
+        let clock = ClockBox(1_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage.writeSession(
+            PersistedAuthSession(uid: "uid-timeout", sessionId: "sess-1", refreshToken: "rt-1", updatedAt: 100)
+        )
+
+        // 1. Indefinitely suspended transport returns .timedOut promptly (no withTaskGroup hang).
+        let started = TestSignal()
+        let neverFinish = TestSignal()
+        let blockedClient = OAuthClient(transport: { _ in
+            await started.signal()
+            await neverFinish.wait()
+            throw URLError(.cancelled)
+        })
+        let blockedManager = TodoAuthManager(storage: storage, oauthClient: blockedClient, nowMs: { clock.get() })
+        let blockedCaller = Task {
+            try? await blockedManager.getAccessToken(forceRefresh: true)
+        }
+        await started.wait()
+
+        let start = ContinuousClock.now
+        let capture = blockedManager.beginTermination()
+        let timeoutOutcome = await blockedManager.drainAfterTerminationCapture(capture, timeout: .milliseconds(80))
+        let elapsed = ContinuousClock.now - start
+        XCTAssertEqual(timeoutOutcome, .timedOut)
+        XCTAssertLessThan(elapsed, .seconds(2))
+
+        // Unblock transport to avoid leaking waiter.
+        await neverFinish.signal()
+        _ = await blockedCaller.value
+
+        // 2. Failed durable write leaves pendingWriteRemains, then recovery flush persists it.
+        let flakyStorage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try flakyStorage.writeSession(
+            PersistedAuthSession(uid: "uid-flaky", sessionId: "sess-f", refreshToken: "rt-old", updatedAt: 100)
+        )
+        let okClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"access_token":"acc-f","refresh_token":"rt-rotated","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+        })
+        let flakyManager = TodoAuthManager(storage: flakyStorage, oauthClient: okClient, nowMs: { clock.get() })
+        flakyStorage.writeError = KeychainStorageError(status: errSecInteractionNotAllowed)
+        _ = try await flakyManager.getAccessToken(forceRefresh: true)
+        XCTAssertTrue(flakyManager.hasPendingDurableSession)
+
+        let stillPending = await flakyManager.waitForInFlightRefreshToPersist(timeout: .milliseconds(200))
+        XCTAssertEqual(stillPending, .pendingWriteRemains)
+
+        flakyStorage.writeError = nil
+        let recovered = await flakyManager.waitForInFlightRefreshToPersist(timeout: .milliseconds(200))
+        XCTAssertEqual(recovered, .persisted)
+        XCTAssertEqual(try flakyStorage.readSession()?.refreshToken, "rt-rotated")
+
+        // 3. Sign-out during wait resolves cleanly without reviving the old session.
+        let signOutStorage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try signOutStorage.writeSession(
+            PersistedAuthSession(uid: "uid-so", sessionId: "sess-so", refreshToken: "rt-so", updatedAt: 100)
+        )
+        let soStarted = TestSignal()
+        let soRelease = TestSignal()
+        let soClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            await soStarted.signal()
+            await soRelease.wait()
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"access_token":"acc-so","refresh_token":"rt-so-2","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+        })
+        let soManager = TodoAuthManager(storage: signOutStorage, oauthClient: soClient, nowMs: { clock.get() })
+        let soTask = Task { try? await soManager.getAccessToken(forceRefresh: true) }
+        await soStarted.wait()
+        let soCapture = soManager.beginTermination()
+        let soDrain = Task { await soManager.drainAfterTerminationCapture(soCapture, timeout: .seconds(2)) }
+        XCTAssertTrue(soManager.signOut())
+        await soRelease.signal()
+        _ = await soDrain.value
+        _ = await soTask.value
+        XCTAssertEqual(soManager.snapshot.status, .guest)
+        XCTAssertNil(try signOutStorage.readSession())
+    }
+}
+
+private nonisolated final class EventBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    func append(_ value: String) {
+        lock.lock()
+        items.append(value)
+        lock.unlock()
+    }
+    func values() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
 }
 
 private actor TokenRecorder {

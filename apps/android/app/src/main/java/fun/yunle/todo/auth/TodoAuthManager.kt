@@ -7,6 +7,11 @@ import `fun`.yunle.auth.PendingSignInRequest
 import `fun`.yunle.auth.YunleAuthBrowser
 import `fun`.yunle.todo.config.TodoConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,12 +26,32 @@ class TodoAuthManager(
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val deploymentId: String = TodoConfig.DEPLOYMENT_ID,
     private val localeProvider: () -> Locale = { Locale.getDefault() },
+    private val refreshScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
+    private sealed interface RefreshOutcome {
+        data class Success(val accessToken: String, val attemptId: Long) : RefreshOutcome
+        data class TokenFailure(val error: OAuthTokenException, val attemptId: Long) : RefreshOutcome
+        data object SessionSwitched : RefreshOutcome
+        data class ReauthAlreadyRequired(val message: String, val reason: AuthReauthReason) : RefreshOutcome
+        data class OtherFailure(val error: Throwable) : RefreshOutcome
+    }
+
+    private data class InFlightRefresh(
+        val generation: Long,
+        val attemptId: Long,
+        val uid: String,
+        val sessionId: String,
+        var allowReauth: Boolean,
+        val deferred: Deferred<RefreshOutcome>,
+    )
+
     private val authLock = Any()
-    private val refreshMutex = Mutex()
     private val profileRefreshMutex = Mutex()
     private var callbackGeneration: Long = 0L
     private var sessionGeneration: Long = 0L
+    private var nextRefreshAttemptId: Long = 0L
+    private var lastSuccessfulRefreshAttemptId: Long = 0L
+    private var inFlightRefresh: InFlightRefresh? = null
     private val initialSession: PersistedAuthSession? =
         runCatching { readMatchingSessionStrict() }.getOrNull()
     private var activeSessionCache: PersistedAuthSession? = initialSession
@@ -171,6 +196,8 @@ class TodoAuthManager(
                 pendingDurableSession = null
                 callbackGeneration += 1L
                 sessionGeneration += 1L
+                inFlightRefresh = null
+                lastSuccessfulRefreshAttemptId = 0L
                 capturedGeneration = sessionGeneration
                 memoryAccessToken = MemoryAccessToken(
                     uid = uid,
@@ -288,7 +315,7 @@ class TodoAuthManager(
         expectedSessionId: String? = null,
         allowReauthOnFailure: Boolean = true,
     ): String {
-        synchronized(authLock) {
+        val inFlight = synchronized(authLock) {
             val session = readMatchingSessionLocked(allowFallbackToCache = true)
                 ?: throw ReauthRequiredException(AuthErrorMessages.notSignedInMessage(localeProvider()))
             assertSessionMatches(session, expectedUid, expectedSessionId)
@@ -306,111 +333,194 @@ class TodoAuthManager(
             ) {
                 return current.token
             }
+
+            val existing = inFlightRefresh
+            if (
+                existing != null &&
+                existing.generation == sessionGeneration &&
+                existing.uid == session.uid &&
+                existing.sessionId == session.sessionId
+            ) {
+                if (allowReauthOnFailure) {
+                    existing.allowReauth = true
+                }
+                existing
+            } else {
+                val capturedUid = session.uid
+                val capturedSessionId = session.sessionId
+                val capturedRefreshToken = session.refreshToken
+                val capturedGeneration = sessionGeneration
+                val attemptId = ++nextRefreshAttemptId
+                val deferred = refreshScope.async {
+                    performRefresh(
+                        capturedUid = capturedUid,
+                        capturedSessionId = capturedSessionId,
+                        capturedRefreshToken = capturedRefreshToken,
+                        capturedGeneration = capturedGeneration,
+                        attemptId = attemptId,
+                    )
+                }
+                val created = InFlightRefresh(
+                    generation = capturedGeneration,
+                    attemptId = attemptId,
+                    uid = capturedUid,
+                    sessionId = capturedSessionId,
+                    allowReauth = allowReauthOnFailure,
+                    deferred = deferred,
+                )
+                inFlightRefresh = created
+                created
+            }
         }
 
-        return refreshMutex.withLock {
-            val capturedUid: String
-            val capturedSessionId: String
-            val capturedRefreshToken: String
-            val capturedGeneration: Long
+        // Caller cancellation cancels only this await; the refresh coroutine completes and persists on refreshScope.
+        val outcome = inFlight.deferred.await()
 
-            synchronized(authLock) {
-                val latestSession = readMatchingSessionLocked(allowFallbackToCache = true)
-                    ?: throw ReauthRequiredException(AuthErrorMessages.notSignedInMessage(localeProvider()))
-                assertSessionMatches(latestSession, expectedUid, expectedSessionId)
-                if (latestSession.reauthRequired || latestSession.refreshToken.isBlank()) {
-                    val reason = latestSession.reauthReason ?: AuthReauthReason.SESSION_EXPIRED
-                    throw ReauthRequiredException(AuthErrorMessages.reauthMessage(reason, localeProvider()), reason)
-                }
-                val latestMemory = memoryAccessToken
-                if (
-                    !forceRefresh &&
-                    latestMemory != null &&
-                    latestMemory.uid == latestSession.uid &&
-                    latestMemory.sessionId == latestSession.sessionId &&
-                    latestMemory.expiresAtMs - TOKEN_SKEW_MS > nowMs()
-                ) {
-                    return@withLock latestMemory.token
-                }
-                capturedUid = latestSession.uid
-                capturedSessionId = latestSession.sessionId
-                capturedRefreshToken = latestSession.refreshToken
-                capturedGeneration = sessionGeneration
+        return synchronized(authLock) {
+            val currentAfter = readMatchingSessionLocked(allowFallbackToCache = true)
+            if (
+                sessionGeneration != inFlight.generation ||
+                currentAfter == null ||
+                currentAfter.uid != inFlight.uid ||
+                currentAfter.sessionId != inFlight.sessionId
+            ) {
+                throw SessionSwitchedException()
             }
-
-            try {
-                val refreshed = oauthClient.refreshAccessToken(capturedRefreshToken)
-                synchronized(authLock) {
-                    val currentAfterNetwork = readMatchingSessionLocked(allowFallbackToCache = true)
-                    if (
-                        sessionGeneration != capturedGeneration ||
-                        currentAfterNetwork == null ||
-                        currentAfterNetwork.uid != capturedUid ||
-                        currentAfterNetwork.sessionId != capturedSessionId
-                    ) {
-                        throw SessionSwitchedException()
+            when (outcome) {
+                is RefreshOutcome.Success -> {
+                    if (currentAfter.reauthRequired) {
+                        val reason = currentAfter.reauthReason ?: AuthReauthReason.SESSION_EXPIRED
+                        throw ReauthRequiredException(AuthErrorMessages.reauthMessage(reason, localeProvider()), reason)
                     }
-                    val nextRefresh = refreshed.refreshToken ?: currentAfterNetwork.refreshToken
-                    val updatedSession = currentAfterNetwork.copy(
-                        refreshToken = nextRefresh,
-                        reauthRequired = false,
-                        reauthReason = null,
-                        updatedAt = nowMs(),
-                    )
-                    // Always retain rotated credential in memory even if durable storage write fails temporarily.
-                    persistSessionLocked(updatedSession)
-                    memoryAccessToken = MemoryAccessToken(
-                        uid = capturedUid,
-                        sessionId = capturedSessionId,
-                        token = refreshed.accessToken,
-                        expiresAtMs = nowMs() + refreshed.expiresIn * 1000L,
-                    )
-                    _snapshot.value = AuthSnapshot(
-                        status = AuthStatus.AUTHENTICATED,
-                        uid = capturedUid,
-                        sessionId = capturedSessionId,
-                        displayName = currentAfterNetwork.displayName,
-                        avatarUrl = currentAfterNetwork.avatarUrl,
-                        profileUpdatedAt = currentAfterNetwork.profileUpdatedAt,
-                        reauthReason = null,
-                    )
-                    return@withLock refreshed.accessToken
+                    outcome.accessToken
                 }
-            } catch (e: OAuthTokenException) {
-                synchronized(authLock) {
-                    val currentAfterNetwork = readMatchingSessionLocked(allowFallbackToCache = true)
-                    if (
-                        sessionGeneration != capturedGeneration ||
-                        currentAfterNetwork == null ||
-                        currentAfterNetwork.uid != capturedUid ||
-                        currentAfterNetwork.sessionId != capturedSessionId
-                    ) {
-                        throw SessionSwitchedException()
-                    }
+                RefreshOutcome.SessionSwitched -> throw SessionSwitchedException()
+                is RefreshOutcome.ReauthAlreadyRequired -> throw ReauthRequiredException(outcome.message, outcome.reason)
+                is RefreshOutcome.TokenFailure -> {
+                    val e = outcome.error
                     if (
                         allowReauthOnFailure &&
-                        AuthErrorMessages.isTerminalRefreshFailure(e.status, e.code)
+                        AuthErrorMessages.isTerminalRefreshFailure(e.status, e.code) &&
+                        outcome.attemptId > lastSuccessfulRefreshAttemptId
                     ) {
                         val reason = AuthErrorMessages.classifyRefreshFailure(e.status, e.code, e.rawMessage)
                         val userMessage = AuthErrorMessages.reauthMessage(reason, localeProvider())
                         markReauthRequiredLocked(
                             errorMessage = userMessage,
                             reason = reason,
-                            expectedUid = capturedUid,
-                            expectedSessionId = capturedSessionId,
+                            expectedUid = inFlight.uid,
+                            expectedSessionId = inFlight.sessionId,
                         )
                         throw ReauthRequiredException(userMessage, reason)
                     }
+                    if (e.status >= 500 || e.status == 429) {
+                        throw OAuthTokenException(
+                            status = e.status,
+                            code = e.code,
+                            rawMessage = AuthErrorMessages.transientRefreshMessage(localeProvider()),
+                            locale = localeProvider(),
+                        )
+                    }
+                    throw e
                 }
-                if (e.status >= 500 || e.status == 429) {
-                    throw OAuthTokenException(
-                        status = e.status,
-                        code = e.code,
-                        rawMessage = AuthErrorMessages.transientRefreshMessage(localeProvider()),
-                        locale = localeProvider(),
+                is RefreshOutcome.OtherFailure -> throw outcome.error
+            }
+        }
+    }
+
+    private suspend fun performRefresh(
+        capturedUid: String,
+        capturedSessionId: String,
+        capturedRefreshToken: String,
+        capturedGeneration: Long,
+        attemptId: Long,
+    ): RefreshOutcome {
+        return try {
+            val refreshed = oauthClient.refreshAccessToken(capturedRefreshToken)
+            synchronized(authLock) {
+                val currentAfterNetwork = readMatchingSessionLocked(allowFallbackToCache = true)
+                if (
+                    sessionGeneration != capturedGeneration ||
+                    currentAfterNetwork == null ||
+                    currentAfterNetwork.uid != capturedUid ||
+                    currentAfterNetwork.sessionId != capturedSessionId
+                ) {
+                    return@synchronized RefreshOutcome.SessionSwitched
+                }
+                val nextRefresh = refreshed.refreshToken ?: currentAfterNetwork.refreshToken
+                if (currentAfterNetwork.reauthRequired) {
+                    // Retain the rotated credential durably without overriding a newer reauth decision.
+                    persistSessionLocked(
+                        currentAfterNetwork.copy(
+                            refreshToken = nextRefresh,
+                            updatedAt = nowMs(),
+                        ),
+                    )
+                    val reason = currentAfterNetwork.reauthReason ?: AuthReauthReason.SESSION_EXPIRED
+                    return@synchronized RefreshOutcome.ReauthAlreadyRequired(
+                        message = AuthErrorMessages.reauthMessage(reason, localeProvider()),
+                        reason = reason,
                     )
                 }
-                throw e
+                val updatedSession = currentAfterNetwork.copy(
+                    refreshToken = nextRefresh,
+                    reauthRequired = false,
+                    reauthReason = null,
+                    updatedAt = nowMs(),
+                )
+                // Always retain rotated credential in memory even if durable storage write fails temporarily.
+                persistSessionLocked(updatedSession)
+                memoryAccessToken = MemoryAccessToken(
+                    uid = capturedUid,
+                    sessionId = capturedSessionId,
+                    token = refreshed.accessToken,
+                    expiresAtMs = nowMs() + refreshed.expiresIn * 1000L,
+                )
+                lastSuccessfulRefreshAttemptId = maxOf(lastSuccessfulRefreshAttemptId, attemptId)
+                _snapshot.value = AuthSnapshot(
+                    status = AuthStatus.AUTHENTICATED,
+                    uid = capturedUid,
+                    sessionId = capturedSessionId,
+                    displayName = currentAfterNetwork.displayName,
+                    avatarUrl = currentAfterNetwork.avatarUrl,
+                    profileUpdatedAt = currentAfterNetwork.profileUpdatedAt,
+                    reauthReason = null,
+                )
+                RefreshOutcome.Success(refreshed.accessToken, attemptId)
+            }
+        } catch (e: OAuthTokenException) {
+            synchronized(authLock) {
+                val active = inFlightRefresh
+                val authorizedReauth = active != null && active.attemptId == attemptId && active.allowReauth
+                val current = readMatchingSessionLocked(allowFallbackToCache = true)
+                if (
+                    authorizedReauth &&
+                    sessionGeneration == capturedGeneration &&
+                    current != null &&
+                    current.uid == capturedUid &&
+                    current.sessionId == capturedSessionId &&
+                    attemptId > lastSuccessfulRefreshAttemptId &&
+                    AuthErrorMessages.isTerminalRefreshFailure(e.status, e.code)
+                ) {
+                    val reason = AuthErrorMessages.classifyRefreshFailure(e.status, e.code, e.rawMessage)
+                    val userMessage = AuthErrorMessages.reauthMessage(reason, localeProvider())
+                    markReauthRequiredLocked(
+                        errorMessage = userMessage,
+                        reason = reason,
+                        expectedUid = capturedUid,
+                        expectedSessionId = capturedSessionId,
+                    )
+                }
+            }
+            RefreshOutcome.TokenFailure(e, attemptId)
+        } catch (e: Throwable) {
+            if (e is Error) throw e
+            RefreshOutcome.OtherFailure(e)
+        } finally {
+            synchronized(authLock) {
+                if (inFlightRefresh?.attemptId == attemptId) {
+                    inFlightRefresh = null
+                }
             }
         }
     }
@@ -558,6 +668,8 @@ class TodoAuthManager(
             pendingDurableSession = null
             callbackGeneration += 1L
             sessionGeneration += 1L
+            inFlightRefresh = null
+            lastSuccessfulRefreshAttemptId = 0L
             memoryAccessToken = null
             _snapshot.value = AuthSnapshot(status = AuthStatus.GUEST, uid = null, sessionId = null)
         }

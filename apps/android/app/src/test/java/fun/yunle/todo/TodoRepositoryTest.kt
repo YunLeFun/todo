@@ -1143,4 +1143,63 @@ class TodoRepositoryTest {
         assertEquals(keySecond, reconciled.checklistRows[0].key)
         assertTrue(reconciled.stepNameDrafts.isEmpty())
     }
+
+    @Test
+    fun syncNowRethrowsCancellationExceptionWithoutRecordingSyncFailure() {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val cancellingApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse {
+                throw kotlinx.coroutines.CancellationException("caller cancelled")
+            }
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?) =
+                error("unused")
+        }
+        val repo = TodoRepository(store, TodoSyncEngine(store, cancellingApi))
+        repo.setActiveSession(uid = "uid-cancel-test", sessionId = "sess-cancel")
+
+        var cancelled = false
+        try {
+            kotlinx.coroutines.runBlocking {
+                repo.syncNow()
+            }
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+        assertFalse(repo.syncState.value.isSyncing)
+        assertNull(repo.syncState.value.lastError)
+
+        // Wrapped SyncRunFailure(CancellationException) must also clear isSyncing, keep notices, and rethrow.
+        val wrappedNotice = `fun`.yunle.todo.data.model.SyncNotice(
+            id = "n-1",
+            kind = `fun`.yunle.todo.data.model.SyncNotice.Kind.CONFLICT,
+            message = "冲突已保留",
+        )
+        val wrappedApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse {
+                throw `fun`.yunle.todo.data.sync.SyncRunFailure(
+                    cause = kotlinx.coroutines.CancellationException("paused"),
+                    notices = listOf(wrappedNotice),
+                )
+            }
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?) =
+                error("unused")
+        }
+        val wrappedRepo = TodoRepository(store, TodoSyncEngine(store, wrappedApi))
+        wrappedRepo.setActiveSession(uid = "uid-cancel-wrapped", sessionId = "sess-w")
+        var wrappedCancelled = false
+        try {
+            kotlinx.coroutines.runBlocking {
+                wrappedRepo.syncNow()
+            }
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            wrappedCancelled = true
+        }
+        assertTrue(wrappedCancelled)
+        assertFalse(wrappedRepo.syncState.value.isSyncing)
+        assertNull(wrappedRepo.syncState.value.lastError)
+        assertEquals(listOf(wrappedNotice), wrappedRepo.syncState.value.notices)
+    }
 }

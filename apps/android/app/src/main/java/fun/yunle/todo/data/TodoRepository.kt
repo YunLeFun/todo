@@ -33,6 +33,7 @@ import `fun`.yunle.todo.data.sync.SyncRunFailure
 import `fun`.yunle.todo.data.sync.TodoApiClient
 import `fun`.yunle.todo.data.sync.TodoApiException
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -392,6 +393,34 @@ class TodoRepository(
         _syncState.value = _syncState.value.copy(lastError = null, notices = emptyList())
     }
 
+    private var activeSyncRunId: Long = 0L
+    private val activeSyncRuns = mutableMapOf<Long, Pair<String, String?>>()
+
+    private fun handleSyncCancellation(
+        runId: Long,
+        uid: String,
+        sessionId: String?,
+        notices: List<SyncNotice>? = null,
+    ) {
+        val (stillSamePartition, stillSyncing) = synchronized(lock) {
+            activeSyncRuns.remove(runId)
+            val same = activeUid == uid && activeSessionId == sessionId
+            if (same) {
+                _snapshot.value = buildSnapshot(uid)
+            }
+            val syncing = activeSyncRuns.values.any { it.first == uid && it.second == sessionId }
+            same to syncing
+        }
+        if (stillSamePartition) {
+            _syncState.value = _syncState.value.copy(
+                isSyncing = stillSyncing,
+                notices = if (notices != null && notices.isNotEmpty()) notices else _syncState.value.notices,
+            )
+            // Reconcile reminders/widgets for any page already committed before cancellation.
+            onDataChanged()
+        }
+    }
+
     suspend fun syncNow(): Result<SyncRunResult> {
         val uid: String
         val sessionId: String?
@@ -402,25 +431,32 @@ class TodoRepository(
         if (uid == TodoConfig.LOCAL_UID) {
             return Result.failure(IllegalStateException("当前处于本地离线模式"))
         }
+        val runId = synchronized(lock) {
+            activeSyncRunId += 1L
+            val id = activeSyncRunId
+            activeSyncRuns[id] = uid to sessionId
+            id
+        }
         _syncState.value = _syncState.value.copy(isSyncing = true, lastError = null)
         return try {
             val sent = synchronized(lock) { loadGroupPreferencesLocked(uid) }
             val result = syncEngine.syncPartition(uid, sessionId, sent)
-            val stillSamePartition = synchronized(lock) {
-                if (activeUid == uid && activeSessionId == sessionId) {
+            val (stillSamePartition, stillSyncing) = synchronized(lock) {
+                activeSyncRuns.remove(runId)
+                val same = activeUid == uid && activeSessionId == sessionId
+                if (same) {
                     result.sidebar?.let {
                         val latest = loadGroupPreferencesLocked(uid)
                         localStore.putListGroupPrefsJson(uid, latest.accept(it, sent).toJson())
                     }
                     _snapshot.value = buildSnapshot(uid)
-                    true
-                } else {
-                    false
                 }
+                val syncing = activeSyncRuns.values.any { it.first == uid && it.second == sessionId }
+                same to syncing
             }
             if (stillSamePartition) {
                 _syncState.value = SyncUiState(
-                    isSyncing = false,
+                    isSyncing = stillSyncing,
                     lastError = null,
                     notices = result.notices,
                 )
@@ -433,68 +469,81 @@ class TodoRepository(
         } catch (e: SyncRunFailure) {
             val underlying = e.cause
             when (underlying) {
-                is SessionSwitchedException -> Result.failure(underlying)
+                is CancellationException -> {
+                    handleSyncCancellation(runId, uid, sessionId, notices = e.notices)
+                    throw underlying
+                }
+                is SessionSwitchedException -> {
+                    synchronized(lock) { activeSyncRuns.remove(runId) }
+                    Result.failure(underlying)
+                }
                 is ReauthRequiredException -> {
                     onReauthRequired(underlying.message, uid, sessionId)
-                    updateSyncFailureIfActive(uid, sessionId, underlying.message, notices = e.notices)
+                    updateSyncFailureIfActive(runId, uid, sessionId, underlying.message, notices = e.notices)
                     Result.failure(underlying)
                 }
                 is SubjectMismatchException -> {
                     onReauthRequired(underlying.message, uid, sessionId)
-                    updateSyncFailureIfActive(uid, sessionId, underlying.message, notices = e.notices)
+                    updateSyncFailureIfActive(runId, uid, sessionId, underlying.message, notices = e.notices)
                     Result.failure(underlying)
                 }
                 is TodoApiException -> {
                     if (underlying.status == 401) {
                         onReauthRequired(underlying.message, uid, sessionId)
                     }
-                    updateSyncFailureIfActive(uid, sessionId, underlying.message, notices = e.notices)
+                    updateSyncFailureIfActive(runId, uid, sessionId, underlying.message, notices = e.notices)
                     Result.failure(underlying)
                 }
                 else -> {
-                    updateSyncFailureIfActive(uid, sessionId, underlying.message ?: "同步失败，请稍后重试", notices = e.notices)
+                    updateSyncFailureIfActive(runId, uid, sessionId, underlying.message ?: "同步失败，请稍后重试", notices = e.notices)
                     Result.failure(underlying)
                 }
             }
         } catch (e: SessionSwitchedException) {
+            synchronized(lock) { activeSyncRuns.remove(runId) }
             Result.failure(e)
         } catch (e: ReauthRequiredException) {
             onReauthRequired(e.message, uid, sessionId)
-            updateSyncFailureIfActive(uid, sessionId, e.message)
+            updateSyncFailureIfActive(runId, uid, sessionId, e.message)
             Result.failure(e)
         } catch (e: SubjectMismatchException) {
             onReauthRequired(e.message, uid, sessionId)
-            updateSyncFailureIfActive(uid, sessionId, e.message)
+            updateSyncFailureIfActive(runId, uid, sessionId, e.message)
             Result.failure(e)
         } catch (e: TodoApiException) {
             if (e.status == 401) {
                 onReauthRequired(e.message, uid, sessionId)
             }
-            updateSyncFailureIfActive(uid, sessionId, e.message)
+            updateSyncFailureIfActive(runId, uid, sessionId, e.message)
             Result.failure(e)
+        } catch (e: CancellationException) {
+            handleSyncCancellation(runId, uid, sessionId)
+            throw e
         } catch (e: Exception) {
-            updateSyncFailureIfActive(uid, sessionId, e.message ?: "同步失败，请稍后重试")
+            updateSyncFailureIfActive(runId, uid, sessionId, e.message ?: "同步失败，请稍后重试")
             Result.failure(e)
         }
     }
 
     private fun updateSyncFailureIfActive(
+        runId: Long,
         uid: String,
         sessionId: String?,
         errorMessage: String?,
         notices: List<SyncNotice>? = null,
     ) {
-        val stillActive = synchronized(lock) {
-            if (activeUid == uid && activeSessionId == sessionId) {
+        val (stillActive, stillSyncing) = synchronized(lock) {
+            activeSyncRuns.remove(runId)
+            val same = activeUid == uid && activeSessionId == sessionId
+            if (same) {
                 _snapshot.value = buildSnapshot(uid)
-                true
-            } else {
-                false
             }
+            val syncing = activeSyncRuns.values.any { it.first == uid && it.second == sessionId }
+            same to syncing
         }
         if (stillActive) {
             _syncState.value = _syncState.value.copy(
-                isSyncing = false,
+                isSyncing = stillSyncing,
                 lastError = errorMessage,
                 notices = if (notices != null && notices.isNotEmpty()) notices else _syncState.value.notices,
             )

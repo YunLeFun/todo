@@ -32,6 +32,9 @@ public sealed class TodoAuthCoordinator : IDisposable
     {
         private long _generation;
         private readonly object _reasonLock = new();
+        private readonly object _opsLock = new();
+        private readonly HashSet<Task> _activeTokenTasks = [];
+        private bool _isShuttingDown;
         private (string Subject, AuthReauthReason Reason)? _lastReauthReason;
 
         public event EventHandler<(string Subject, AuthReauthReason Reason)>? ReauthReasonClassified;
@@ -50,6 +53,62 @@ public sealed class TodoAuthCoordinator : IDisposable
         }
 
         public long Generation => Interlocked.Read(ref _generation);
+
+        public bool HasInFlightTokenAcquisition
+        {
+            get
+            {
+                lock (_opsLock)
+                    return _activeTokenTasks.Count > 0;
+            }
+        }
+
+        public bool IsShuttingDown
+        {
+            get
+            {
+                lock (_opsLock)
+                    return _isShuttingDown;
+            }
+        }
+
+        public bool TryRegisterTokenAcquisition(Func<Task<string>> factory, out Task<string>? trackedTask)
+        {
+            lock (_opsLock)
+            {
+                if (_isShuttingDown)
+                {
+                    trackedTask = null;
+                    return false;
+                }
+
+                Task<string> task = factory();
+                _activeTokenTasks.Add(task);
+                _ = task.ContinueWith(
+                    completed =>
+                    {
+                        _ = completed.Exception;
+                        lock (_opsLock)
+                        {
+                            _activeTokenTasks.Remove(completed);
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                trackedTask = task;
+                return true;
+            }
+        }
+
+        public Task[] BeginShutdown()
+        {
+            lock (_opsLock)
+            {
+                _isShuttingDown = true;
+                return _activeTokenTasks.ToArray();
+            }
+        }
 
         public void SetReauthReason(string subject, AuthReauthReason reason)
         {
@@ -154,9 +213,14 @@ public sealed class TodoAuthCoordinator : IDisposable
     }
 
     private readonly HttpClient _httpClient;
+    private readonly bool _ownsHttpClient;
+    private readonly ResilientAuthSessionStorage? _resilientStorage;
+    private int _disposed;
 
     public TodoDeploymentConfig Deployment { get; }
     public YunleAuthClient AuthClient { get; }
+    public bool HasInFlightTokenAcquisition => _tracker.HasInFlightTokenAcquisition;
+    public bool HasPendingCredentialWrite => _resilientStorage?.HasPendingWrite == true;
     public event EventHandler<AuthSnapshot>? AccountSessionChanged;
 
     private void InvalidateAccountReads(object? sender, AuthSnapshot snapshot)
@@ -180,11 +244,16 @@ public sealed class TodoAuthCoordinator : IDisposable
         string? reauthReasonStorePath = null)
     {
         Deployment = deployment;
+        _ownsHttpClient = httpClient is null;
         _httpClient = httpClient ?? new HttpClient();
         _reauthReasonStorePath = reauthReasonStorePath;
+        if (storage is not null)
+        {
+            _resilientStorage = storage as ResilientAuthSessionStorage ?? new ResilientAuthSessionStorage(storage);
+        }
         AuthClient = new YunleAuthClient(
             deployment.ToYunleAuthConfig(),
-            storage,
+            _resilientStorage,
             _httpClient,
             subjectValidator: (accessToken, userInfoSubject, ct) =>
                 ProbeAuthoritativeSubjectAsync(_httpClient, deployment, accessToken, userInfoSubject, ct),
@@ -239,6 +308,7 @@ public sealed class TodoAuthCoordinator : IDisposable
         bool forceRefresh,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var tracker = SessionTrackers.GetValue(authClient, static c => new AuthSessionTracker(c));
         var genBefore = tracker.Generation;
         var snapBefore = authClient.CurrentSnapshot;
@@ -248,16 +318,16 @@ public sealed class TodoAuthCoordinator : IDisposable
             throw new SessionSwitchedException("当前会话账号已切换或未登录，已中止请求。");
         }
 
-        string accessToken;
-        try
+        // Detach underlying token refresh from caller cancellation so an aborted caller cannot drop a rotated refresh token.
+        if (!tracker.TryRegisterTokenAcquisition(
+            () => RunDetachedAcquisitionAsync(authClient, tracker, expectedSubject, forceRefresh),
+            out var trackedTask)
+            || trackedTask is null)
         {
-            accessToken = await authClient.GetValidAccessTokenAsync(forceRefresh, cancellationToken).ConfigureAwait(false);
+            throw new OperationCanceledException("认证服务正在关闭，已中止新的令牌获取。");
         }
-        catch (YunleAuthException ex) when (TodoAuthErrorMessages.IsTerminalRefreshFailure(ex))
-        {
-            tracker.SetReauthReason(expectedSubject, TodoAuthErrorMessages.ClassifyRefreshFailure(ex));
-            throw;
-        }
+
+        var accessToken = await trackedTask.WaitAsync(cancellationToken).ConfigureAwait(false);
 
         var genAfter = tracker.Generation;
         var snapAfter = authClient.CurrentSnapshot;
@@ -279,6 +349,33 @@ public sealed class TodoAuthCoordinator : IDisposable
         }
 
         return accessToken;
+    }
+
+    private static async Task<string> RunDetachedAcquisitionAsync(
+        YunleAuthClient authClient,
+        AuthSessionTracker tracker,
+        string expectedSubject,
+        bool forceRefresh)
+    {
+        try
+        {
+            return await authClient.GetValidAccessTokenAsync(forceRefresh, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (YunleAuthException ex) when (TodoAuthErrorMessages.IsTerminalRefreshFailure(ex))
+        {
+            // Transitioning to ReauthRequired increments tracker.Generation, so validate by subject/status instead.
+            var snap = authClient.CurrentSnapshot;
+            var stillSameOrEndedForSubject =
+                (snap.Status == AuthSessionStatus.ReauthRequired
+                    && (string.IsNullOrEmpty(snap.Subject) || string.Equals(snap.Subject, expectedSubject, StringComparison.Ordinal)))
+                || (snap.Status == AuthSessionStatus.Authenticated
+                    && string.Equals(snap.Subject, expectedSubject, StringComparison.Ordinal));
+            if (stillSameOrEndedForSubject)
+            {
+                tracker.SetReauthReason(expectedSubject, TodoAuthErrorMessages.ClassifyRefreshFailure(ex));
+            }
+            throw;
+        }
     }
 
     private static string? TryExtractJwtSubject(string token)
@@ -405,12 +502,106 @@ public sealed class TodoAuthCoordinator : IDisposable
         return headerSubject;
     }
 
+    public Task[] BeginShutdown() => _tracker.BeginShutdown();
+
+    public async Task<bool> DrainShutdownAsync(TimeSpan timeout)
+    {
+        var captured = _tracker.BeginShutdown();
+        var deadline = DateTimeOffset.UtcNow + (timeout < TimeSpan.Zero ? TimeSpan.Zero : timeout);
+        var drained = true;
+        if (captured.Length > 0)
+        {
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining < TimeSpan.Zero)
+                remaining = TimeSpan.Zero;
+            var allTasks = Task.WhenAll(captured);
+            var completed = await Task.WhenAny(allTasks, Task.Delay(remaining)).ConfigureAwait(false);
+            drained = ReferenceEquals(completed, allTasks);
+        }
+
+        if (_resilientStorage is { HasPendingWrite: true })
+        {
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+                return false;
+            using var cts = new CancellationTokenSource(remaining);
+            // Run off the caller thread and bound independently because synchronous DPAPI/file I/O may not observe cts.
+            var flushTask = Task.Run(() => _resilientStorage.TryFlushPendingWriteAsync(cts.Token));
+            var completed = await Task.WhenAny(flushTask, Task.Delay(remaining)).ConfigureAwait(false);
+            if (!ReferenceEquals(completed, flushTask))
+                return false;
+            var flushed = await flushTask.ConfigureAwait(false);
+            return drained && flushed;
+        }
+
+        return drained;
+    }
+
+    public async Task RetireAndDisposeAsync(TimeSpan? drainTimeout = null)
+    {
+        var captured = _tracker.BeginShutdown();
+        if (drainTimeout.HasValue)
+        {
+            await DrainShutdownAsync(drainTimeout.Value).ConfigureAwait(false);
+            _ = ScheduleDeferredDisposeAsync(captured);
+            return;
+        }
+
+        await ScheduleDeferredDisposeAsync(captured).ConfigureAwait(false);
+    }
+
+    private async Task ScheduleDeferredDisposeAsync(Task[] captured)
+    {
+        try
+        {
+            if (captured.Length > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(captured).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Faults are already observed; continue retirement.
+                }
+            }
+
+            if (_resilientStorage is { HasPendingWrite: true })
+            {
+                await _resilientStorage.TryFlushPendingWriteAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Best-effort flush before releasing locks.
+        }
+        finally
+        {
+            FinalizeDispose();
+        }
+    }
+
+    private void FinalizeDispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+        AuthClient.Dispose();
+        if (_ownsHttpClient)
+            _httpClient.Dispose();
+    }
+
     public void Dispose()
     {
         AuthClient.SnapshotChanged -= InvalidateAccountReads;
         _tracker.ReauthReasonClassified -= OnTrackerReauthReasonClassified;
         // Do not wipe persisted reauth-reason metadata during shutdown/restart disposal.
         AccountSessionChanged?.Invoke(this, AuthSnapshot.Guest);
-        AuthClient.Dispose();
+        var captured = _tracker.BeginShutdown();
+        if (captured.Length == 0 && !HasPendingCredentialWrite)
+        {
+            FinalizeDispose();
+            return;
+        }
+        _ = ScheduleDeferredDisposeAsync(captured);
     }
 }

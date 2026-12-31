@@ -13,6 +13,7 @@ import { createReminderScheduler, createTodoRealtimeClient, getNotificationPermi
 import { activateTagColors } from '../sync/tags'
 import { parseActionDeepLink, parseSharedTaskLink, stripActionDeepLinkQuery, stripTaskLinkQuery } from './action-deep-link'
 import AppSidebar from './AppSidebar.vue'
+import { createForegroundResumeController } from './foreground-resume'
 import MobileTabBar from './MobileTabBar.vue'
 import { GUEST_PARTITION, useTodoStore } from './store'
 import TaskListPane from './TaskListPane.vue'
@@ -449,8 +450,34 @@ onMounted(async () => {
     void trySilentLogin()
   }
 })
+const foregroundResume = createForegroundResumeController({
+  debounceMs: 350,
+  getVisibilityState: () => document.visibilityState,
+  isOnline: () => navigator.onLine !== false,
+  getAuthKey: () => `${isAuthenticated.value ? '1' : '0'}:${uid.value ?? ''}:${sessionId.value ?? ''}`,
+  refreshLocal: () => {
+    store.refreshTodayKey()
+    reminderScheduler.reconcile(store.tasks)
+  },
+  syncRealtimeState: () => syncRealtimeState(),
+  flushPendingOfflineEdits: () => {
+    if (isAuthenticated.value && store.pendingCount > 0)
+      void store.syncNow()
+  },
+  runNetworkResume: () => {
+    void store.syncNow()
+    void refreshProfile()
+    if (isAuthenticated.value) {
+      void sharedStore.refreshInventory()
+      if (sharedStore.activeSharedListId)
+        void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
+    }
+  },
+})
+
 onBeforeUnmount(() => {
   unmounted = true
+  foregroundResume.dispose()
   stopExternalGroupSync?.()
   stopExternalGroupSync = null
   realtimeClient.stop()
@@ -479,6 +506,7 @@ watch(() => store.guestMigratableCount, (count) => {
 
 watch([isAuthenticated, uid, sessionId], ([authed, nextUid, nextSessionId], [prevAuthed, prevUid, prevSessionId]) => {
   if (!authed || nextUid !== prevUid || nextSessionId !== prevSessionId || authed !== prevAuthed) {
+    foregroundResume.handleSessionChanged()
     createSharedRequest.value = null
     quickCopyBannerListId.value = null
   }
@@ -548,18 +576,11 @@ watch(navigableTasks, (list) => {
 })
 
 useEventListener(window, 'online', () => {
-  syncRealtimeState()
-  void store.syncNow()
-  void refreshProfile()
-  if (isAuthenticated.value) {
-    void sharedStore.refreshInventory()
-    if (sharedStore.activeSharedListId)
-      void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
-  }
+  foregroundResume.handleOnline()
 })
 
 useEventListener(window, 'offline', () => {
-  syncRealtimeState()
+  foregroundResume.handleOffline()
 })
 
 useIntervalFn(() => {
@@ -567,30 +588,19 @@ useIntervalFn(() => {
 }, 60_000)
 
 useIntervalFn(() => {
-  if (!isAuthenticated.value || document.visibilityState !== 'visible' || navigator.onLine === false)
+  if (!isAuthenticated.value || document.visibilityState !== 'visible' || navigator.onLine === false || foregroundResume.shouldSuppressAutoPoll())
     return
   void sharedStore.refreshInventory()
 }, 30_000)
 
 useIntervalFn(() => {
-  if (!isAuthenticated.value || !sharedStore.activeSharedListId || document.visibilityState !== 'visible' || navigator.onLine === false)
+  if (!isAuthenticated.value || !sharedStore.activeSharedListId || document.visibilityState !== 'visible' || navigator.onLine === false || foregroundResume.shouldSuppressAutoPoll())
     return
   void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
 }, 10_000)
 
 useEventListener(document, 'visibilitychange', () => {
-  syncRealtimeState()
-  if (document.visibilityState === 'visible') {
-    store.refreshTodayKey()
-    reminderScheduler.reconcile(store.tasks)
-    void store.syncNow()
-    void refreshProfile()
-    if (isAuthenticated.value) {
-      void sharedStore.refreshInventory()
-      if (sharedStore.activeSharedListId)
-        void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
-    }
-  }
+  foregroundResume.handleVisibilityChange()
 })
 
 async function moveKeyboardCursor(step: 1 | -1) {

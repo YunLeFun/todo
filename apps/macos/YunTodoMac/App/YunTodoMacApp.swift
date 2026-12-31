@@ -1,6 +1,111 @@
 import AppKit
 import SwiftUI
 
+import AppKit
+import OSLog
+import SwiftUI
+
+private let macTerminationLogger = Logger(subsystem: "fun.yunle.todo", category: "auth-shutdown")
+
+@MainActor
+final class MacTerminationCoordinator {
+    private let timeout: Duration
+    private let prepare: @MainActor () -> Void
+    private let beginTermination: @Sendable () -> TerminationRefreshCapture
+    private let drain: @Sendable (TerminationRefreshCapture, Duration) async -> AuthShutdownDrainOutcome
+    private var terminationInProgress = false
+    private var hasReplied = false
+
+    init(
+        timeout: Duration = .seconds(4),
+        prepare: @escaping @MainActor () -> Void,
+        beginTermination: @escaping @Sendable () -> TerminationRefreshCapture,
+        drain: @escaping @Sendable (TerminationRefreshCapture, Duration) async -> AuthShutdownDrainOutcome
+    ) {
+        self.timeout = timeout
+        self.prepare = prepare
+        self.beginTermination = beginTermination
+        self.drain = drain
+    }
+
+    func handleTerminate(reply: @escaping @MainActor (Bool) -> Void) -> NSApplication.TerminateReply {
+        if terminationInProgress {
+            return .terminateLater
+        }
+        prepare()
+        let capture = beginTermination()
+        guard capture.hasWork else {
+            return .terminateNow
+        }
+        terminationInProgress = true
+        let startedAt = ContinuousClock.now
+        let drainFn = drain
+        let deadline = timeout
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let outcome = await drainFn(capture, deadline)
+            let elapsed = ContinuousClock.now - startedAt
+            let elapsedMs = Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    macTerminationLogger.info("Auth refresh shutdown drain finished: outcome=\(String(describing: outcome), privacy: .public) elapsedMs=\(elapsedMs)")
+                    guard let self else {
+                        reply(true)
+                        return
+                    }
+                    guard !self.hasReplied else { return }
+                    self.hasReplied = true
+                    reply(true)
+                }
+            }
+        }
+        return .terminateLater
+    }
+}
+
+@MainActor
+final class YunTodoMacAppDelegate: NSObject, NSApplicationDelegate {
+    private var _container: TodoAppContainer?
+
+    var container: TodoAppContainer {
+        if let _container {
+            return _container
+        }
+        let created = TodoAppContainer()
+        _container = created
+        return created
+    }
+
+    private lazy var terminationCoordinator: MacTerminationCoordinator = {
+        let appContainer = container
+        let authManager = appContainer.authManager
+        return MacTerminationCoordinator(
+            prepare: {
+                appContainer.prepareForTermination()
+            },
+            beginTermination: {
+                authManager.beginTermination()
+            },
+            drain: { capture, timeout in
+                await authManager.drainAfterTerminationCapture(capture, timeout: timeout)
+            }
+        )
+    }()
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        container.onBecomeActive()
+    }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        container.onWillResignActive()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        terminationCoordinator.handleTerminate { shouldTerminate in
+            sender.reply(toApplicationShouldTerminate: shouldTerminate)
+        }
+    }
+}
+
 extension FocusedValues {
     @Entry var macFocusSearch: (() -> Void)?
     @Entry var macFocusQuickAdd: (() -> Void)?
@@ -13,11 +118,12 @@ extension FocusedValues {
 
 @main
 struct YunTodoMacApp: App {
-    @State private var container = TodoAppContainer()
+    @NSApplicationDelegateAdaptor(YunTodoMacAppDelegate.self) private var appDelegate
     @State private var settingsNavigation = MacSettingsNavigation()
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
+        let container = appDelegate.container
         Window("云待办", id: "main") {
             MacTodoRootView(container: container)
                 .environment(settingsNavigation)
@@ -26,9 +132,6 @@ struct YunTodoMacApp: App {
                 .handlesExternalEvents(preferring: Set(["*"]), allowing: Set(["*"]))
                 .onOpenURL { url in
                     container.handleIncomingURL(url)
-                }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    container.onBecomeActive()
                 }
                 .task {
                     TodoFeedbackEngine.shared.prepare()
@@ -93,7 +196,7 @@ struct YunTodoMacApp: App {
         }
 
         Settings {
-            MacAccountSettingsView(container: container, navigation: settingsNavigation)
+            MacAccountSettingsView(container: appDelegate.container, navigation: settingsNavigation)
         }
         .windowResizability(.contentSize)
     }

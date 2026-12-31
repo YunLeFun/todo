@@ -1,5 +1,49 @@
 import Foundation
 
+nonisolated enum AuthShutdownDrainOutcome: Equatable, Sendable {
+    case idle
+    case persisted
+    case pendingWriteRemains
+    case timedOut
+}
+
+nonisolated struct TerminationRefreshCapture: Sendable {
+    let hasWork: Bool
+    fileprivate let inFlightTask: Task<(token: String, profileScopeGranted: Bool?), Error>?
+    fileprivate let hadPendingDurableSession: Bool
+
+    fileprivate init(
+        inFlightTask: Task<(token: String, profileScopeGranted: Bool?), Error>?,
+        hadPendingDurableSession: Bool
+    ) {
+        self.inFlightTask = inFlightTask
+        self.hadPendingDurableSession = hadPendingDurableSession
+        self.hasWork = (inFlightTask != nil) || hadPendingDurableSession
+    }
+}
+
+typealias BackgroundExecutionProtector = @Sendable (_ name: String) -> (@Sendable () -> Void)
+
+nonisolated private final class OnceContinuationResolver<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Never>?
+
+    init(_ continuation: CheckedContinuation<Value, Never>) {
+        self.continuation = continuation
+    }
+
+    func resolve(_ value: Value) {
+        let pending: CheckedContinuation<Value, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            let cont = continuation
+            continuation = nil
+            return cont
+        }()
+        pending?.resume(returning: value)
+    }
+}
+
 nonisolated final class TodoAuthManager: @unchecked Sendable {
     private struct MemoryAccessToken: Sendable {
         let uid: String
@@ -15,12 +59,17 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
     private let storage: AuthSessionStorage
     private let oauthClient: OAuthClient
     private let nowMs: @Sendable () -> Int64
+    private let backgroundExecutionProtector: BackgroundExecutionProtector?
+    private let sleep: @Sendable (Duration) async throws -> Void
     private let deploymentId: String
     private let lock = NSLock()
+    // Dedicated fast lock solely for shutdown admission and in-flight refresh tracking; never held across Keychain I/O.
+    private let admissionLock = NSLock()
 
     private var callbackGeneration: Int64 = 0
     private var activeCallbackGeneration: Int64?
     private var sessionGeneration: Int64 = 0
+    private var isTerminating = false
     private var activeSessionCache: PersistedAuthSession?
     private var pendingDurableSession: PersistedAuthSession?
     private var memoryAccessToken: MemoryAccessToken?
@@ -34,18 +83,30 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         withLock { _snapshot }
     }
 
+    var hasInFlightRefresh: Bool {
+        withAdmissionLock { inFlightRefresh != nil }
+    }
+
+    var hasPendingDurableSession: Bool {
+        withLock { pendingDurableSession != nil }
+    }
+
     init(
         storage: AuthSessionStorage,
         oauthClient: OAuthClient = OAuthClient(),
         nowMs: @escaping @Sendable () -> Int64 = { TodoDateUtils.currentEpochMillis() },
         deploymentId: String = TodoConfig.deploymentId,
-        language: AuthErrorLanguage? = nil
+        language: AuthErrorLanguage? = nil,
+        backgroundExecutionProtector: BackgroundExecutionProtector? = nil,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.storage = storage
         self.oauthClient = oauthClient
         self.nowMs = nowMs
         self.deploymentId = deploymentId
         self.language = language
+        self.backgroundExecutionProtector = backgroundExecutionProtector
+        self.sleep = sleep
         do {
             let initialSession = try Self.readMatchingSession(storage: storage, deploymentId: deploymentId)
             self.activeSessionCache = initialSession
@@ -65,6 +126,12 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
+        return try body()
+    }
+
+    private func withAdmissionLock<T>(_ body: () throws -> T) rethrows -> T {
+        admissionLock.lock()
+        defer { admissionLock.unlock() }
         return try body()
     }
 
@@ -299,7 +366,9 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                     activeCallbackGeneration = nil
                     sessionGeneration += 1
                     let newGeneration = sessionGeneration
-                    inFlightRefresh = nil
+                    withAdmissionLock {
+                        inFlightRefresh = nil
+                    }
                     inFlightProfileRefresh = nil
                     memoryAccessToken = MemoryAccessToken(
                         uid: uid,
@@ -452,20 +521,25 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
             let uid = session.uid
             let sessionId = session.sessionId
             let generation = sessionGeneration
-            if let existing = inFlightRefresh, existing.generation == generation {
-                return .refresh(task: existing.task, uid: uid, sessionId: sessionId, generation: generation)
-            }
             let refreshToken = session.refreshToken
-            let task = Task<(token: String, profileScopeGranted: Bool?), Error> { [self] in
-                try await performRefresh(
-                    uid: uid,
-                    sessionId: sessionId,
-                    refreshToken: refreshToken,
-                    generation: generation
-                )
+            return try withAdmissionLock {
+                if isTerminating {
+                    throw CancellationError()
+                }
+                if let existing = inFlightRefresh, existing.generation == generation {
+                    return .refresh(task: existing.task, uid: uid, sessionId: sessionId, generation: generation)
+                }
+                let task = Task<(token: String, profileScopeGranted: Bool?), Error> { [self] in
+                    try await performRefresh(
+                        uid: uid,
+                        sessionId: sessionId,
+                        refreshToken: refreshToken,
+                        generation: generation
+                    )
+                }
+                inFlightRefresh = (generation: generation, task: task)
+                return .refresh(task: task, uid: uid, sessionId: sessionId, generation: generation)
             }
-            inFlightRefresh = (generation: generation, task: task)
-            return .refresh(task: task, uid: uid, sessionId: sessionId, generation: generation)
         }
 
         switch lookup {
@@ -522,12 +596,14 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         refreshToken: String,
         generation: Int64
     ) async throws -> (token: String, profileScopeGranted: Bool?) {
+        let endBackgroundProtection = backgroundExecutionProtector?("FinishAuthRefresh")
         defer {
-            withLock {
+            withAdmissionLock {
                 if inFlightRefresh?.generation == generation {
                     inFlightRefresh = nil
                 }
             }
+            endBackgroundProtection?()
         }
 
         do {
@@ -827,6 +903,83 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         }
     }
 
+    /// Atomically closes admission to new refreshes and captures outstanding work
+    /// without blocking on Keychain I/O.
+    func beginTermination() -> TerminationRefreshCapture {
+        captureWorkNonblocking(closeAdmission: true)
+    }
+
+    /// Captures any active refresh or contended/pending credential write without
+    /// closing admission or blocking the caller on Keychain I/O.
+    func captureInFlightWorkNonblocking() -> TerminationRefreshCapture {
+        captureWorkNonblocking(closeAdmission: false)
+    }
+
+    private func captureWorkNonblocking(closeAdmission: Bool) -> TerminationRefreshCapture {
+        let task: Task<(token: String, profileScopeGranted: Bool?), Error>? = withAdmissionLock {
+            if closeAdmission {
+                isTerminating = true
+            }
+            return inFlightRefresh?.task
+        }
+        // Avoid blocking the main thread if performRefresh currently holds `lock` during a slow Keychain write.
+        let hadPending: Bool
+        if lock.try() {
+            hadPending = pendingDurableSession != nil
+            lock.unlock()
+        } else {
+            hadPending = true
+        }
+        return TerminationRefreshCapture(
+            inFlightTask: task,
+            hadPendingDurableSession: hadPending
+        )
+    }
+
+    func flushPendingDurableSessionIfNeeded() {
+        withLock {
+            flushPendingDurableSessionLocked()
+        }
+    }
+
+    func drainAfterTerminationCapture(
+        _ capture: TerminationRefreshCapture,
+        timeout: Duration = .seconds(4)
+    ) async -> AuthShutdownDrainOutcome {
+        guard capture.hasWork else {
+            return .idle
+        }
+        let sleepFn = sleep
+        return await withCheckedContinuation { continuation in
+            let resolver = OnceContinuationResolver(continuation)
+            let deadlineTask = Task.detached(priority: .userInitiated) {
+                do {
+                    try await sleepFn(timeout)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                resolver.resolve(.timedOut)
+            }
+            Task.detached(priority: .userInitiated) { [self] in
+                if let inFlightTask = capture.inFlightTask {
+                    _ = try? await inFlightTask.value
+                }
+                self.flushPendingDurableSessionIfNeeded()
+                let stillPending = self.hasPendingDurableSession
+                deadlineTask.cancel()
+                resolver.resolve(stillPending ? .pendingWriteRemains : .persisted)
+            }
+        }
+    }
+
+    /// Waits boundedly for any currently active refresh / pending credential write
+    /// without starting a new refresh or closing termination admission.
+    func waitForInFlightRefreshToPersist(timeout: Duration = .seconds(4)) async -> AuthShutdownDrainOutcome {
+        let capture = captureInFlightWorkNonblocking()
+        return await drainAfterTerminationCapture(capture, timeout: timeout)
+    }
+
     func reloadSessionFromStorage() {
         withLock {
             flushPendingDurableSessionLocked()
@@ -871,7 +1024,9 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 activeCallbackGeneration = nil
                 sessionGeneration += 1
                 memoryAccessToken = nil
-                inFlightRefresh = nil
+                withAdmissionLock {
+                    inFlightRefresh = nil
+                }
                 inFlightProfileRefresh = nil
                 storage.clearPendingFlow()
                 updateSnapshotLocked(AuthSnapshot(status: .guest, uid: nil, sessionId: nil))

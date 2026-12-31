@@ -663,3 +663,43 @@ private actor RouteResetRecorder {
     func increment() { count += 1 }
     func value() -> Int { count }
 }
+
+extension TodoAppContainerTests {
+    @MainActor
+    func testIOSBackgroundExecutionProtectorIsIdempotentAndIsolated() {
+        var nextRaw = 10
+        var expirations: [Int: @Sendable () -> Void] = [:]
+        var endedIds: [Int] = []
+
+        let protector = IOSBackgroundExecutionProtector(
+            beginTask: { _, expiration in
+                let raw = nextRaw
+                nextRaw += 1
+                if raw == 10 {
+                    return .invalid
+                }
+                expirations[raw] = expiration
+                return UIBackgroundTaskIdentifier(rawValue: raw)
+            },
+            endTask: { identifier in
+                endedIds.append(identifier.rawValue)
+            }
+        ).makeProtector()
+
+        // .invalid task never calls endTask.
+        let endInvalid = protector("invalid")
+        endInvalid()
+        XCTAssertTrue(endedIds.isEmpty)
+
+        // Two overlapping assertions are isolated: expiring #11 never ends #12.
+        let endFirst = protector("first")
+        let endSecond = protector("second")
+        expirations[11]?()
+        endFirst() // Duplicate end after expiration is ignored.
+        XCTAssertEqual(endedIds, [11])
+
+        endSecond()
+        expirations[12]?() // Expiration after completion is ignored.
+        XCTAssertEqual(endedIds, [11, 12])
+    }
+}

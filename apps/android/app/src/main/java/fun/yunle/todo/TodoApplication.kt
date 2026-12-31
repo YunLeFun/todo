@@ -49,11 +49,13 @@ class TodoApplication : Application() {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var debouncedSyncJob: Job? = null
+    private var foregroundResumeSyncJob: Job? = null
 
     val authManager: TodoAuthManager by lazy {
         TodoAuthManager(
             storage = KeystoreAuthSessionStorage(this),
             oauthClient = OAuthClient(),
+            refreshScope = appScope,
         )
     }
 
@@ -174,9 +176,27 @@ class TodoApplication : Application() {
             attachmentManager = attachmentManager,
             onCancelPendingSync = {
                 debouncedSyncJob?.cancel()
+                foregroundResumeSyncJob?.cancel()
                 TodoSyncScheduler.cancel(this)
             },
         )
+    }
+
+    fun scheduleForegroundResumeSync(debounceMs: Long = 350L) {
+        if (authManager.snapshot.value.status != AuthStatus.AUTHENTICATED) return
+        foregroundResumeSyncJob?.cancel()
+        foregroundResumeSyncJob = appScope.launch {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
+            if (authManager.snapshot.value.status != AuthStatus.AUTHENTICATED) return@launch
+            syncOrSchedule()
+        }
+    }
+
+    fun cancelForegroundResumeSync() {
+        foregroundResumeSyncJob?.cancel()
+        foregroundResumeSyncJob = null
     }
 
     fun triggerBackgroundSync(debounceMs: Long = 0L, sidebarOnly: Boolean = false) {

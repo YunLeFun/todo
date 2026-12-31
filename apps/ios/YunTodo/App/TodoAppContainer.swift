@@ -103,6 +103,10 @@ final class TodoAppContainer {
     private let enableBackgroundSync: Bool
     #endif
     private let isXCTest: Bool
+    private let autoSyncEnabled: Bool
+    private let foregroundActivationDebounce: Duration
+    private let foregroundActivationSleep: @Sendable (Duration) async throws -> Void
+    private let backgroundExecutionProtector: BackgroundExecutionProtector?
     private let macBadgeSnapshotURL: URL?
     @ObservationIgnored private var launchSnapshot: (revision: SqliteTodoLocalStore.Revision, auth: AuthSnapshot, day: String)?
     private let sharedHintStore: any YunleSharedAccountHintStorage
@@ -158,6 +162,11 @@ final class TodoAppContainer {
     private var syncTask: Task<Void, Never>?
     private var activeSyncTaskId: UUID?
     private var syncTaskIsDebounced: Bool = false
+    private var foregroundActivationTask: Task<Void, Never>?
+    private var hasConsumedInitialActivation = false
+    private var startupSyncScheduledAt: Date?
+    private var isTerminating = false
+    var hasPendingForegroundActivation: Bool { foregroundActivationTask != nil }
     private var lastAutoSyncFinishedAt: Date?
     private let nowProvider: () -> Date
     private var authObserverId: UUID?
@@ -177,6 +186,10 @@ final class TodoAppContainer {
         backgroundSyncScheduler: BackgroundSyncScheduling? = nil,
         onNetworkRouteChanged: (@Sendable () async -> Void)? = nil,
         isXCTest: Bool = TodoConfig.isRunningUnderXCTest,
+        enableAutomaticNetworkSync: Bool? = nil,
+        foregroundActivationDebounce: Duration = .milliseconds(400),
+        foregroundActivationSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        backgroundExecutionProtector: BackgroundExecutionProtector? = nil,
         macBadgeSnapshotURL: URL? = nil,
         nowProvider: @escaping () -> Date = Date.init
     ) {
@@ -191,6 +204,10 @@ final class TodoAppContainer {
         self.enableBackgroundSync = (backgroundSyncScheduler != nil) || !isXCTest
         #endif
         self.isXCTest = isXCTest
+        self.autoSyncEnabled = enableAutomaticNetworkSync ?? !isXCTest
+        self.foregroundActivationDebounce = foregroundActivationDebounce
+        self.foregroundActivationSleep = foregroundActivationSleep
+        self.backgroundExecutionProtector = backgroundExecutionProtector
         self.macBadgeSnapshotURL = macBadgeSnapshotURL
         if let onNetworkRouteChanged {
             self.onNetworkRouteChanged = onNetworkRouteChanged
@@ -201,7 +218,11 @@ final class TodoAppContainer {
                 await SharedHttpSession.resetConnections()
             }
         }
-        let authManager = TodoAuthManager(storage: resolvedAuthStorage, oauthClient: oauthClient)
+        let authManager = TodoAuthManager(
+            storage: resolvedAuthStorage,
+            oauthClient: oauthClient,
+            backgroundExecutionProtector: backgroundExecutionProtector
+        )
         self.authManager = authManager
         let initialAuth = authManager.snapshot
         self.authSnapshot = initialAuth
@@ -464,9 +485,9 @@ final class TodoAppContainer {
                     displayName: snapshot.displayName,
                     avatarUrl: snapshot.avatarUrl
                 )
-                if !isXCTest {
+                if autoSyncEnabled && !isTerminating {
                     Task { [weak self] in
-                        guard let self else { return }
+                        guard let self, !self.isTerminating else { return }
                         await self.sharedListsStore.syncProfileIfNeeded(
                             displayName: snapshot.displayName,
                             avatarUrl: snapshot.avatarUrl
@@ -509,17 +530,20 @@ final class TodoAppContainer {
                 )
                 attachmentManager.setSession(uid: uid, sessionId: snapshot.sessionId)
                 microsoftSyncStore.setSession(uid: uid, sessionId: snapshot.sessionId)
-                if !isXCTest {
+                if autoSyncEnabled && !isTerminating {
+                    startupSyncScheduledAt = nowProvider()
                     Task { [weak self] in
-                        guard let self else { return }
+                        guard let self, !self.isTerminating else { return }
                         await self.sharedListsStore.syncProfileIfNeeded(
                             displayName: snapshot.displayName,
                             avatarUrl: snapshot.avatarUrl
                         )
+                        guard !self.isTerminating else { return }
                         _ = await self.sharedListsStore.refreshInventory()
                     }
                     scheduleSync(debounced: false)
-                    Task { [weak authManager] in
+                    Task { [weak self, weak authManager] in
+                        guard let self, !self.isTerminating else { return }
                         await authManager?.refreshProfileIfNeeded()
                     }
                 }
@@ -570,17 +594,92 @@ final class TodoAppContainer {
         }
         guard storageUnavailableError == nil else { return }
         refreshOnActivation()
-        if !isXCTest && authSnapshot.status == .authenticated {
-            if shouldScheduleForegroundSync() {
-                scheduleSync(debounced: false)
+        let isFirstActivation = !hasConsumedInitialActivation
+        hasConsumedInitialActivation = true
+        guard autoSyncEnabled, !isTerminating, authSnapshot.status == .authenticated else {
+            return
+        }
+        if isFirstActivation && lastAppliedAuthKey?.status == .authenticated {
+            let now = nowProvider()
+            let startupIsRecent = startupSyncScheduledAt.map {
+                let elapsed = now.timeIntervalSince($0)
+                return elapsed >= 0 && elapsed < Self.foregroundSyncCooldownSeconds
+            } ?? false
+            let syncIsActive = repository.syncState.isSyncing || activeSyncTaskId != nil
+            let recentlySynced = lastAutoSyncFinishedAt.map {
+                let elapsed = now.timeIntervalSince($0)
+                return elapsed >= 0 && elapsed < Self.foregroundSyncCooldownSeconds
+            } ?? false
+            let needsRetry = repository.syncState.lastError != nil
+                || repository.snapshot.pendingMutationCount > 0
+                || repository.snapshot.groupPreferences.sidebarToken != nil
+            if !needsRetry && (syncIsActive || recentlySynced || startupIsRecent) {
+                return
+            }
+        }
+        let capturedUid = authSnapshot.uid
+        let capturedSessionId = authSnapshot.sessionId
+        let debounce = foregroundActivationDebounce
+        let sleepFn = foregroundActivationSleep
+        foregroundActivationTask?.cancel()
+        foregroundActivationTask = Task { @MainActor [weak self] in
+            if debounce > .zero {
+                do {
+                    try await sleepFn(debounce)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  !self.isTerminating,
+                  self.authSnapshot.status == .authenticated,
+                  self.authSnapshot.uid == capturedUid,
+                  self.authSnapshot.sessionId == capturedSessionId
+            else {
+                return
+            }
+            self.foregroundActivationTask = nil
+            if self.shouldScheduleForegroundSync() {
+                self.scheduleSync(debounced: false)
             }
             Task { [weak self] in
-                await self?.sharedListsStore.refreshInventory()
+                guard let self, !self.isTerminating else { return }
+                await self.sharedListsStore.refreshInventory()
             }
-            Task { [weak authManager] in
+            Task { [weak self, weak authManager = self.authManager] in
+                guard let self, !self.isTerminating else { return }
                 await authManager?.refreshProfileIfNeeded()
             }
         }
+    }
+
+    func onWillResignActive() {
+        foregroundActivationTask?.cancel()
+        foregroundActivationTask = nil
+    }
+
+    func prepareForTermination() {
+        isTerminating = true
+        foregroundActivationTask?.cancel()
+        foregroundActivationTask = nil
+        cancelScheduledSync()
+    }
+
+    func onEnterBackground() {
+        onWillResignActive()
+        scheduleBackgroundSync()
+        #if os(iOS)
+        guard !isXCTest else { return }
+        let capture = authManager.captureInFlightWorkNonblocking()
+        guard capture.hasWork else { return }
+        let endProtection = backgroundExecutionProtector?("FinishAuthRefreshOnBackground")
+        let manager = authManager
+        Task.detached(priority: .userInitiated) {
+            _ = await manager.drainAfterTerminationCapture(capture, timeout: .seconds(10))
+            endProtection?()
+        }
+        #endif
     }
 
     func reconcileLocalReminders() {
@@ -628,7 +727,7 @@ final class TodoAppContainer {
         #if os(macOS)
         publishMacBadgeSnapshot()
         #endif
-        if authSnapshot.status == .authenticated {
+        if authSnapshot.status == .authenticated && !isTerminating {
             scheduleSync(debounced: true)
         }
     }
@@ -694,7 +793,7 @@ final class TodoAppContainer {
     }
 
     func scheduleSync(debounced: Bool) {
-        guard !isXCTest, storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
+        guard autoSyncEnabled, !isTerminating, storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
         cancelScheduledSync()
         let taskId = UUID()
         activeSyncTaskId = taskId
@@ -1330,7 +1429,7 @@ final class TodoAppContainer {
         #if os(macOS)
         publishMacBadgeSnapshot()
         #endif
-        if authSnapshot.status == .authenticated {
+        if authSnapshot.status == .authenticated && !isTerminating {
             scheduleSync(debounced: true)
         }
         if !isTruthy(query?["silent"]), isTruthy(query?["open"]) {
@@ -1369,6 +1468,7 @@ final class TodoAppContainer {
         let routeChanged = (previous != signature)
         lastNetworkPath = signature
         guard recoveredFromOffline || routeChanged else { return }
+        guard !isTerminating else { return }
 
         let resetHook = onNetworkRouteChanged
         Task {
@@ -1376,6 +1476,7 @@ final class TodoAppContainer {
         }
 
         if storageUnavailableError == nil,
+           !isTerminating,
            authSnapshot.status == .authenticated,
            recoveredFromOffline || repository.snapshot.pendingMutationCount > 0 || repository.snapshot.groupPreferences.sidebarToken != nil || repository.syncState.lastError != nil
         {

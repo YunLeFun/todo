@@ -1070,6 +1070,166 @@ class TodoAuthManagerTest {
         assertNull(KeystoreAuthSessionStorage.readReauthReasonMeta(context, ns, "uid-meta", "sess-meta-1"))
     }
 
+    @Test
+    fun cancellingInitiatingOrAllWaitersStillCompletesAndPersistsRotatedRefreshToken() = runTest {
+        var now = 1_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        storage.writeSession(
+            PersistedAuthSession(uid = "uid-det", sessionId = "sess-det", refreshToken = "rt-old", updatedAt = now),
+        )
+        val refreshStarted = CompletableDeferred<Unit>()
+        val releaseRefresh = CompletableDeferred<Unit>()
+        val oauthClient = OAuthClient(
+            connectionFactory = { url ->
+                FakeHttpConnection(url) {
+                    refreshStarted.complete(Unit)
+                    kotlinx.coroutines.runBlocking { releaseRefresh.await() }
+                    FakeResponse(200, """{"access_token":"acc-new","refresh_token":"rt-rotated","token_type":"Bearer","expires_in":300}""")
+                }
+            },
+        )
+        val appScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+        val manager = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now }, refreshScope = appScope)
+
+        val waiter1 = launch {
+            manager.getAccessToken(forceRefresh = true, expectedUid = "uid-det", expectedSessionId = "sess-det")
+        }
+        refreshStarted.await()
+        val waiter2 = launch {
+            manager.getAccessToken(forceRefresh = true, expectedUid = "uid-det", expectedSessionId = "sess-det")
+        }
+        // Cancel ALL waiters while refresh is in flight.
+        waiter1.cancel()
+        waiter2.cancel()
+        waiter1.join()
+        waiter2.join()
+
+        releaseRefresh.complete(Unit)
+        // Wait for detached refresh to finish persisting.
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (storage.readSession()?.refreshToken != "rt-rotated" && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertEquals("rt-rotated", storage.readSession()?.refreshToken)
+        // Fresh manager reading same storage sees authenticated rotated credential.
+        val restarted = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now })
+        assertEquals(AuthStatus.AUTHENTICATED, restarted.snapshot.value.status)
+    }
+
+    @Test
+    fun mixedReauthWaitersAndConcurrentMarkReauthPreserveRotatedTokenAndDecision() = runTest {
+        var now = 1_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        storage.writeSession(
+            PersistedAuthSession(uid = "uid-mix", sessionId = "sess-mix", refreshToken = "rt-1", updatedAt = now),
+        )
+        val started1 = CompletableDeferred<Unit>()
+        val release1 = CompletableDeferred<Unit>()
+        val oauthClient401 = OAuthClient(
+            connectionFactory = { url ->
+                FakeHttpConnection(url) {
+                    started1.complete(Unit)
+                    kotlinx.coroutines.runBlocking { release1.await() }
+                    FakeResponse(401, """{"error":"invalid_grant","error_description":"revoked"}""")
+                }
+            },
+        )
+        val appScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+        val manager401 = TodoAuthManager(storage = storage, oauthClient = oauthClient401, nowMs = { now }, refreshScope = appScope)
+
+        val optionalWaiter = launch {
+            runCatching { manager401.getAccessToken(forceRefresh = true, allowReauthOnFailure = false) }
+        }
+        started1.await()
+        var syncThrewReauth = false
+        val syncWaiter = launch {
+            try {
+                manager401.getAccessToken(forceRefresh = true, allowReauthOnFailure = true)
+            } catch (_: ReauthRequiredException) {
+                syncThrewReauth = true
+            }
+        }
+        kotlinx.coroutines.delay(30)
+        release1.complete(Unit)
+        optionalWaiter.join()
+        syncWaiter.join()
+        assertTrue(syncThrewReauth)
+        assertEquals(AuthStatus.REAUTH_REQUIRED, manager401.snapshot.value.status)
+
+        // Concurrent markReauthRequired during a succeeding refresh keeps REAUTH_REQUIRED while persisting rotated token.
+        val storage2 = InMemoryAuthSessionStorage { now }
+        storage2.writeSession(
+            PersistedAuthSession(uid = "uid-r2", sessionId = "sess-r2", refreshToken = "rt-old", updatedAt = now),
+        )
+        val started2 = CompletableDeferred<Unit>()
+        val release2 = CompletableDeferred<Unit>()
+        val oauthClientOk = OAuthClient(
+            connectionFactory = { url ->
+                FakeHttpConnection(url) {
+                    started2.complete(Unit)
+                    kotlinx.coroutines.runBlocking { release2.await() }
+                    FakeResponse(200, """{"access_token":"acc-new","refresh_token":"rt-new","token_type":"Bearer","expires_in":300}""")
+                }
+            },
+        )
+        val manager2 = TodoAuthManager(storage = storage2, oauthClient = oauthClientOk, nowMs = { now }, refreshScope = appScope)
+        var gotReauth = false
+        val okJob = launch {
+            try {
+                manager2.getAccessToken(forceRefresh = true, allowReauthOnFailure = true)
+            } catch (_: ReauthRequiredException) {
+                gotReauth = true
+            }
+        }
+        started2.await()
+        manager2.markReauthRequired(
+            errorMessage = "ended",
+            reason = AuthReauthReason.SESSION_ENDED,
+            expectedUid = "uid-r2",
+            expectedSessionId = "sess-r2",
+        )
+        release2.complete(Unit)
+        okJob.join()
+
+        assertTrue(gotReauth)
+        assertEquals(AuthStatus.REAUTH_REQUIRED, manager2.snapshot.value.status)
+        assertEquals(AuthReauthReason.SESSION_ENDED, manager2.snapshot.value.reauthReason)
+        assertEquals(true, storage2.readSession()?.reauthRequired)
+        assertEquals("rt-new", storage2.readSession()?.refreshToken)
+
+        // Sole authorized waiter cancelled before 401 still persists REAUTH_REQUIRED.
+        val storage3 = InMemoryAuthSessionStorage { now }
+        storage3.writeSession(
+            PersistedAuthSession(uid = "uid-sole", sessionId = "sess-sole", refreshToken = "rt-sole", updatedAt = now),
+        )
+        val started3 = CompletableDeferred<Unit>()
+        val release3 = CompletableDeferred<Unit>()
+        val oauthClientSole401 = OAuthClient(
+            connectionFactory = { url ->
+                FakeHttpConnection(url) {
+                    started3.complete(Unit)
+                    kotlinx.coroutines.runBlocking { release3.await() }
+                    FakeResponse(401, """{"error":"invalid_grant","error_description":"session not found"}""")
+                }
+            },
+        )
+        val manager3 = TodoAuthManager(storage = storage3, oauthClient = oauthClientSole401, nowMs = { now }, refreshScope = appScope)
+        val soleWaiter = launch {
+            manager3.getAccessToken(forceRefresh = true, allowReauthOnFailure = true)
+        }
+        started3.await()
+        soleWaiter.cancel()
+        soleWaiter.join()
+        release3.complete(Unit)
+        val deadline3 = System.currentTimeMillis() + 3_000L
+        while (manager3.snapshot.value.status != AuthStatus.REAUTH_REQUIRED && System.currentTimeMillis() < deadline3) {
+            Thread.sleep(10)
+        }
+        assertEquals(AuthStatus.REAUTH_REQUIRED, manager3.snapshot.value.status)
+        assertEquals(AuthReauthReason.SESSION_ENDED, manager3.snapshot.value.reauthReason)
+        assertEquals(true, storage3.readSession()?.reauthRequired)
+    }
+
     private class InMemoryAuthSessionStorage(
         private val nowMs: () -> Long,
     ) : AuthSessionStorage {

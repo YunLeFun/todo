@@ -589,19 +589,18 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var hasPendingFlush = _inspectorHasUnsavedEdits
-            || _sharedInspectorHasUnsavedEdits
-            || _activeChecklistStepDraft is { IsDirty: true }
-            || _activeChecklistStepRenameTask is { IsCompleted: false }
-            || _activePersonalFlushTask is { IsCompleted: false }
-            || _activeSharedSaveLoopTask is { IsCompleted: false }
-            || _pendingSharedSaves.Count > 0;
-        if (!_exitFlushCompleted && hasPendingFlush)
+        if (!_exitFlushCompleted)
         {
             args.Handled = true;
             if (!_isFinalExitFlushInProgress)
             {
                 _isFinalExitFlushInProgress = true;
+                if (Content is UIElement rootElement)
+                    rootElement.IsHitTestVisible = false;
+                _updates.Stop();
+                _searchDebounceTimer?.Stop();
+                _personalDraftAutoSaveTimer?.Stop();
+                _sharedDraftAutoSaveTimer?.Stop();
                 _ = FlushPendingSavesAndFinishCloseAsync();
             }
             return;
@@ -642,10 +641,14 @@ public sealed partial class MainWindow : Window
             {
                 await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(TimeSpan.FromSeconds(5)));
             }
+
+            // Atomically close token refresh admission and drain both the active coordinator and any
+            // retiring coordinators from earlier deployment switches within one shared shutdown deadline.
+            await _app.DrainAllCoordinatorsForShutdownAsync(TimeSpan.FromSeconds(4));
         }
         catch
         {
-            // Continue shutdown even if a network save fails during app exit.
+            // Continue shutdown even if a network save or auth drain fails during app exit.
         }
         finally
         {
@@ -2541,6 +2544,8 @@ public sealed partial class MainWindow : Window
 
     private void MarkPersonalInspectorDraftDirty()
     {
+        if (_isFinalExitFlushInProgress)
+            return;
         if (!_suppressInspectorEvents && ViewModel.SelectedTask is not null)
         {
             _personalDraftRevision++;
@@ -2567,6 +2572,8 @@ public sealed partial class MainWindow : Window
 
     private void RequestSharedAutoSave(bool immediate)
     {
+        if (_isFinalExitFlushInProgress)
+            return;
         if (_selectedSharedTask is null || SharedInspectorConflictBanner.Visibility == Visibility.Visible)
             return;
         _sharedDraftAutoSaveTimer?.Stop();

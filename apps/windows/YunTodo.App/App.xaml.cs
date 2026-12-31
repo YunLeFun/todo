@@ -19,6 +19,10 @@ public partial class App : Application
 {
     private readonly DeploymentConfigStore _deploymentStore = new();
     private readonly DpapiAuthSessionStorage _authStorage = new();
+    private readonly ResilientAuthSessionStorage _resilientAuthStorage;
+    private readonly object _retiringLock = new();
+    private readonly Dictionary<string, Task> _retiringCoordinatorsByDeployment = new(StringComparer.Ordinal);
+    private bool _isShuttingDown;
     private sealed record BrowserAttempt(AuthRedirect Redirect, string State, string Issuer, WinUiProtocolAuthBroker Broker);
     private volatile BrowserAttempt? _browserAttempt;
     private readonly TodoRepository _repository = new();
@@ -54,7 +58,8 @@ public partial class App : Application
     public App()
     {
         InitializeComponent();
-        _coordinator = new TodoAuthCoordinator(_deployment, _authStorage, reauthReasonStorePath: ReauthReasonStorePath);
+        _resilientAuthStorage = new ResilientAuthSessionStorage(_authStorage);
+        _coordinator = new TodoAuthCoordinator(_deployment, _resilientAuthStorage, reauthReasonStorePath: ReauthReasonStorePath);
         AttachCoordinatorObserver(_coordinator);
         _apiClient = new HttpTodoApiClient(_deployment, _coordinator.AuthClient);
         _sharedApiClient = new HttpSharedListApiClient(_deployment, _coordinator.AuthClient);
@@ -95,17 +100,58 @@ public partial class App : Application
     {
         var transitioned = false;
         TodoAuthCoordinator? nextCoordinator = null;
+        lock (_retiringLock)
+        {
+            if (_isShuttingDown)
+                return;
+        }
         await BeginNativeHooksTransitionAsync();
         try
         {
-            nextCoordinator = new TodoAuthCoordinator(nextDeployment, _authStorage, reauthReasonStorePath: ReauthReasonStorePath);
+            Task? pendingRetirement;
+            lock (_retiringLock)
+            {
+                if (_isShuttingDown)
+                    return;
+                _retiringCoordinatorsByDeployment.TryGetValue(nextDeployment.DeploymentKey, out pendingRetirement);
+            }
+            if (pendingRetirement is not null)
+            {
+                await pendingRetirement;
+                lock (_retiringLock)
+                {
+                    if (_retiringCoordinatorsByDeployment.TryGetValue(nextDeployment.DeploymentKey, out var current)
+                        && ReferenceEquals(current, pendingRetirement))
+                    {
+                        _retiringCoordinatorsByDeployment.Remove(nextDeployment.DeploymentKey);
+                    }
+                }
+            }
+
+            lock (_retiringLock)
+            {
+                if (_isShuttingDown)
+                    return;
+            }
+            nextCoordinator = new TodoAuthCoordinator(nextDeployment, _resilientAuthStorage, reauthReasonStorePath: ReauthReasonStorePath);
             var snapshot = await nextCoordinator.AuthClient.InitializeAsync();
+            lock (_retiringLock)
+            {
+                if (_isShuttingDown)
+                    return;
+            }
             await _deploymentStore.SaveAsync(nextDeployment);
 
             if (nextDeployment != _deployment)
             {
+                lock (_retiringLock)
+                {
+                    if (_isShuttingDown)
+                        return;
+                }
+                var previousDeploymentKey = _deployment.DeploymentKey;
+                var previousCoordinator = _coordinator;
                 DetachCoordinatorObserver();
-                _coordinator.Dispose();
                 _deployment = nextDeployment;
                 _coordinator = nextCoordinator;
                 nextCoordinator = null;
@@ -114,10 +160,32 @@ public partial class App : Application
                 _sharedApiClient = new HttpSharedListApiClient(_deployment, _coordinator.AuthClient);
                 _attachmentClient = new HttpTodoAttachmentApiClient(_deployment, _coordinator.AuthClient);
                 _syncEngine = new TodoSyncEngine(_apiClient);
+
+                // Retire old coordinator asynchronously without disposing its locks while a refresh is active.
+                var retirement = previousCoordinator.RetireAndDisposeAsync();
+                lock (_retiringLock)
+                {
+                    _retiringCoordinatorsByDeployment[previousDeploymentKey] = retirement;
+                }
+                _ = retirement.ContinueWith(
+                    _ =>
+                    {
+                        lock (_retiringLock)
+                        {
+                            if (_retiringCoordinatorsByDeployment.TryGetValue(previousDeploymentKey, out var current)
+                                && ReferenceEquals(current, retirement))
+                            {
+                                _retiringCoordinatorsByDeployment.Remove(previousDeploymentKey);
+                            }
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
             else
             {
-                nextCoordinator.Dispose();
+                await nextCoordinator.RetireAndDisposeAsync();
                 nextCoordinator = null;
             }
 
@@ -131,7 +199,8 @@ public partial class App : Application
         }
         finally
         {
-            nextCoordinator?.Dispose();
+            if (nextCoordinator is not null)
+                await nextCoordinator.RetireAndDisposeAsync();
             EndNativeHooksTransition(refreshIfResumed: transitioned);
         }
     }
@@ -153,6 +222,33 @@ public partial class App : Application
         finally
         {
             EndNativeHooksTransition(refreshIfResumed: transitioned);
+        }
+    }
+
+    public async Task DrainAllCoordinatorsForShutdownAsync(TimeSpan timeout)
+    {
+        var deadline = DateTimeOffset.UtcNow + (timeout < TimeSpan.Zero ? TimeSpan.Zero : timeout);
+        TodoAuthCoordinator currentCoordinator;
+        Task[] retiring;
+        lock (_retiringLock)
+        {
+            _isShuttingDown = true;
+            currentCoordinator = _coordinator;
+            retiring = _retiringCoordinatorsByDeployment.Values.ToArray();
+        }
+
+        var remaining = deadline - DateTimeOffset.UtcNow;
+        if (remaining < TimeSpan.Zero)
+            remaining = TimeSpan.Zero;
+        await currentCoordinator.DrainShutdownAsync(remaining).ConfigureAwait(false);
+
+        if (retiring.Length > 0)
+        {
+            remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining > TimeSpan.Zero)
+            {
+                await Task.WhenAny(Task.WhenAll(retiring), Task.Delay(remaining)).ConfigureAwait(false);
+            }
         }
     }
 
@@ -273,7 +369,7 @@ public partial class App : Application
         DetachCoordinatorObserver();
         _coordinator.Dispose();
         _deployment = nextDeployment;
-        _coordinator = new TodoAuthCoordinator(_deployment, _authStorage, reauthReasonStorePath: ReauthReasonStorePath);
+        _coordinator = new TodoAuthCoordinator(_deployment, _resilientAuthStorage, reauthReasonStorePath: ReauthReasonStorePath);
         AttachCoordinatorObserver(_coordinator);
         _apiClient = new HttpTodoApiClient(_deployment, _coordinator.AuthClient);
         _sharedApiClient = new HttpSharedListApiClient(_deployment, _coordinator.AuthClient);

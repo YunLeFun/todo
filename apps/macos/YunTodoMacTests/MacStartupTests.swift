@@ -291,4 +291,103 @@ nonisolated final class MacStartupTests: XCTestCase {
         container.repository.setActiveSession(uid: "other-account-uid", sessionId: "sess-2")
         XCTAssertTrue(container.repository.snapshot.tasks.isEmpty)
     }
+
+    @MainActor
+    func testMacTerminationCoordinatorRepliesOnceAndHandlesIdleActiveAndReentry() async {
+        // 1. Idle -> terminateNow immediately.
+        var idlePrepared = false
+        let idle = MacTerminationCoordinator(
+            prepare: { idlePrepared = true },
+            beginTermination: {
+                let manager = TodoAuthManager(storage: InMemoryAuthStorage())
+                return manager.beginTermination()
+            },
+            drain: { _, _ in .persisted }
+        )
+        var idleReplied = 0
+        XCTAssertEqual(idle.handleTerminate { _ in idleReplied += 1 }, .terminateNow)
+        XCTAssertTrue(idlePrepared)
+        XCTAssertEqual(idleReplied, 0)
+
+        // 2. Active work + repeated termination requests -> terminateLater, single reply.
+        let replyReceived = expectation(description: "single termination reply")
+        let storage = InMemoryAuthStorage()
+        try? storage.writeSession(PersistedAuthSession(uid: "u1", sessionId: "s1", refreshToken: "rt-1", updatedAt: 100))
+        let refreshStarted = expectation(description: "refresh started")
+        let releaseGate = DispatchSemaphore(value: 0)
+        let client = OAuthClient(transport: { req in
+            refreshStarted.fulfill()
+            await withCheckedContinuation { cont in
+                DispatchQueue.global().async {
+                    releaseGate.wait()
+                    cont.resume()
+                }
+            }
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"access_token":"a2","refresh_token":"rt-2","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+        })
+        let manager = TodoAuthManager(storage: storage, oauthClient: client)
+        let caller = Task { try? await manager.getAccessToken(forceRefresh: true) }
+        await fulfillment(of: [refreshStarted], timeout: 2)
+
+        var replyCount = 0
+        let active = MacTerminationCoordinator(
+            timeout: .seconds(2),
+            prepare: {},
+            beginTermination: { manager.beginTermination() },
+            drain: { capture, timeout in
+                await manager.drainAfterTerminationCapture(capture, timeout: timeout)
+            }
+        )
+        XCTAssertEqual(active.handleTerminate { _ in
+            replyCount += 1
+            replyReceived.fulfill()
+        }, .terminateLater)
+        // Re-entrant Cmd+Q / window-close request must also return .terminateLater without double-replying.
+        XCTAssertEqual(active.handleTerminate { _ in
+            replyCount += 1
+        }, .terminateLater)
+
+        releaseGate.signal()
+        await fulfillment(of: [replyReceived], timeout: 3)
+        _ = await caller.value
+        XCTAssertEqual(replyCount, 1)
+        XCTAssertEqual(try? storage.readSession()?.refreshToken, "rt-2")
+    }
+
+    @MainActor
+    func testForegroundActivationDebounceSkipsInitialDuplicateAndCancelsOnResign() async throws {
+        let storage = InMemoryAuthStorage()
+        try storage.writeSession(
+            PersistedAuthSession(uid: "uid-deb", sessionId: "sess-deb", refreshToken: "rt-1", updatedAt: 100)
+        )
+        let sleepCalls = Mutex(0)
+        let container = TodoAppContainer(
+            authStorage: storage,
+            isXCTest: true,
+            enableAutomaticNetworkSync: true,
+            foregroundActivationDebounce: .milliseconds(300),
+            foregroundActivationSleep: { _ in
+                sleepCalls.withLock { $0 += 1 }
+                try await Task.sleep(for: .seconds(10))
+            }
+        )
+
+        // First activation immediately after authenticated init skips duplicate startup sync.
+        container.onBecomeActive()
+        XCTAssertFalse(container.hasPendingForegroundActivation)
+        XCTAssertEqual(sleepCalls.withLock { $0 }, 0)
+
+        // Subsequent activation schedules debounce, cancelled cleanly on willResignActive.
+        container.onBecomeActive()
+        XCTAssertTrue(container.hasPendingForegroundActivation)
+        container.onWillResignActive()
+        XCTAssertFalse(container.hasPendingForegroundActivation)
+
+        // Subsequent activation cancelled cleanly on prepareForTermination.
+        container.onBecomeActive()
+        XCTAssertTrue(container.hasPendingForegroundActivation)
+        container.prepareForTermination()
+        XCTAssertFalse(container.hasPendingForegroundActivation)
+    }
 }

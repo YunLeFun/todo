@@ -99,8 +99,13 @@ class MainActivity : ComponentActivity() {
         app.refreshWidgets()
         app.updateManager?.onHostResumed(this)
         if (app.authManager.snapshot.value.status == AuthStatus.AUTHENTICATED) {
-            app.triggerBackgroundSync(debounceMs = 0L)
+            app.scheduleForegroundResumeSync()
         }
+    }
+
+    override fun onPause() {
+        (application as TodoApplication).cancelForegroundResumeSync()
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
