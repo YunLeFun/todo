@@ -314,7 +314,7 @@ struct SharedListView: View {
                                     }
 
                                     if bucket.items.isEmpty {
-                                        Text("暂无进行中待办，点击右上角「新建」直接归类到此分组。")
+                                        Text("暂无未完成待办，点击右上角「新建」直接归类到此分组。")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     } else {
@@ -1149,6 +1149,7 @@ private struct SharedTaskRow: View {
         let value = task.value
         let isCompleted = (value?.isCompleted ?? false) || isOptimisticCompleted
         let isVisuallyCompleted = isCompleted || isLingeringCompleted
+        let displayedStatus = TodoStatus.resolvedDisplayStatus(value?.todoStatus ?? .notStarted, isVisuallyCompleted: isVisuallyCompleted)
         let isImportant = value?.isImportant ?? false
         let checklistTotal = value?.checklistItems?.count ?? 0
         let checklistDone = value?.checklistItems?.filter(\.isChecked).count ?? 0
@@ -1177,6 +1178,10 @@ private struct SharedTaskRow: View {
             onTap: onSelect
         ) {
             FlowLayout(spacing: 8, lineSpacing: 4) {
+                if displayedStatus.secondaryStatusLabel != nil {
+                    TaskStatusBadge(status: displayedStatus, compact: true)
+                }
+
                 if let assigneeMember {
                     HStack(spacing: 4) {
                         SharedMemberAvatarCircle(

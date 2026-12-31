@@ -130,6 +130,9 @@ data class SharedTaskValue(
     val assigneeUid: String? = null,
     val tags: List<String>? = null,
 ) {
+    val todoStatus: TodoStatus
+        get() = TodoStatus.fromWire(status)
+
     val isCompleted: Boolean
         get() = status == "completed"
 

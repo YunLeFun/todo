@@ -329,6 +329,7 @@ nonisolated struct SharedTaskValue: Codable, Equatable, Hashable, Sendable {
         try container.encodeIfPresent(tags, forKey: .tags)
     }
 
+    var todoStatus: TodoStatus { TodoStatus.fromWire(status) }
     var isCompleted: Bool { status == "completed" }
     var isImportant: Bool { importance == "high" }
 

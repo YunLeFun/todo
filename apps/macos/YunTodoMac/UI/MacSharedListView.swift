@@ -271,7 +271,7 @@ struct MacSharedListView: View {
                                         }
 
                                         if bucket.items.isEmpty {
-                                            Text("暂无进行中待办，点击「在此分组新建」直接归档到此分组。")
+                                            Text("暂无未完成待办，点击「在此分组新建」直接归档到此分组。")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         } else {
@@ -602,11 +602,15 @@ struct MacSharedListView: View {
                 avatarUrl: member?.avatarUrl
             )
         }
+        let displayedStatus = TodoStatus.resolvedDisplayStatus(value?.todoStatus ?? .notStarted, isVisuallyCompleted: isVisuallyCompleted)
         let taskTags = TodoTagHelper.readTaskTags(value?.tags ?? [])
-        let hasMeta = value?.dueDateKey != nil
-            || assigneeMember != nil
-            || (value?.checklistItems?.isEmpty == false)
-            || !taskTags.isEmpty
+        let hasMeta = TodoTaskRowMetaHelper.hasSharedMeta(
+            displayedStatus: displayedStatus,
+            hasDue: value?.dueDateKey != nil,
+            hasAssignee: assigneeMember != nil,
+            hasChecklist: value?.checklistItems?.isEmpty == false,
+            hasTags: !taskTags.isEmpty
+        )
 
         TaskRowChrome(
             title: value?.title ?? "",
@@ -629,6 +633,9 @@ struct MacSharedListView: View {
             }
         ) {
             HStack(spacing: 8) {
+                if displayedStatus.secondaryStatusLabel != nil {
+                    TaskStatusBadge(status: displayedStatus, compact: true)
+                }
                 if let dueKey = value?.dueDateKey,
                    let due = TodoDateUtils.formatDueDisplay(dueKey)
                 {
@@ -1167,6 +1174,15 @@ struct MacSharedTaskInspectorView: View {
                         scheduleAutoSave(immediate: true)
                     }
                 ))
+                let effectiveStatus: TodoStatus = didEditStatus
+                    ? (isCompletedDraft ? .completed : .notStarted)
+                    : TodoStatus.fromWire(originalStatus)
+                if effectiveStatus.secondaryStatusLabel != nil {
+                    LabeledContent("状态") {
+                        TaskStatusBadge(status: effectiveStatus)
+                    }
+                    .accessibilityIdentifier("mac_shared_task_detail_status_badge")
+                }
                 Toggle("标为重要", isOn: Binding(
                     get: { importanceDraft == "high" },
                     set: {

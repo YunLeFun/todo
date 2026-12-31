@@ -96,6 +96,7 @@ public sealed record TodoTaskItem(
 )
 {
     public string Title => Value.Title;
+    public TodoStatus Status => Value.Status;
     public bool IsCompleted => Value.IsCompleted;
     public bool IsImportant => Value.IsImportant;
     public DateOnly? DueDate => Value.DueDate;

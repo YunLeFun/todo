@@ -1037,9 +1037,27 @@ struct MacTodoTaskListView: View {
                     }
                 }
 
+                let displayedStatus = TodoStatus.resolvedDisplayStatus(task.value.status, isVisuallyCompleted: task.value.isCompleted || isLingering)
                 let taskTags = TodoTagHelper.readTaskTags(task.value.tags)
-                if due != nil || reminder != nil || listTitle != nil || (showMyDayBadge && task.value.isInMyDay(today: today)) || task.value.checklistTotal > 0 || task.value.recurrence != nil || (task.value.body?.content.isEmpty == false) || !taskTags.isEmpty {
+                let hasNote = task.value.body?.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                let hasMeta = TodoTaskRowMetaHelper.hasPersonalMeta(
+                    displayedStatus: displayedStatus,
+                    hasDue: due != nil,
+                    hasReminder: reminder != nil,
+                    hasRecurrence: task.value.recurrence != nil,
+                    inMyDay: showMyDayBadge && task.value.isInMyDay(today: today),
+                    hasListTitle: listTitle != nil,
+                    checklistTotal: task.value.checklistTotal,
+                    hasNote: hasNote,
+                    linkCount: 0,
+                    hasTags: !taskTags.isEmpty,
+                    hasDeferredError: false
+                )
+                if hasMeta {
                     HStack(spacing: 8) {
+                        if displayedStatus.secondaryStatusLabel != nil {
+                            TaskStatusBadge(status: displayedStatus, compact: true)
+                        }
                         if showMyDayBadge && task.value.isInMyDay(today: today) {
                             Label("我的一天", systemImage: "sun.max")
                                 .foregroundStyle(MacRowTint(color: TodoColors.todayGreen))

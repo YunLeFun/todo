@@ -30,6 +30,13 @@ public sealed record TagBadgeViewModel(
     Brush ForegroundBrush
 );
 
+public sealed record SecondaryStatusBadgeViewModel(
+    string Label,
+    string Glyph,
+    Brush BackgroundBrush,
+    Brush ForegroundBrush
+);
+
 public static class TodoViewTheme
 {
     [ThreadStatic]
@@ -44,11 +51,20 @@ public static class TodoViewTheme
     [ThreadStatic]
     private static TagBadgeViewModel? s_emptyTagBadge;
 
+    [ThreadStatic]
+    private static Dictionary<(TodoStatus Status, bool IsDark), SecondaryStatusBadgeViewModel>? s_statusBadgeCache;
+
+    [ThreadStatic]
+    private static SecondaryStatusBadgeViewModel? s_emptySecondaryStatusBadge;
+
     public static Brush TransparentBrush => Brush(Colors.Transparent);
     public static Brush WhiteBrush => Brush(Colors.White);
 
     public static TagBadgeViewModel EmptyTagBadge =>
         s_emptyTagBadge ??= new TagBadgeViewModel("", TransparentBrush, TransparentBrush, TransparentBrush);
+
+    public static SecondaryStatusBadgeViewModel EmptySecondaryStatusBadge =>
+        s_emptySecondaryStatusBadge ??= new SecondaryStatusBadgeViewModel("", "", TransparentBrush, TransparentBrush);
 
     private static readonly (Color Light, Color Dark)[] CustomListPalette =
     [
@@ -219,6 +235,37 @@ public static class TodoViewTheme
     public static Brush CheckCircleBorderIdleBrush(bool isDark) =>
         Brush(isDark ? FromRgb(148, 152, 160) : FromRgb(138, 142, 150));
 
+    public static SecondaryStatusBadgeViewModel? BuildSecondaryStatusBadge(TodoStatus status, bool isDark)
+    {
+        var label = TodoStatusPresentation.GetSecondaryBadgeLabel(status);
+        if (label is null)
+            return null;
+
+        var cache = s_statusBadgeCache ??= new Dictionary<(TodoStatus Status, bool IsDark), SecondaryStatusBadgeViewModel>(6);
+        if (cache.TryGetValue((status, isDark), out var existing))
+            return existing;
+
+        var (glyph, fg, bg) = status switch
+        {
+            TodoStatus.InProgress => (
+                "\uE768",
+                isDark ? FromRgb(147, 197, 253) : FromRgb(29, 78, 216),
+                isDark ? WithAlpha(FromRgb(96, 165, 250), 38) : WithAlpha(FromRgb(37, 99, 235), 24)),
+            TodoStatus.WaitingOnOthers => (
+                "\uE823",
+                isDark ? FromRgb(252, 211, 77) : FromRgb(180, 83, 9),
+                isDark ? WithAlpha(FromRgb(251, 191, 36), 38) : WithAlpha(FromRgb(245, 158, 11), 28)),
+            TodoStatus.Deferred => (
+                "\uE769",
+                isDark ? FromRgb(203, 213, 225) : FromRgb(71, 85, 105),
+                isDark ? WithAlpha(FromRgb(148, 163, 184), 38) : WithAlpha(FromRgb(100, 116, 139), 24)),
+            _ => ("", Colors.Transparent, Colors.Transparent),
+        };
+        var created = new SecondaryStatusBadgeViewModel(label, glyph, Brush(bg), Brush(fg));
+        cache[(status, isDark)] = created;
+        return created;
+    }
+
     public static IReadOnlyList<TagBadgeViewModel> BuildTagBadges(
         IEnumerable<string>? tags,
         bool isDark,
@@ -321,7 +368,7 @@ public static class TodoViewTheme
             TodoSmartFilter.All => BuildSpec(
                 smartAccent,
                 glyph,
-                activeCount > 0 ? $"共 {activeCount} 项进行中待办" : "当前工作区所有待办",
+                activeCount > 0 ? $"共 {activeCount} 项未完成待办" : "当前工作区所有待办",
                 "所有待办都已妥当",
                 "按 Ctrl+N 快速记录新的想法与任务",
                 isDark),

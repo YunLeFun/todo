@@ -21,6 +21,43 @@ public enum TodoStatus
     Deferred,
 }
 
+public static class TodoStatusPresentation
+{
+    public static string GetDisplayLabel(TodoStatus status) => status switch
+    {
+        TodoStatus.NotStarted => "未开始",
+        TodoStatus.InProgress => "进行中",
+        TodoStatus.Completed => "已完成",
+        TodoStatus.WaitingOnOthers => "等待他人",
+        TodoStatus.Deferred => "已推迟",
+        _ => "未开始",
+    };
+
+    public static string? GetSecondaryBadgeLabel(TodoStatus status) => status switch
+    {
+        TodoStatus.InProgress or TodoStatus.WaitingOnOthers or TodoStatus.Deferred => GetDisplayLabel(status),
+        _ => null,
+    };
+
+    public static bool HasSecondaryBadge(TodoStatus status) =>
+        GetSecondaryBadgeLabel(status) is not null;
+
+    public static TodoStatus ResolveDisplayedStatus(TodoStatus status, bool isVisuallyCompleted) =>
+        isVisuallyCompleted ? TodoStatus.Completed : status;
+
+    public static bool HasTaskRowMetadata(TodoStatus displayedStatus, params bool[] otherFlags)
+    {
+        if (HasSecondaryBadge(displayedStatus))
+            return true;
+        foreach (var flag in otherFlags)
+        {
+            if (flag)
+                return true;
+        }
+        return false;
+    }
+}
+
 [JsonConverter(typeof(JsonStringEnumConverter<TodoImportance>))]
 public enum TodoImportance
 {

@@ -16,8 +16,26 @@ enum class TodoStatus(val wireValue: String) {
     DEFERRED("deferred"),
     ;
 
+    val displayLabel: String
+        get() = when (this) {
+            NOT_STARTED -> "未开始"
+            IN_PROGRESS -> "进行中"
+            COMPLETED -> "已完成"
+            WAITING_ON_OTHERS -> "等待他人"
+            DEFERRED -> "已推迟"
+        }
+
+    val secondaryStatusLabel: String?
+        get() = when (this) {
+            IN_PROGRESS, WAITING_ON_OTHERS, DEFERRED -> displayLabel
+            NOT_STARTED, COMPLETED -> null
+        }
+
     companion object {
         fun fromWire(value: String?): TodoStatus = entries.firstOrNull { it.wireValue == value } ?: NOT_STARTED
+
+        fun resolveDisplayStatus(status: TodoStatus, isVisuallyCompleted: Boolean): TodoStatus =
+            if (isVisuallyCompleted) COMPLETED else status
     }
 }
 

@@ -91,6 +91,24 @@ nonisolated enum TodoColors {
         highContrastLight: 0xBE123C,
         highContrastDark: 0xFDA4AF
     )
+    static let statusInProgress = adaptiveColor(
+        light: 0x1D4ED8,
+        dark: 0x60A5FA,
+        highContrastLight: 0x1E40AF,
+        highContrastDark: 0x93C5FD
+    )
+    static let statusWaitingOnOthers = adaptiveColor(
+        light: 0xB45309,
+        dark: 0xFBBF24,
+        highContrastLight: 0x92400E,
+        highContrastDark: 0xFDE047
+    )
+    static let statusDeferred = adaptiveColor(
+        light: 0x475569,
+        dark: 0xCBD5E1,
+        highContrastLight: 0x334155,
+        highContrastDark: 0xE2E8F0
+    )
 
     static let tagPalette: [Color] = [
         adaptiveColor(light: 0xE11D48, dark: 0xFB7185, highContrastLight: 0xBE123C, highContrastDark: 0xFDA4AF),

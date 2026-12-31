@@ -197,6 +197,8 @@ public sealed record SharedTaskRecord
         get
         {
             var parts = new List<string>();
+            if (!IsCompleted && Value is not null && TodoStatusPresentation.GetSecondaryBadgeLabel(Value.Status) is { } statusLabel)
+                parts.Add(statusLabel);
             if (Value?.DueDate is { } due)
                 parts.Add($"截止 {TodoJson.FormatDateKey(due)}");
             if (Value?.Tags is { Count: > 0 } tags)

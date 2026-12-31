@@ -7,6 +7,38 @@ nonisolated enum TodoStatus: String, Codable, Sendable, CaseIterable {
     case waitingOnOthers
     case deferred
 
+    var displayLabel: String {
+        switch self {
+        case .notStarted: "未开始"
+        case .inProgress: "进行中"
+        case .completed: "已完成"
+        case .waitingOnOthers: "等待他人"
+        case .deferred: "已推迟"
+        }
+    }
+
+    var secondaryStatusLabel: String? {
+        switch self {
+        case .inProgress, .waitingOnOthers, .deferred:
+            displayLabel
+        case .notStarted, .completed:
+            nil
+        }
+    }
+
+    var secondaryStatusSymbolName: String? {
+        switch self {
+        case .inProgress: "play.circle"
+        case .waitingOnOthers: "hourglass"
+        case .deferred: "pause.circle"
+        case .notStarted, .completed: nil
+        }
+    }
+
+    static func resolvedDisplayStatus(_ status: TodoStatus, isVisuallyCompleted: Bool) -> TodoStatus {
+        isVisuallyCompleted ? .completed : status
+    }
+
     static func fromWire(_ value: String?) -> TodoStatus {
         guard let value else { return .notStarted }
         return TodoStatus(rawValue: value) ?? .notStarted

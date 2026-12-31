@@ -222,6 +222,13 @@ struct MacTodoInspectorView: View {
                     .buttonStyle(.borderless)
                     .help(task.value.isImportant ? "取消重要" : "标为重要")
                 }
+
+                if !task.value.isCompleted && task.value.status.secondaryStatusLabel != nil {
+                    LabeledContent("状态") {
+                        TaskStatusBadge(status: task.value.status)
+                    }
+                    .accessibilityIdentifier("mac_task_detail_status_badge")
+                }
             }
 
             Section("计划与提醒") {

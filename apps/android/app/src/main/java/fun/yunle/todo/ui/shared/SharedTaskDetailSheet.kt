@@ -72,6 +72,8 @@ import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.ui.ChecklistStepRow
+import `fun`.yunle.todo.ui.TaskStatusBadge
+import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.shared.SharedApiException
 import `fun`.yunle.todo.data.shared.SharedChecklistItem
@@ -723,6 +725,28 @@ fun SharedTaskDetailSheet(
                         markDirtyAndSave(immediate = true)
                     },
                 )
+            }
+
+            val effectiveStatus = if (didEditStatus) {
+                if (completed) TodoStatus.COMPLETED else TodoStatus.NOT_STARTED
+            } else {
+                TodoStatus.fromWire(originalStatus)
+            }
+            if (effectiveStatus.secondaryStatusLabel != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "状态",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    TaskStatusBadge(
+                        status = effectiveStatus,
+                        testTag = "shared_task_detail_status_badge",
+                    )
+                }
             }
 
             OutlinedTextField(

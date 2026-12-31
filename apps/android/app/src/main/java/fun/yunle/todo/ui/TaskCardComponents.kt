@@ -46,15 +46,20 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.R
+import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.ui.theme.ImportantAmber
 import kotlin.math.PI
 import kotlin.math.cos
@@ -475,5 +480,89 @@ fun CompletedSectionToggleHeader(
             )
         }
         Spacer(Modifier.weight(1f))
+    }
+}
+
+internal fun hasPersonalTaskMeta(
+    displayedStatus: TodoStatus,
+    hasDue: Boolean,
+    hasReminder: Boolean,
+    hasRecurrence: Boolean,
+    hasListTitle: Boolean,
+    hasNote: Boolean,
+    checklistTotal: Int,
+    attachmentCount: Int,
+    safeLinkCount: Int,
+    hasTags: Boolean,
+    hasDeferredError: Boolean,
+): Boolean =
+    displayedStatus.secondaryStatusLabel != null ||
+        hasDue ||
+        hasReminder ||
+        hasRecurrence ||
+        hasListTitle ||
+        hasNote ||
+        checklistTotal > 0 ||
+        attachmentCount > 0 ||
+        safeLinkCount > 0 ||
+        hasTags ||
+        hasDeferredError
+
+@Composable
+fun TaskStatusBadge(
+    status: TodoStatus,
+    modifier: Modifier = Modifier,
+    testTag: String = "task_status_badge_${status.wireValue}",
+) {
+    val label = status.secondaryStatusLabel ?: return
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val (iconRes, foreground, background) = when (status) {
+        TodoStatus.IN_PROGRESS -> Triple(
+            R.drawable.ic_status_in_progress,
+            if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8),
+            if (isDark) Color(0xFF60A5FA).copy(alpha = 0.18f) else Color(0xFF2563EB).copy(alpha = 0.12f),
+        )
+        TodoStatus.WAITING_ON_OTHERS -> Triple(
+            R.drawable.ic_status_waiting,
+            if (isDark) Color(0xFFFCD34D) else Color(0xFFB45309),
+            if (isDark) Color(0xFFFBBF24).copy(alpha = 0.18f) else Color(0xFFF59E0B).copy(alpha = 0.15f),
+        )
+        TodoStatus.DEFERRED -> Triple(
+            R.drawable.ic_status_deferred,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (isDark) 0.18f else 0.12f),
+        )
+        TodoStatus.NOT_STARTED, TodoStatus.COMPLETED -> return
+    }
+
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = background,
+        modifier = modifier
+            .testTag(testTag)
+            .semantics(mergeDescendants = true) {
+                contentDescription = "状态：$label"
+            },
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = foreground,
+                modifier = Modifier.size(11.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = foreground,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }

@@ -2698,6 +2698,13 @@ public sealed partial class MainWindow : Window
                 ? _currentTheme.AccentBrush
                 : (ViewModel.IsSelectedTaskImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.CheckCircleBorderIdleBrush(isDark));
             InspectorCompleteGlyph.Visibility = completed ? Visibility.Visible : Visibility.Collapsed;
+            ApplyInspectorStatusBadge(
+                InspectorStatusRow,
+                InspectorStatusBadge,
+                InspectorStatusGlyph,
+                InspectorStatusText,
+                TodoStatusPresentation.ResolveDisplayedStatus(task.Status, completed),
+                isDark);
 
             // Important star visual
             var important = ViewModel.IsSelectedTaskImportant;
@@ -2878,6 +2885,18 @@ public sealed partial class MainWindow : Window
                 ? _currentTheme.AccentBrush
                 : (displayImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.CheckCircleBorderIdleBrush(isDark));
             SharedCompleteGlyph.Visibility = displayCompleted ? Visibility.Visible : Visibility.Collapsed;
+
+            var rawSharedStatus = _sharedDraftStatusDirty
+                ? (displayCompleted ? TodoStatus.Completed : TodoStatus.NotStarted)
+                : (restorePayload?.Status ?? task.Value?.Status ?? TodoStatus.NotStarted);
+            var effectiveSharedStatus = TodoStatusPresentation.ResolveDisplayedStatus(rawSharedStatus, displayCompleted);
+            ApplyInspectorStatusBadge(
+                SharedInspectorStatusRow,
+                SharedInspectorStatusBadge,
+                SharedInspectorStatusGlyph,
+                SharedInspectorStatusText,
+                effectiveSharedStatus,
+                isDark);
 
             SharedImportantIcon.Glyph = displayImportant ? "\uE735" : "\uE734";
             SharedImportantIcon.Foreground = displayImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.MutedBrush(isDark);
@@ -8114,8 +8133,38 @@ public sealed partial class MainWindow : Window
             ? _currentTheme.AccentBrush
             : (_sharedDraftImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.CheckCircleBorderIdleBrush(isDark));
         SharedCompleteGlyph.Visibility = _sharedDraftCompleted ? Visibility.Visible : Visibility.Collapsed;
+        ApplyInspectorStatusBadge(
+            SharedInspectorStatusRow,
+            SharedInspectorStatusBadge,
+            SharedInspectorStatusGlyph,
+            SharedInspectorStatusText,
+            _sharedDraftCompleted ? TodoStatus.Completed : TodoStatus.NotStarted,
+            isDark);
         MarkSharedInspectorDraftDirty();
         RequestSharedAutoSave(immediate: true);
+    }
+
+    private static void ApplyInspectorStatusBadge(
+        StackPanel row,
+        Border badgeBorder,
+        FontIcon glyphIcon,
+        TextBlock labelText,
+        TodoStatus status,
+        bool isDark)
+    {
+        var badge = TodoViewTheme.BuildSecondaryStatusBadge(status, isDark);
+        if (badge is null)
+        {
+            row.Visibility = Visibility.Collapsed;
+            return;
+        }
+        badgeBorder.Background = badge.BackgroundBrush;
+        glyphIcon.Glyph = badge.Glyph;
+        glyphIcon.Foreground = badge.ForegroundBrush;
+        labelText.Text = badge.Label;
+        labelText.Foreground = badge.ForegroundBrush;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(badgeBorder, $"状态：{badge.Label}");
+        row.Visibility = Visibility.Visible;
     }
 
     private void OnSharedInspectorImportantClick(object sender, RoutedEventArgs e)
@@ -9785,7 +9834,36 @@ public sealed partial class MainWindow : Window
 
         if (rowVm.MetadataRowVisibility == Visibility.Visible)
         {
-            var metaRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+            var metaRow = new FlowWrapPanel { HorizontalSpacing = 10, VerticalSpacing = 4 };
+            if (rowVm.StatusBadgeVisibility == Visibility.Visible)
+            {
+                var statusContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+                statusContent.Children.Add(new FontIcon
+                {
+                    Glyph = rowVm.StatusBadge.Glyph,
+                    FontSize = 10,
+                    Foreground = rowVm.StatusBadge.ForegroundBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                statusContent.Children.Add(new TextBlock
+                {
+                    Text = rowVm.StatusBadge.Label,
+                    Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = rowVm.StatusBadge.ForegroundBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                var statusBorder = new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(6, 1, 6, 1),
+                    Background = rowVm.StatusBadge.BackgroundBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = statusContent,
+                };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(statusBorder, $"状态：{rowVm.StatusBadge.Label}");
+                metaRow.Children.Add(statusBorder);
+            }
             if (rowVm.ListVisibility == Visibility.Visible)
             {
                 metaRow.Children.Add(new TextBlock
@@ -9793,6 +9871,8 @@ public sealed partial class MainWindow : Window
                     Text = rowVm.ListLabel,
                     Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
                     Foreground = rowVm.MutedBrush,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxLines = 1,
                     VerticalAlignment = VerticalAlignment.Center,
                 });
             }
@@ -9826,21 +9906,28 @@ public sealed partial class MainWindow : Window
             }
             if (rowVm.TagsVisibility == Visibility.Visible)
             {
-                var tagsWrap = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
                 foreach (var badge in rowVm.TagBadges)
                 {
                     var pillContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
                     pillContent.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = badge.DotBrush, VerticalAlignment = VerticalAlignment.Center });
-                    pillContent.Children.Add(new TextBlock { Text = badge.Label, FontSize = 11, Foreground = badge.ForegroundBrush, VerticalAlignment = VerticalAlignment.Center });
-                    tagsWrap.Children.Add(new Border
+                    pillContent.Children.Add(new TextBlock
+                    {
+                        Text = badge.Label,
+                        FontSize = 11,
+                        Foreground = badge.ForegroundBrush,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        MaxWidth = 120,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    });
+                    metaRow.Children.Add(new Border
                     {
                         CornerRadius = new CornerRadius(10),
                         Padding = new Thickness(6, 1, 6, 1),
                         Background = badge.BackgroundBrush,
+                        VerticalAlignment = VerticalAlignment.Center,
                         Child = pillContent,
                     });
                 }
-                metaRow.Children.Add(tagsWrap);
             }
             textStack.Children.Add(metaRow);
         }
@@ -9848,7 +9935,7 @@ public sealed partial class MainWindow : Window
         var textBtn = new Button
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Left,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Background = TodoViewTheme.TransparentBrush,
             BorderThickness = new Thickness(0),
             Padding = new Thickness(2, 0, 2, 0),

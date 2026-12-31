@@ -1208,7 +1208,7 @@ async function confirmDeleteTask() {
                 />
               </div>
               <p v-else class="text-xs text-fg-subtle px-3 py-2">
-                暂无进行中待办，点击右侧「在此分组新建」可直接归档到此分组。
+                暂无未完成待办，点击右侧「在此分组新建」可直接归档到此分组。
               </p>
             </section>
           </div>

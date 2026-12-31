@@ -53,6 +53,8 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
     public required Brush StarForeground { get; init; }
 
     public Visibility MetadataRowVisibility { get; init; }
+    public SecondaryStatusBadgeViewModel StatusBadge { get; init; } = TodoViewTheme.EmptySecondaryStatusBadge;
+    public Visibility StatusBadgeVisibility { get; init; } = Visibility.Collapsed;
     public string ListLabel { get; init; } = "";
     public Visibility ListVisibility { get; init; } = Visibility.Collapsed;
     public Visibility MyDayVisibility { get; init; } = Visibility.Collapsed;
@@ -167,15 +169,21 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
         var tagBadges = TodoViewTheme.BuildTagBadges(task.Tags, isDark);
         var tagsVis = tagBadges.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-        var hasMetadata = listVis == Visibility.Visible
-            || myDayVis == Visibility.Visible
-            || dueVis == Visibility.Visible
-            || reminderVis == Visibility.Visible
-            || recurrenceVis == Visibility.Visible
-            || checklistVis == Visibility.Visible
-            || attVis == Visibility.Visible
-            || noteVis == Visibility.Visible
-            || tagsVis == Visibility.Visible;
+        var displayedStatus = TodoStatusPresentation.ResolveDisplayedStatus(task.Status, task.IsCompleted);
+        var statusBadge = TodoViewTheme.BuildSecondaryStatusBadge(displayedStatus, isDark);
+        var statusBadgeVis = statusBadge is not null ? Visibility.Visible : Visibility.Collapsed;
+
+        var hasMetadata = TodoStatusPresentation.HasTaskRowMetadata(
+            displayedStatus,
+            listVis == Visibility.Visible,
+            myDayVis == Visibility.Visible,
+            dueVis == Visibility.Visible,
+            reminderVis == Visibility.Visible,
+            recurrenceVis == Visibility.Visible,
+            checklistVis == Visibility.Visible,
+            attVis == Visibility.Visible,
+            noteVis == Visibility.Visible,
+            tagsVis == Visibility.Visible);
 
         return new TaskRowViewModel
         {
@@ -197,6 +205,8 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
             StarGlyph = task.IsImportant ? "\uE735" : "\uE734",
             StarForeground = task.IsImportant ? TodoViewTheme.ImportantStarBrush(isDark) : muted,
             MetadataRowVisibility = hasMetadata ? Visibility.Visible : Visibility.Collapsed,
+            StatusBadge = statusBadge ?? TodoViewTheme.EmptySecondaryStatusBadge,
+            StatusBadgeVisibility = statusBadgeVis,
             ListLabel = listLabel,
             ListVisibility = listVis,
             MyDayVisibility = myDayVis,
@@ -259,11 +269,17 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
         var tagBadges = TodoViewTheme.BuildTagBadges(val?.Tags, isDark);
         var tagsVis = tagBadges.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-        var hasMetadata = dueVis == Visibility.Visible
-            || checklistVis == Visibility.Visible
-            || noteVis == Visibility.Visible
-            || assigneeVis == Visibility.Visible
-            || tagsVis == Visibility.Visible;
+        var displayedStatus = TodoStatusPresentation.ResolveDisplayedStatus(val?.Status ?? TodoStatus.NotStarted, task.IsCompleted);
+        var statusBadge = TodoViewTheme.BuildSecondaryStatusBadge(displayedStatus, isDark);
+        var statusBadgeVis = statusBadge is not null ? Visibility.Visible : Visibility.Collapsed;
+
+        var hasMetadata = TodoStatusPresentation.HasTaskRowMetadata(
+            displayedStatus,
+            dueVis == Visibility.Visible,
+            checklistVis == Visibility.Visible,
+            noteVis == Visibility.Visible,
+            assigneeVis == Visibility.Visible,
+            tagsVis == Visibility.Visible);
 
         return new TaskRowViewModel
         {
@@ -281,6 +297,8 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
             StarGlyph = task.IsImportant ? "\uE735" : "\uE734",
             StarForeground = task.IsImportant ? TodoViewTheme.ImportantStarBrush(isDark) : muted,
             MetadataRowVisibility = hasMetadata ? Visibility.Visible : Visibility.Collapsed,
+            StatusBadge = statusBadge ?? TodoViewTheme.EmptySecondaryStatusBadge,
+            StatusBadgeVisibility = statusBadgeVis,
             MyDayForeground = TodoViewTheme.MyDayBadgeBrush(isDark),
             DueDateLabel = dueLabel,
             DueDateVisibility = dueVis,

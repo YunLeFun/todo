@@ -465,10 +465,34 @@ public sealed partial class DesktopWidgetWindow : Window
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
 
-        if (rowVm.DueDateVisibility == Visibility.Visible || rowVm.TagsVisibility == Visibility.Visible)
+        var hasStatus = rowVm.StatusBadgeVisibility == Visibility.Visible;
+        var hasDue = rowVm.DueDateVisibility == Visibility.Visible;
+        var hasTags = rowVm.TagsVisibility == Visibility.Visible;
+        var maxTags = (hasStatus, hasDue) switch
         {
-            var metaRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            if (rowVm.DueDateVisibility == Visibility.Visible)
+            (true, true) => 0,
+            (true, false) => 1,
+            _ => 2,
+        };
+        if (hasStatus || hasDue || (hasTags && maxTags > 0))
+        {
+            var metaRow = new FlowWrapPanel { HorizontalSpacing = 6, VerticalSpacing = 4 };
+            if (hasStatus)
+            {
+                var statusContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3 };
+                statusContent.Children.Add(new FontIcon { Glyph = rowVm.StatusBadge.Glyph, FontSize = 10, Foreground = rowVm.StatusBadge.ForegroundBrush, VerticalAlignment = VerticalAlignment.Center });
+                statusContent.Children.Add(new TextBlock { Text = rowVm.StatusBadge.Label, FontSize = 10, Foreground = rowVm.StatusBadge.ForegroundBrush, VerticalAlignment = VerticalAlignment.Center });
+                var statusBorder = new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(5, 1, 5, 1),
+                    Background = rowVm.StatusBadge.BackgroundBrush,
+                    Child = statusContent,
+                };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(statusBorder, $"状态：{rowVm.StatusBadge.Label}");
+                metaRow.Children.Add(statusBorder);
+            }
+            if (hasDue)
             {
                 var dueStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
                 dueStack.Children.Add(new FontIcon { Glyph = "\uE787", FontSize = 10, Foreground = rowVm.DueDateForeground });
@@ -480,13 +504,21 @@ public sealed partial class DesktopWidgetWindow : Window
                 });
                 metaRow.Children.Add(dueStack);
             }
-            if (rowVm.TagsVisibility == Visibility.Visible)
+            if (hasTags && maxTags > 0)
             {
-                foreach (var badge in rowVm.TagBadges.Take(2))
+                foreach (var badge in rowVm.TagBadges.Take(maxTags))
                 {
                     var pillContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3 };
                     pillContent.Children.Add(new Ellipse { Width = 5, Height = 5, Fill = badge.DotBrush, VerticalAlignment = VerticalAlignment.Center });
-                    pillContent.Children.Add(new TextBlock { Text = badge.Label, FontSize = 10, Foreground = badge.ForegroundBrush, VerticalAlignment = VerticalAlignment.Center });
+                    pillContent.Children.Add(new TextBlock
+                    {
+                        Text = badge.Label,
+                        FontSize = 10,
+                        Foreground = badge.ForegroundBrush,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        MaxWidth = 84,
+                    });
                     metaRow.Children.Add(new Border
                     {
                         CornerRadius = new CornerRadius(8),
@@ -502,7 +534,7 @@ public sealed partial class DesktopWidgetWindow : Window
         var openBtn = new Button
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Left,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Background = TodoViewTheme.TransparentBrush,
             BorderThickness = new Thickness(0),
             Padding = new Thickness(2, 0, 2, 0),

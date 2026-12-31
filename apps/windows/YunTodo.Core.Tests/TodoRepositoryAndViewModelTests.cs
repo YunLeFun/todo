@@ -994,4 +994,44 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
                 Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public void TodoStatusPresentation_And_TaskItemStatus_WorkAsSpecified()
+    {
+        Assert.Equal("未开始", TodoStatusPresentation.GetDisplayLabel(TodoStatus.NotStarted));
+        Assert.Equal("进行中", TodoStatusPresentation.GetDisplayLabel(TodoStatus.InProgress));
+        Assert.Equal("已完成", TodoStatusPresentation.GetDisplayLabel(TodoStatus.Completed));
+        Assert.Equal("等待他人", TodoStatusPresentation.GetDisplayLabel(TodoStatus.WaitingOnOthers));
+        Assert.Equal("已推迟", TodoStatusPresentation.GetDisplayLabel(TodoStatus.Deferred));
+
+        Assert.Null(TodoStatusPresentation.GetSecondaryBadgeLabel(TodoStatus.NotStarted));
+        Assert.Null(TodoStatusPresentation.GetSecondaryBadgeLabel(TodoStatus.Completed));
+        Assert.Equal("进行中", TodoStatusPresentation.GetSecondaryBadgeLabel(TodoStatus.InProgress));
+        Assert.Equal("等待他人", TodoStatusPresentation.GetSecondaryBadgeLabel(TodoStatus.WaitingOnOthers));
+        Assert.Equal("已推迟", TodoStatusPresentation.GetSecondaryBadgeLabel(TodoStatus.Deferred));
+
+        Assert.False(TodoStatusPresentation.HasSecondaryBadge(TodoStatus.NotStarted));
+        Assert.False(TodoStatusPresentation.HasSecondaryBadge(TodoStatus.Completed));
+        Assert.True(TodoStatusPresentation.HasSecondaryBadge(TodoStatus.InProgress));
+        Assert.True(TodoStatusPresentation.HasSecondaryBadge(TodoStatus.WaitingOnOthers));
+        Assert.True(TodoStatusPresentation.HasSecondaryBadge(TodoStatus.Deferred));
+
+        Assert.Equal(TodoStatus.InProgress, TodoStatusPresentation.ResolveDisplayedStatus(TodoStatus.InProgress, isVisuallyCompleted: false));
+        Assert.Equal(TodoStatus.Completed, TodoStatusPresentation.ResolveDisplayedStatus(TodoStatus.InProgress, isVisuallyCompleted: true));
+        Assert.Equal(TodoStatus.Completed, TodoStatusPresentation.ResolveDisplayedStatus(TodoStatus.WaitingOnOthers, isVisuallyCompleted: true));
+        Assert.Equal(TodoStatus.Completed, TodoStatusPresentation.ResolveDisplayedStatus(TodoStatus.Deferred, isVisuallyCompleted: true));
+
+        Assert.False(TodoStatusPresentation.HasTaskRowMetadata(TodoStatus.NotStarted, false, false));
+        Assert.False(TodoStatusPresentation.HasTaskRowMetadata(TodoStatus.Completed, false, false));
+        Assert.True(TodoStatusPresentation.HasTaskRowMetadata(TodoStatus.InProgress, false, false));
+        Assert.True(TodoStatusPresentation.HasTaskRowMetadata(TodoStatus.Deferred, false, false));
+        Assert.True(TodoStatusPresentation.HasTaskRowMetadata(TodoStatus.NotStarted, false, true));
+
+        var item = new TodoTaskItem(
+            Id: "task-status-test",
+            Value: new TodoTaskValue { Title = "状态测试", Status = TodoStatus.WaitingOnOthers },
+            Version: 1,
+            UpdatedAt: "2026-12-31T00:00:00Z");
+        Assert.Equal(TodoStatus.WaitingOnOthers, item.Status);
+    }
 }

@@ -561,4 +561,21 @@ public sealed class SharedListsTests : IAsyncLifetime
         Assert.Equal(2, projected.ChecklistItems!.Count);
         Assert.NotEqual(projected.ChecklistItems[0].Id, projected.ChecklistItems[1].Id);
     }
+
+    [Fact]
+    public void SharedTaskRecordSubtitleText_ShowsOnlyActiveSubStatuses()
+    {
+        static SharedTaskRecord Make(TodoStatus status) => new()
+        {
+            Id = "shared-status-1",
+            Version = 1,
+            Value = new SharedTaskValue { Title = "共享任务", Status = status },
+        };
+
+        Assert.Equal("", Make(TodoStatus.NotStarted).SubtitleText);
+        Assert.Equal("", Make(TodoStatus.Completed).SubtitleText);
+        Assert.Equal("进行中", Make(TodoStatus.InProgress).SubtitleText);
+        Assert.Equal("等待他人", Make(TodoStatus.WaitingOnOthers).SubtitleText);
+        Assert.Equal("已推迟", Make(TodoStatus.Deferred).SubtitleText);
+    }
 }

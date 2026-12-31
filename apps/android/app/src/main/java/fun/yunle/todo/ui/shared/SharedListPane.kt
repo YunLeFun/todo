@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.TodoDateUtils
+import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.shared.SharedCopyProjection
 import `fun`.yunle.todo.data.shared.SharedListMember
@@ -86,6 +87,7 @@ import `fun`.yunle.todo.data.shared.SharedTaskValue
 import `fun`.yunle.todo.ui.CompletedSectionToggleHeader
 import `fun`.yunle.todo.ui.SwipeToDeleteContainer
 import `fun`.yunle.todo.ui.TaskCardShell
+import `fun`.yunle.todo.ui.TaskStatusBadge
 import `fun`.yunle.todo.ui.TaskTagChip
 import `fun`.yunle.todo.ui.theme.ImportantAmber
 import kotlinx.coroutines.Job
@@ -981,7 +983,7 @@ fun SharedListPane(
                                 if (bucket.items.isEmpty()) {
                                     item(key = "shared_group_empty_${bucket.id}") {
                                         Text(
-                                            text = "暂无进行中待办，点击「在此分组新建」可直接归档到此分组。",
+                                            text = "暂无未完成待办，点击「在此分组新建」可直接归档到此分组。",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1092,6 +1094,7 @@ fun SharedListPane(
                                         SharedTaskCard(
                                             task = task,
                                             membersByUid = membersByUid,
+                                            completedOverride = (task.value?.isCompleted == true) || (task.id in optimisticCompletedIds),
                                             onToggleComplete = {
                                                 val valNow = task.value ?: return@SharedTaskCard
                                                 val toggled = valNow.copy(status = "notStarted")
@@ -1242,6 +1245,7 @@ private fun SharedTaskCard(
 ) {
     val value = task.value ?: return
     val completed = completedOverride ?: value.isCompleted
+    val displayedStatus = TodoStatus.resolveDisplayStatus(value.todoStatus, isVisuallyCompleted = completed)
     val important = value.isImportant
     val checklistTotal = value.checklistItems?.size ?: 0
     val checklistDone = value.checklistItems?.count { it.isChecked } ?: 0
@@ -1267,6 +1271,7 @@ private fun SharedTaskCard(
         onClick = onClick,
         hasMeta = true,
         metaContent = {
+            TaskStatusBadge(status = displayedStatus)
             if (assigneeUid != null && assigneeName != null) {
                 Surface(
                     color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),

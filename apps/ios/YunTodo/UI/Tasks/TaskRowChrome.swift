@@ -305,3 +305,60 @@ struct TaskCompletedLandedRowModifier: ViewModifier {
     }
 }
 #endif
+
+struct TaskStatusBadge: View {
+    let status: TodoStatus
+    var compact: Bool = false
+
+    #if os(macOS)
+    @Environment(\.backgroundProminence) private var backgroundProminence
+    #endif
+
+    var body: some View {
+        if let label = status.secondaryStatusLabel,
+           let symbol = status.secondaryStatusSymbolName
+        {
+            HStack(spacing: 3) {
+                Image(systemName: symbol)
+                    .font(compact ? .caption2 : .caption)
+                Text(label)
+                    .font(compact ? .caption2.weight(.medium) : .caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(foregroundColor)
+            .padding(.horizontal, compact ? 6 : 8)
+            .padding(.vertical, compact ? 1.5 : 2.5)
+            .background(backgroundColor, in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("状态：\(label)")
+            .accessibilityIdentifier("task_status_badge_\(status.rawValue)")
+        }
+    }
+
+    private var tintColor: Color {
+        switch status {
+        case .inProgress: TodoColors.statusInProgress
+        case .waitingOnOthers: TodoColors.statusWaitingOnOthers
+        case .deferred: TodoColors.statusDeferred
+        case .notStarted, .completed: .secondary
+        }
+    }
+
+    private var foregroundColor: Color {
+        #if os(macOS)
+        return backgroundProminence == .increased ? .primary : tintColor
+        #else
+        return tintColor
+        #endif
+    }
+
+    private var backgroundColor: Color {
+        switch status {
+        case .inProgress: TodoColors.statusInProgress.opacity(0.13)
+        case .waitingOnOthers: TodoColors.statusWaitingOnOthers.opacity(0.15)
+        case .deferred: Color.secondary.opacity(0.13)
+        case .notStarted, .completed: .clear
+        }
+    }
+}

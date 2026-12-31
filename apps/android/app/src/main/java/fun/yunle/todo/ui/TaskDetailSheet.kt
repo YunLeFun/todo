@@ -97,6 +97,7 @@ import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.CompletedCleanupTimestampHelper
 import `fun`.yunle.todo.data.model.OptionalPatch
+import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.model.TodoChecklistChange
 import `fun`.yunle.todo.data.model.TodoChecklistItem
@@ -1040,6 +1041,30 @@ fun TaskDetailSheet(
                     ) {
                         Text("放弃修改并关闭")
                     }
+                }
+            }
+
+            val effectiveStatus = if (completed) {
+                TodoStatus.COMPLETED
+            } else if (task.value.isCompleted) {
+                TodoStatus.NOT_STARTED
+            } else {
+                task.value.status
+            }
+            if (effectiveStatus.secondaryStatusLabel != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "状态",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    TaskStatusBadge(
+                        status = effectiveStatus,
+                        testTag = "task_detail_status_badge",
+                    )
                 }
             }
 

@@ -956,4 +956,39 @@ nonisolated final class YunTodoMacTests: XCTestCase {
         XCTAssertEqual(resolved?.index, 1)
         XCTAssertEqual(resolved?.useUniqueId, "u1")
     }
+
+    func testSubStatusBadgesAndMetaVisibility() {
+        XCTAssertNil(TodoStatus.notStarted.secondaryStatusLabel)
+        XCTAssertNil(TodoStatus.completed.secondaryStatusLabel)
+        XCTAssertEqual(TodoStatus.inProgress.secondaryStatusLabel, "进行中")
+        XCTAssertEqual(TodoStatus.inProgress.secondaryStatusSymbolName, "play.circle")
+        XCTAssertEqual(TodoStatus.waitingOnOthers.secondaryStatusLabel, "等待他人")
+        XCTAssertEqual(TodoStatus.waitingOnOthers.secondaryStatusSymbolName, "hourglass")
+        XCTAssertEqual(TodoStatus.deferred.secondaryStatusLabel, "已推迟")
+        XCTAssertEqual(TodoStatus.deferred.secondaryStatusSymbolName, "pause.circle")
+
+        XCTAssertEqual(TodoStatus.resolvedDisplayStatus(.waitingOnOthers, isVisuallyCompleted: true), .completed)
+        XCTAssertEqual(SharedTaskValue(title: "共享", status: "deferred").todoStatus, .deferred)
+
+        XCTAssertTrue(TodoTaskRowMetaHelper.hasPersonalMeta(
+            displayedStatus: .deferred,
+            hasDue: false, hasReminder: false, hasRecurrence: false, inMyDay: false,
+            hasListTitle: false, checklistTotal: 0, hasNote: false, linkCount: 0,
+            hasTags: false, hasDeferredError: false
+        ))
+        XCTAssertTrue(TodoTaskRowMetaHelper.hasPersonalMeta(
+            displayedStatus: .notStarted,
+            hasDue: false, hasReminder: false, hasRecurrence: false, inMyDay: false,
+            hasListTitle: false, checklistTotal: 0, hasNote: false, linkCount: 0,
+            hasTags: false, hasDeferredError: true
+        ))
+        XCTAssertFalse(TodoTaskRowMetaHelper.hasSharedMeta(
+            displayedStatus: .completed,
+            hasDue: false, hasAssignee: false, hasChecklist: false, hasTags: false
+        ))
+        XCTAssertTrue(TodoTaskRowMetaHelper.hasSharedMeta(
+            displayedStatus: .inProgress,
+            hasDue: false, hasAssignee: false, hasChecklist: false, hasTags: false
+        ))
+    }
 }

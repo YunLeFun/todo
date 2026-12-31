@@ -247,6 +247,16 @@ struct TaskDetailSheet: View {
                     }
                     .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8))
 
+                    let effectiveStatus: TodoStatus = completed
+                        ? .completed
+                        : (task.value.isCompleted ? .notStarted : task.value.status)
+                    if effectiveStatus.secondaryStatusLabel != nil {
+                        LabeledContent("状态") {
+                            TaskStatusBadge(status: effectiveStatus)
+                        }
+                        .accessibilityIdentifier("task_detail_status_badge")
+                    }
+
                     if let draft = writingDraftURL(in: noteText) {
                         Button("回到云栈继续写") {
                             flushAndDismiss(returningTo: draft)

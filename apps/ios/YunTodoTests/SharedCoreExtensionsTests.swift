@@ -639,4 +639,76 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
         XCTAssertTrue(localTodayUtcTask.value.isCompletedToday(today: today, calendar: localCal))
         XCTAssertTrue(localTodayUtcTask.value.matchesMyDayStrategy(.includeOverdue, today: today))
     }
+
+    func testTodoStatusBadgeMetadataAndRowMetaHelper() {
+        XCTAssertEqual(TodoStatus.notStarted.displayLabel, "未开始")
+        XCTAssertEqual(TodoStatus.inProgress.displayLabel, "进行中")
+        XCTAssertEqual(TodoStatus.completed.displayLabel, "已完成")
+        XCTAssertEqual(TodoStatus.waitingOnOthers.displayLabel, "等待他人")
+        XCTAssertEqual(TodoStatus.deferred.displayLabel, "已推迟")
+
+        XCTAssertNil(TodoStatus.notStarted.secondaryStatusLabel)
+        XCTAssertNil(TodoStatus.completed.secondaryStatusLabel)
+        XCTAssertEqual(TodoStatus.inProgress.secondaryStatusLabel, "进行中")
+        XCTAssertEqual(TodoStatus.waitingOnOthers.secondaryStatusLabel, "等待他人")
+        XCTAssertEqual(TodoStatus.deferred.secondaryStatusLabel, "已推迟")
+
+        XCTAssertNil(TodoStatus.notStarted.secondaryStatusSymbolName)
+        XCTAssertNil(TodoStatus.completed.secondaryStatusSymbolName)
+        XCTAssertEqual(TodoStatus.inProgress.secondaryStatusSymbolName, "play.circle")
+        XCTAssertEqual(TodoStatus.waitingOnOthers.secondaryStatusSymbolName, "hourglass")
+        XCTAssertEqual(TodoStatus.deferred.secondaryStatusSymbolName, "pause.circle")
+
+        XCTAssertEqual(TodoStatus.resolvedDisplayStatus(.inProgress, isVisuallyCompleted: false), .inProgress)
+        XCTAssertEqual(TodoStatus.resolvedDisplayStatus(.inProgress, isVisuallyCompleted: true), .completed)
+        XCTAssertEqual(TodoStatus.resolvedDisplayStatus(.waitingOnOthers, isVisuallyCompleted: true), .completed)
+        XCTAssertEqual(TodoStatus.resolvedDisplayStatus(.deferred, isVisuallyCompleted: true), .completed)
+
+        XCTAssertEqual(SharedTaskValue(title: "a", status: "notStarted").todoStatus, .notStarted)
+        XCTAssertEqual(SharedTaskValue(title: "b", status: "inProgress").todoStatus, .inProgress)
+        XCTAssertEqual(SharedTaskValue(title: "c", status: "waitingOnOthers").todoStatus, .waitingOnOthers)
+        XCTAssertEqual(SharedTaskValue(title: "d", status: "deferred").todoStatus, .deferred)
+        XCTAssertEqual(SharedTaskValue(title: "e", status: "completed").todoStatus, .completed)
+        XCTAssertEqual(SharedTaskValue(title: "f", status: "unknownStatus").todoStatus, .notStarted)
+
+        XCTAssertFalse(TodoTaskRowMetaHelper.hasPersonalMeta(
+            displayedStatus: .notStarted,
+            hasDue: false, hasReminder: false, hasRecurrence: false, inMyDay: false,
+            hasListTitle: false, checklistTotal: 0, hasNote: false, linkCount: 0,
+            hasTags: false, hasDeferredError: false
+        ))
+        XCTAssertFalse(TodoTaskRowMetaHelper.hasPersonalMeta(
+            displayedStatus: .completed,
+            hasDue: false, hasReminder: false, hasRecurrence: false, inMyDay: false,
+            hasListTitle: false, checklistTotal: 0, hasNote: false, linkCount: 0,
+            hasTags: false, hasDeferredError: false
+        ))
+        XCTAssertTrue(TodoTaskRowMetaHelper.hasPersonalMeta(
+            displayedStatus: .inProgress,
+            hasDue: false, hasReminder: false, hasRecurrence: false, inMyDay: false,
+            hasListTitle: false, checklistTotal: 0, hasNote: false, linkCount: 0,
+            hasTags: false, hasDeferredError: false
+        ))
+        XCTAssertTrue(TodoTaskRowMetaHelper.hasPersonalMeta(
+            displayedStatus: .deferred,
+            hasDue: false, hasReminder: false, hasRecurrence: false, inMyDay: false,
+            hasListTitle: false, checklistTotal: 0, hasNote: false, linkCount: 0,
+            hasTags: false, hasDeferredError: false
+        ))
+        XCTAssertTrue(TodoTaskRowMetaHelper.hasPersonalMeta(
+            displayedStatus: .notStarted,
+            hasDue: false, hasReminder: false, hasRecurrence: false, inMyDay: false,
+            hasListTitle: false, checklistTotal: 0, hasNote: false, linkCount: 0,
+            hasTags: false, hasDeferredError: true
+        ))
+
+        XCTAssertFalse(TodoTaskRowMetaHelper.hasSharedMeta(
+            displayedStatus: .notStarted,
+            hasDue: false, hasAssignee: false, hasChecklist: false, hasTags: false
+        ))
+        XCTAssertTrue(TodoTaskRowMetaHelper.hasSharedMeta(
+            displayedStatus: .waitingOnOthers,
+            hasDue: false, hasAssignee: false, hasChecklist: false, hasTags: false
+        ))
+    }
 }

@@ -382,3 +382,45 @@ nonisolated struct TodoBadgeSnapshot: Codable, Equatable, Sendable {
         )
     }
 }
+
+nonisolated enum TodoTaskRowMetaHelper {
+    static func hasPersonalMeta(
+        displayedStatus: TodoStatus,
+        hasDue: Bool,
+        hasReminder: Bool,
+        hasRecurrence: Bool,
+        inMyDay: Bool,
+        hasListTitle: Bool,
+        checklistTotal: Int,
+        hasNote: Bool,
+        linkCount: Int,
+        hasTags: Bool,
+        hasDeferredError: Bool
+    ) -> Bool {
+        displayedStatus.secondaryStatusLabel != nil
+            || hasDue
+            || hasReminder
+            || hasRecurrence
+            || inMyDay
+            || hasListTitle
+            || checklistTotal > 0
+            || hasNote
+            || linkCount > 0
+            || hasTags
+            || hasDeferredError
+    }
+
+    static func hasSharedMeta(
+        displayedStatus: TodoStatus,
+        hasDue: Bool,
+        hasAssignee: Bool,
+        hasChecklist: Bool,
+        hasTags: Bool
+    ) -> Bool {
+        displayedStatus.secondaryStatusLabel != nil
+            || hasDue
+            || hasAssignee
+            || hasChecklist
+            || hasTags
+    }
+}

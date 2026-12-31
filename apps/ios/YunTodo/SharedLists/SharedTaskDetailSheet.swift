@@ -253,6 +253,16 @@ struct SharedTaskDetailSheet: View {
                         .accessibilityLabel(importance == "high" ? "取消重要" : "设为重要")
                     }
                     .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+
+                    let effectiveStatus: TodoStatus = didEditStatus
+                        ? (isCompleted ? .completed : .notStarted)
+                        : TodoStatus.fromWire(originalStatus)
+                    if effectiveStatus.secondaryStatusLabel != nil {
+                        LabeledContent("状态") {
+                            TaskStatusBadge(status: effectiveStatus)
+                        }
+                        .accessibilityIdentifier("shared_task_detail_status_badge")
+                    }
                 }
 
                 Section("协作与排期") {

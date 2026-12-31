@@ -161,6 +161,7 @@ import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
 import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.data.model.TodoSortMode
+import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.data.model.sortActiveTasks
 import `fun`.yunle.todo.ui.theme.ImportantAmber
@@ -3123,6 +3124,7 @@ internal fun TaskRowCard(
     deferredError: String? = null,
 ) {
     val completed = task.value.isCompleted
+    val displayedStatus = TodoStatus.resolveDisplayStatus(task.value.status, isVisuallyCompleted = completed)
     val dueDisplay = remember(task.value.dueDateKey, today) {
         TodoDateUtils.formatDueDisplay(task.value.dueDateKey, today)
     }
@@ -3149,16 +3151,19 @@ internal fun TaskRowCard(
     }
     val recurrenceLabel = task.value.recurrence?.displayLabel
 
-    val hasMeta = dueDisplay != null ||
-        reminderLabel != null ||
-        recurrenceLabel != null ||
-        !listTitle.isNullOrBlank() ||
-        hasNote ||
-        checklistTotal > 0 ||
-        attachmentCount > 0 ||
-        safeLinkCount > 0 ||
-        taskTags.isNotEmpty() ||
-        !deferredError.isNullOrBlank()
+    val hasMeta = hasPersonalTaskMeta(
+        displayedStatus = displayedStatus,
+        hasDue = dueDisplay != null,
+        hasReminder = reminderLabel != null,
+        hasRecurrence = recurrenceLabel != null,
+        hasListTitle = !listTitle.isNullOrBlank(),
+        hasNote = hasNote,
+        checklistTotal = checklistTotal,
+        attachmentCount = attachmentCount,
+        safeLinkCount = safeLinkCount,
+        hasTags = taskTags.isNotEmpty(),
+        hasDeferredError = !deferredError.isNullOrBlank(),
+    )
 
     TaskCardShell(
         title = task.value.title,
@@ -3214,6 +3219,7 @@ internal fun TaskRowCard(
             null
         },
         metaContent = {
+            TaskStatusBadge(status = displayedStatus)
             if (dueDisplay != null) {
                 val dueColor = when {
                     completed -> MaterialTheme.colorScheme.onSurfaceVariant

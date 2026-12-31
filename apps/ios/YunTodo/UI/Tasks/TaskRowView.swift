@@ -51,6 +51,7 @@ struct TaskRowView: View {
     var body: some View {
         let isCompleted = task.value.isCompleted
         let isVisuallyCompleted = isCompleted || isLingeringCompleted
+        let displayedStatus = TodoStatus.resolvedDisplayStatus(task.value.status, isVisuallyCompleted: isVisuallyCompleted)
         let dueDisplay = TodoDateUtils.formatDueDisplay(task.value.dueDateKey)
         let reminderDisplay = TodoDateUtils.formatTaskRemindersDisplay(
             for: task.value,
@@ -65,16 +66,19 @@ struct TaskRowView: View {
         let tags = TodoTagHelper.readTaskTags(task.value.tags)
 
         let hasDeferredError = !(deferredError?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let hasMeta = dueDisplay != nil
-            || reminderDisplay != nil
-            || recurrenceLabel != nil
-            || inMyDay
-            || (showListChip && listTitle != nil)
-            || checklistTotal > 0
-            || hasNote
-            || linkCount > 0
-            || !tags.isEmpty
-            || hasDeferredError
+        let hasMeta = TodoTaskRowMetaHelper.hasPersonalMeta(
+            displayedStatus: displayedStatus,
+            hasDue: dueDisplay != nil,
+            hasReminder: reminderDisplay != nil,
+            hasRecurrence: recurrenceLabel != nil,
+            inMyDay: inMyDay,
+            hasListTitle: showListChip && listTitle != nil,
+            checklistTotal: checklistTotal,
+            hasNote: hasNote,
+            linkCount: linkCount,
+            hasTags: !tags.isEmpty,
+            hasDeferredError: hasDeferredError
+        )
 
         TaskRowChrome(
             title: task.value.title,
@@ -91,6 +95,7 @@ struct TaskRowView: View {
             onTap: onTap
         ) {
             FlowMetaRow(
+                displayedStatus: displayedStatus,
                 dueDisplay: dueDisplay,
                 reminderDisplay: reminderDisplay,
                 recurrenceLabel: recurrenceLabel,
@@ -110,6 +115,7 @@ struct TaskRowView: View {
 }
 
 private struct FlowMetaRow: View {
+    let displayedStatus: TodoStatus
     let dueDisplay: DueDisplay?
     let reminderDisplay: String?
     let recurrenceLabel: String?
@@ -126,6 +132,10 @@ private struct FlowMetaRow: View {
 
     var body: some View {
         FlowLayout(spacing: 8, lineSpacing: 4) {
+            if displayedStatus.secondaryStatusLabel != nil {
+                TaskStatusBadge(status: displayedStatus, compact: true)
+            }
+
             if inMyDay {
                 metaTag("我的一天", systemImage: "sun.max", tint: TodoColors.accent)
             }
