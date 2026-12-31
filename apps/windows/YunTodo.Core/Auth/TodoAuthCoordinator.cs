@@ -26,6 +26,14 @@ public sealed class TodoAuthCoordinator : IDisposable
 
     public const string SubjectHeaderName = "Yunle-Todo-Subject";
 
+    private static readonly TimeSpan[] DefaultRefreshRetryDelays =
+    [
+        TimeSpan.FromMilliseconds(400),
+        TimeSpan.FromMilliseconds(1200),
+    ];
+
+    private static readonly TimeSpan DefaultRefreshRetryBudget = TimeSpan.FromSeconds(22);
+
     private static readonly ConditionalWeakTable<YunleAuthClient, AuthSessionTracker> SessionTrackers = new();
 
     private sealed class AuthSessionTracker
@@ -36,6 +44,11 @@ public sealed class TodoAuthCoordinator : IDisposable
         private readonly HashSet<Task> _activeTokenTasks = [];
         private bool _isShuttingDown;
         private (string Subject, AuthReauthReason Reason)? _lastReauthReason;
+
+        public IReadOnlyList<TimeSpan> RefreshRetryDelays { get; set; } = DefaultRefreshRetryDelays;
+        public TimeSpan RefreshRetryBudget { get; set; } = DefaultRefreshRetryBudget;
+        public Func<long> NowMs { get; set; } = static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        public Func<TimeSpan, Task> DelayAsync { get; set; } = static d => Task.Delay(d);
 
         public event EventHandler<(string Subject, AuthReauthReason Reason)>? ReauthReasonClassified;
 
@@ -241,11 +254,14 @@ public sealed class TodoAuthCoordinator : IDisposable
         IAuthSessionStorage? storage = null,
         HttpClient? httpClient = null,
         Func<long>? nowMs = null,
-        string? reauthReasonStorePath = null)
+        string? reauthReasonStorePath = null,
+        IReadOnlyList<TimeSpan>? refreshRetryDelays = null,
+        TimeSpan? refreshRetryBudget = null,
+        Func<TimeSpan, Task>? refreshRetryDelayAsync = null)
     {
         Deployment = deployment;
         _ownsHttpClient = httpClient is null;
-        _httpClient = httpClient ?? new HttpClient();
+        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
         _reauthReasonStorePath = reauthReasonStorePath;
         if (storage is not null)
         {
@@ -260,6 +276,14 @@ public sealed class TodoAuthCoordinator : IDisposable
             nowMs: nowMs);
         AuthClient.SnapshotChanged += InvalidateAccountReads;
         _tracker = SessionTrackers.GetValue(AuthClient, static c => new AuthSessionTracker(c));
+        if (refreshRetryDelays is not null)
+            _tracker.RefreshRetryDelays = refreshRetryDelays;
+        if (refreshRetryBudget.HasValue)
+            _tracker.RefreshRetryBudget = refreshRetryBudget.Value;
+        if (nowMs is not null)
+            _tracker.NowMs = nowMs;
+        if (refreshRetryDelayAsync is not null)
+            _tracker.DelayAsync = refreshRetryDelayAsync;
         _tracker.ReauthReasonClassified += OnTrackerReauthReasonClassified;
     }
 
@@ -320,7 +344,7 @@ public sealed class TodoAuthCoordinator : IDisposable
 
         // Detach underlying token refresh from caller cancellation so an aborted caller cannot drop a rotated refresh token.
         if (!tracker.TryRegisterTokenAcquisition(
-            () => RunDetachedAcquisitionAsync(authClient, tracker, expectedSubject, forceRefresh),
+            () => RunDetachedAcquisitionAsync(authClient, tracker, genBefore, expectedSubject, forceRefresh),
             out var trackedTask)
             || trackedTask is null)
         {
@@ -354,27 +378,80 @@ public sealed class TodoAuthCoordinator : IDisposable
     private static async Task<string> RunDetachedAcquisitionAsync(
         YunleAuthClient authClient,
         AuthSessionTracker tracker,
+        long genBefore,
         string expectedSubject,
         bool forceRefresh)
     {
-        try
+        var delays = tracker.RefreshRetryDelays;
+        var budgetMs = Math.Max(0L, (long)tracker.RefreshRetryBudget.TotalMilliseconds);
+        var startedAtMs = tracker.NowMs();
+        var attempt = 0;
+
+        while (true)
         {
-            return await authClient.GetValidAccessTokenAsync(forceRefresh, CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (YunleAuthException ex) when (TodoAuthErrorMessages.IsTerminalRefreshFailure(ex))
-        {
-            // Transitioning to ReauthRequired increments tracker.Generation, so validate by subject/status instead.
-            var snap = authClient.CurrentSnapshot;
-            var stillSameOrEndedForSubject =
-                (snap.Status == AuthSessionStatus.ReauthRequired
-                    && (string.IsNullOrEmpty(snap.Subject) || string.Equals(snap.Subject, expectedSubject, StringComparison.Ordinal)))
-                || (snap.Status == AuthSessionStatus.Authenticated
-                    && string.Equals(snap.Subject, expectedSubject, StringComparison.Ordinal));
-            if (stillSameOrEndedForSubject)
+            try
             {
-                tracker.SetReauthReason(expectedSubject, TodoAuthErrorMessages.ClassifyRefreshFailure(ex));
+                return await authClient.GetValidAccessTokenAsync(forceRefresh, CancellationToken.None).ConfigureAwait(false);
             }
-            throw;
+            catch (YunleAuthException ex) when (ex.Code == YunleAuthErrorCode.NetworkError)
+            {
+                if (!await TryWaitForRefreshRetryAsync(tracker, genBefore, expectedSubject, delays, budgetMs, startedAtMs, attempt).ConfigureAwait(false))
+                    throw;
+                attempt++;
+            }
+            catch (OperationCanceledException)
+            {
+                // Because CancellationToken.None is passed to GetValidAccessTokenAsync, this indicates HttpClient.Timeout.
+                if (!await TryWaitForRefreshRetryAsync(tracker, genBefore, expectedSubject, delays, budgetMs, startedAtMs, attempt).ConfigureAwait(false))
+                    throw;
+                attempt++;
+            }
+            catch (YunleAuthException ex) when (TodoAuthErrorMessages.IsTerminalRefreshFailure(ex))
+            {
+                // Transitioning to ReauthRequired increments tracker.Generation, so validate by subject/status instead.
+                var snap = authClient.CurrentSnapshot;
+                var stillSameOrEndedForSubject =
+                    (snap.Status == AuthSessionStatus.ReauthRequired
+                        && (string.IsNullOrEmpty(snap.Subject) || string.Equals(snap.Subject, expectedSubject, StringComparison.Ordinal)))
+                    || (snap.Status == AuthSessionStatus.Authenticated
+                        && string.Equals(snap.Subject, expectedSubject, StringComparison.Ordinal));
+                if (stillSameOrEndedForSubject)
+                {
+                    tracker.SetReauthReason(expectedSubject, TodoAuthErrorMessages.ClassifyRefreshFailure(ex));
+                }
+                throw;
+            }
+        }
+
+        async Task<bool> TryWaitForRefreshRetryAsync(
+            AuthSessionTracker sessionTracker,
+            long expectedGeneration,
+            string subject,
+            IReadOnlyList<TimeSpan> retryDelays,
+            long maxBudgetMs,
+            long startMs,
+            int currentAttempt)
+        {
+            if (currentAttempt >= retryDelays.Count)
+                return false;
+            var currentSnap = authClient.CurrentSnapshot;
+            if (sessionTracker.Generation != expectedGeneration
+                || currentSnap.Status != AuthSessionStatus.Authenticated
+                || !string.Equals(currentSnap.Subject, subject, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            var delay = retryDelays[currentAttempt];
+            var delayMs = Math.Max(0L, (long)delay.TotalMilliseconds);
+            var elapsedMs = Math.Max(0L, sessionTracker.NowMs() - startMs);
+            if (elapsedMs > maxBudgetMs || delayMs > maxBudgetMs - elapsedMs)
+                return false;
+            if (delay > TimeSpan.Zero)
+                await sessionTracker.DelayAsync(delay).ConfigureAwait(false);
+            var afterDelaySnap = authClient.CurrentSnapshot;
+            return sessionTracker.Generation == expectedGeneration
+                && afterDelaySnap.Status == AuthSessionStatus.Authenticated
+                && string.Equals(afterDelaySnap.Subject, subject, StringComparison.Ordinal);
         }
     }
 

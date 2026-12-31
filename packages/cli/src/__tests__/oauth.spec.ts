@@ -378,4 +378,135 @@ describe('oauth', () => {
     })).rejects.toMatchObject({ status: 409, code: 'session_changed' })
     expect(await store.get(key)).toBeNull()
   })
+
+  it('retries transient transport failures within budget and never retries HTTP errors', async () => {
+    const dir = makeTempDir()
+    const store = new FileCredentialStore({
+      filePath: join(dir, 'creds.json'),
+      lockPath: join(dir, 'creds.lock'),
+    })
+    const config = resolveAuthConfig({
+      authOrigin: 'http://127.0.0.1:19999',
+      apiOrigin: 'http://127.0.0.1:19998',
+      clientId: 'todo-cli',
+    })
+    const key = buildProfileKey(config.authOrigin, config.apiOrigin, config.clientId)
+    const lockPath = join(dir, 'refresh.lock')
+    const baseSession = {
+      uid: 'uid-cli-1',
+      sessionId: 'sess-cli-1',
+      issuer: `${config.authOrigin}/api/auth`,
+      authOrigin: config.authOrigin,
+      apiOrigin: config.apiOrigin,
+      clientId: config.clientId,
+      accessToken: 'at-old',
+      refreshToken: 'rt-1',
+      expiresAt: 0,
+      scope: 'openid offline_access todos:read todos:write',
+    }
+
+    // 1. Network rejection recovers on attempt 2 with identical refresh_token.
+    await store.set(key, baseSession)
+    const bodies: string[] = []
+    let attempt = 0
+    const sleeps: number[] = []
+    const recovered = await ensureValidSession({
+      config,
+      store,
+      lockPath,
+      now: () => 1_000,
+      retryDelaysMs: [400, 1200],
+      retryBudgetMs: 22_000,
+      sleep: async (ms) => {
+        sleeps.push(ms)
+      },
+      fetchImpl: async (_input, init) => {
+        bodies.push(String(init?.body))
+        attempt += 1
+        if (attempt === 1)
+          throw new TypeError('fetch failed')
+        return new Response(JSON.stringify({
+          access_token: 'at-2',
+          refresh_token: 'rt-2',
+          expires_in: 300,
+        }), { status: 200 })
+      },
+    })
+    expect(recovered.refreshToken).toBe('rt-2')
+    expect(attempt).toBe(2)
+    expect(bodies[0]).toBe(bodies[1])
+    expect(new URLSearchParams(bodies[0]).get('refresh_token')).toBe('rt-1')
+    expect(sleeps).toEqual([400])
+    expect((await store.get(key))?.refreshToken).toBe('rt-2')
+
+    // 2. Persistent network failure preserves credentials and returns 503 auth_unavailable.
+    await store.set(key, baseSession)
+    let persistAttempts = 0
+    await expect(ensureValidSession({
+      config,
+      store,
+      lockPath,
+      now: () => 1_000,
+      retryDelaysMs: [400, 1200],
+      retryBudgetMs: 22_000,
+      sleep: async () => {},
+      fetchImpl: async () => {
+        persistAttempts += 1
+        throw new TypeError('fetch failed')
+      },
+    })).rejects.toMatchObject({ status: 503, code: 'auth_unavailable' })
+    expect(persistAttempts).toBe(3)
+    expect((await store.get(key))?.refreshToken).toBe('rt-1')
+    expect((await store.get(key))?.requiresReauth).toBeFalsy()
+
+    // 3. HTTP 503 does NOT retry.
+    let attempts503 = 0
+    await expect(ensureValidSession({
+      config,
+      store,
+      lockPath,
+      now: () => 1_000,
+      sleep: async () => {},
+      fetchImpl: async () => {
+        attempts503 += 1
+        return new Response(JSON.stringify({ error: 'temporarily_unavailable' }), { status: 503 })
+      },
+    })).rejects.toMatchObject({ status: 503 })
+    expect(attempts503).toBe(1)
+
+    // 4. Elapsed time exceeding retryBudgetMs stops retrying.
+    let elapsed = 0
+    let budgetAttempts = 0
+    await expect(ensureValidSession({
+      config,
+      store,
+      lockPath,
+      now: () => elapsed,
+      retryDelaysMs: [400, 1200],
+      retryBudgetMs: 22_000,
+      sleep: async () => {},
+      fetchImpl: async () => {
+        budgetAttempts += 1
+        elapsed += 20_000
+        throw new TypeError('fetch failed')
+      },
+    })).rejects.toMatchObject({ status: 503, code: 'auth_unavailable' })
+    expect(budgetAttempts).toBe(2)
+
+    // 5. HTTP 400 invalid_grant does NOT retry and marks reauth required.
+    let attempts400 = 0
+    await expect(ensureValidSession({
+      config,
+      store,
+      lockPath,
+      now: () => 1_000,
+      sleep: async () => {},
+      fetchImpl: async () => {
+        attempts400 += 1
+        return new Response(JSON.stringify({ error: 'invalid_grant', error_description: 'expired' }), { status: 400 })
+      },
+    })).rejects.toMatchObject({ status: 400, code: 'invalid_grant' })
+    expect(attempts400).toBe(1)
+    expect((await store.get(key))?.requiresReauth).toBe(true)
+  })
 })

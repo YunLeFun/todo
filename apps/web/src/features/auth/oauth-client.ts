@@ -261,26 +261,72 @@ export function extractJwtScopes(accessToken: string): string[] | null {
   }
 }
 
+export interface RefreshRetryOptions {
+  delaysMs?: readonly number[]
+  maxElapsedMs?: number
+  now?: () => number
+  sleep?: (ms: number) => Promise<void>
+}
+
+const DEFAULT_REFRESH_RETRY_DELAYS_MS: readonly number[] = [400, 1200]
+const DEFAULT_REFRESH_RETRY_BUDGET_MS = 22_000
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
 /**
  * Rotate a refresh token to obtain a fresh short-lived access token via `@yunlefun/auth`.
+ * Retries only uncertain transport failures within the server's 30s reuse window.
  */
 export async function refreshAccessToken(
   config: AuthConfig,
   refreshToken: string,
   fetchImpl: typeof fetch = fetch,
+  retryOptions: RefreshRetryOptions = {},
 ): Promise<OAuthTokenResponse> {
-  try {
-    const tokens = await refreshAuthToken({
-      refreshToken,
-      clientId: config.clientId,
-      resource: config.resource,
-      issuer: resolveIssuer(config),
-      allowLocalhostHttp: isLoopbackOrigin(config.authOrigin),
-      fetch: fetchImpl,
-    })
-    return toLegacyTokenResponse(tokens)
-  }
-  catch (error) {
-    return mapTokenError(error)
+  const delaysMs = retryOptions.delaysMs ?? DEFAULT_REFRESH_RETRY_DELAYS_MS
+  const maxElapsedMs = retryOptions.maxElapsedMs ?? DEFAULT_REFRESH_RETRY_BUDGET_MS
+  const now = retryOptions.now ?? (() => Date.now())
+  const sleep = retryOptions.sleep ?? defaultSleep
+  const startedAt = now()
+  let attempt = 0
+
+  while (true) {
+    let transportFailed = false
+    const wrappedFetch: typeof fetch = async (input, init) => {
+      try {
+        return await fetchImpl(input, init)
+      }
+      catch (err) {
+        transportFailed = true
+        throw err
+      }
+    }
+
+    try {
+      const tokens = await refreshAuthToken({
+        refreshToken,
+        clientId: config.clientId,
+        resource: config.resource,
+        issuer: resolveIssuer(config),
+        allowLocalhostHttp: isLoopbackOrigin(config.authOrigin),
+        fetch: wrappedFetch,
+      })
+      return toLegacyTokenResponse(tokens)
+    }
+    catch (error) {
+      if (transportFailed && attempt < delaysMs.length) {
+        const delayMs = delaysMs[attempt]!
+        const elapsedMs = Math.max(0, now() - startedAt)
+        if (elapsedMs <= maxElapsedMs && delayMs <= maxElapsedMs - elapsedMs) {
+          attempt += 1
+          if (delayMs > 0)
+            await sleep(delayMs)
+          continue
+        }
+      }
+      return mapTokenError(error)
+    }
   }
 }

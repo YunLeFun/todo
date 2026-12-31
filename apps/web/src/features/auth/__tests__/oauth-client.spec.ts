@@ -135,4 +135,87 @@ describe('oauthClient', () => {
     expect(extractJwtScopes('opaque-token')).toBeNull()
     expect(extractJwtScopes('a.not-valid-base64!.c')).toBeNull()
   })
+
+  it('retries uncertain transport failures within budget and never retries HTTP errors', async () => {
+    const bodies: string[] = []
+    let attempt = 0
+    const sleeps: number[] = []
+    const refreshed = await refreshAccessToken(config, 'rt-transport-1', async (_input, init) => {
+      bodies.push(String(init?.body))
+      attempt += 1
+      if (attempt === 1)
+        throw new TypeError('Failed to fetch')
+      return Response.json({
+        access_token: 'at-recovered',
+        token_type: 'Bearer',
+        refresh_token: 'rt-transport-2',
+        expires_in: 300,
+      })
+    }, {
+      delaysMs: [400, 1200],
+      maxElapsedMs: 22_000,
+      now: () => 0,
+      sleep: async (ms) => {
+        sleeps.push(ms)
+      },
+    })
+    expect(refreshed.access_token).toBe('at-recovered')
+    expect(refreshed.refresh_token).toBe('rt-transport-2')
+    expect(attempt).toBe(2)
+    expect(bodies[0]).toBe(bodies[1])
+    expect(new URLSearchParams(bodies[0]).get('refresh_token')).toBe('rt-transport-1')
+    expect(sleeps).toEqual([400])
+
+    let timeoutAttempt = 0
+    const timeoutRecovered = await refreshAccessToken(config, 'rt-timeout-1', async () => {
+      timeoutAttempt += 1
+      if (timeoutAttempt === 1)
+        throw new DOMException('Timed out', 'TimeoutError')
+      return Response.json({
+        access_token: 'at-timeout-2',
+        token_type: 'Bearer',
+        refresh_token: 'rt-timeout-2',
+        expires_in: 300,
+      })
+    }, {
+      now: () => 0,
+      sleep: async () => {},
+    })
+    expect(timeoutRecovered.refresh_token).toBe('rt-timeout-2')
+    expect(timeoutAttempt).toBe(2)
+
+    let attempts400 = 0
+    await expect(refreshAccessToken(config, 'rt-400', async () => {
+      attempts400 += 1
+      return Response.json({ error: 'invalid_grant', error_description: 'expired' }, { status: 400 })
+    }, {
+      now: () => 0,
+      sleep: async () => {},
+    })).rejects.toMatchObject({ status: 400, code: 'invalid_grant' })
+    expect(attempts400).toBe(1)
+
+    let attempts503 = 0
+    await expect(refreshAccessToken(config, 'rt-503', async () => {
+      attempts503 += 1
+      return Response.json({ error: 'temporarily_unavailable' }, { status: 503 })
+    }, {
+      now: () => 0,
+      sleep: async () => {},
+    })).rejects.toMatchObject({ status: 503 })
+    expect(attempts503).toBe(1)
+
+    let elapsed = 0
+    let budgetAttempts = 0
+    await expect(refreshAccessToken(config, 'rt-budget', async () => {
+      budgetAttempts += 1
+      elapsed += 20_000
+      throw new TypeError('Failed to fetch')
+    }, {
+      delaysMs: [400, 1200],
+      maxElapsedMs: 22_000,
+      now: () => elapsed,
+      sleep: async () => {},
+    })).rejects.toMatchObject({ status: 503, code: 'token_request_failed' })
+    expect(budgetAttempts).toBe(2)
+  })
 })

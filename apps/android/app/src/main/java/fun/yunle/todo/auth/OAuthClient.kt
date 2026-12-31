@@ -9,11 +9,14 @@ import `fun`.yunle.auth.OAuthProtocol
 import `fun`.yunle.auth.YunleAuthConfig
 import `fun`.yunle.auth.YunleAuthException
 import `fun`.yunle.todo.config.TodoConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.atomic.AtomicReference
@@ -37,7 +40,15 @@ class OAuthClient(
     private val callbackScheme: String = TodoConfig.CALLBACK_SCHEME,
     private val callbackPath: String = TodoConfig.CALLBACK_PATH,
     private val connectionFactory: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
+    private val retryDelaysMs: List<Long> = DEFAULT_REFRESH_RETRY_DELAYS_MS,
+    private val refreshRetryBudgetMs: Long = DEFAULT_REFRESH_RETRY_BUDGET_MS,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val retryDelay: suspend (Long) -> Unit = { delay(it) },
 ) {
+    companion object {
+        val DEFAULT_REFRESH_RETRY_DELAYS_MS: List<Long> = listOf(300L, 800L)
+        const val DEFAULT_REFRESH_RETRY_BUDGET_MS: Long = 22_000L
+    }
     private val normalizedAuthOrigin = authOrigin.trimEnd('/')
     private val normalizedApiOrigin = apiOrigin.trimEnd('/')
     private val expectedIssuer = "$normalizedAuthOrigin/api/auth"
@@ -180,16 +191,35 @@ class OAuthClient(
     }
 
     suspend fun refreshAccessToken(refreshToken: String): OAuthTokenResponse {
-        return try {
-            val resp = sdkHttpClient.refreshAccessToken(refreshToken)
-            OAuthTokenResponse(
-                accessToken = resp.accessToken,
-                refreshToken = resp.refreshToken,
-                tokenType = resp.tokenType,
-                expiresIn = resp.expiresIn,
-            )
-        } catch (e: YunleAuthException) {
-            throw mapTokenException(e)
+        val startedAtMs = nowMs()
+        var attempt = 0
+        while (true) {
+            try {
+                val resp = sdkHttpClient.refreshAccessToken(refreshToken)
+                return OAuthTokenResponse(
+                    accessToken = resp.accessToken,
+                    refreshToken = resp.refreshToken,
+                    tokenType = resp.tokenType,
+                    expiresIn = resp.expiresIn,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: YunleAuthException) {
+                throw mapTokenException(e)
+            } catch (e: IOException) {
+                if (attempt >= retryDelaysMs.size) {
+                    throw e
+                }
+                val delayMs = retryDelaysMs[attempt]
+                val elapsedMs = (nowMs() - startedAtMs).coerceAtLeast(0L)
+                if (elapsedMs > refreshRetryBudgetMs || delayMs > refreshRetryBudgetMs - elapsedMs) {
+                    throw e
+                }
+                if (delayMs > 0L) {
+                    retryDelay(delayMs)
+                }
+                attempt += 1
+            }
         }
     }
 

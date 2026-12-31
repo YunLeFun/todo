@@ -46,9 +46,13 @@ nonisolated enum TransientNetworkRetry {
 
     static func run<T: Sendable>(
         delaysNanoseconds: [UInt64] = defaultDelaysNanoseconds,
+        maxTotalElapsedNanoseconds: UInt64? = nil,
         onResetConnections: (@Sendable () async -> Void)? = nil,
+        nowNanoseconds: @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        sleep: @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
         operation: @Sendable () async throws -> T
     ) async throws -> T {
+        let startedAt = nowNanoseconds()
         var attempt = 0
         while true {
             try Task.checkCancellation()
@@ -59,11 +63,20 @@ nonisolated enum TransientNetworkRetry {
                     throw error
                 }
                 try Task.checkCancellation()
-                await onResetConnections?()
                 let delay = delaysNanoseconds[attempt]
+                if let maxTotalElapsedNanoseconds {
+                    let now = nowNanoseconds()
+                    let elapsed = now >= startedAt ? now - startedAt : 0
+                    guard elapsed <= maxTotalElapsedNanoseconds,
+                          delay <= maxTotalElapsedNanoseconds - elapsed
+                    else {
+                        throw error
+                    }
+                }
+                await onResetConnections?()
                 attempt += 1
                 if delay > 0 {
-                    try await Task.sleep(nanoseconds: delay)
+                    try await sleep(delay)
                 }
             }
         }
@@ -78,8 +91,13 @@ nonisolated final class OAuthClient: Sendable {
     let scopes: String
     let callbackScheme: String
     let callbackPath: String
+    static let defaultRefreshRetryBudgetNanoseconds: UInt64 = 22_000_000_000
+
     private let transport: HttpTransport
     private let retryDelaysNanoseconds: [UInt64]
+    private let refreshRetryBudgetNanoseconds: UInt64
+    private let nowNanoseconds: @Sendable () -> UInt64
+    private let retrySleep: @Sendable (UInt64) async throws -> Void
     private let resetConnections: @Sendable () async -> Void
     private let sdkConfig: YunleAuthConfig
     private let sdkHttpClient: OAuthHttpClient
@@ -106,6 +124,9 @@ nonisolated final class OAuthClient: Sendable {
         callbackPath: String = TodoConfig.callbackPath,
         transport: HttpTransport? = nil,
         retryDelaysNanoseconds: [UInt64] = TransientNetworkRetry.defaultDelaysNanoseconds,
+        refreshRetryBudgetNanoseconds: UInt64 = OAuthClient.defaultRefreshRetryBudgetNanoseconds,
+        nowNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        retrySleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
         onResetConnections: (@Sendable () async -> Void)? = nil
     ) {
         self.authOrigin = authOrigin
@@ -121,6 +142,9 @@ nonisolated final class OAuthClient: Sendable {
         }
         self.transport = resolvedTransport
         self.retryDelaysNanoseconds = retryDelaysNanoseconds
+        self.refreshRetryBudgetNanoseconds = refreshRetryBudgetNanoseconds
+        self.nowNanoseconds = nowNanoseconds
+        self.retrySleep = retrySleep
         if let onResetConnections {
             self.resetConnections = onResetConnections
         } else if transport == nil {
@@ -257,7 +281,16 @@ nonisolated final class OAuthClient: Sendable {
 
     func refreshAccessToken(refreshToken: String) async throws -> OAuthTokenResponse {
         do {
-            let resp = try await sdkHttpClient.refreshAccessToken(refreshToken: refreshToken)
+            let client = sdkHttpClient
+            let resp = try await TransientNetworkRetry.run(
+                delaysNanoseconds: retryDelaysNanoseconds,
+                maxTotalElapsedNanoseconds: refreshRetryBudgetNanoseconds,
+                onResetConnections: resetConnections,
+                nowNanoseconds: nowNanoseconds,
+                sleep: retrySleep
+            ) {
+                try await client.refreshAccessToken(refreshToken: refreshToken)
+            }
             return OAuthTokenResponse(
                 accessToken: resp.accessToken,
                 refreshToken: resp.refreshToken,

@@ -500,4 +500,132 @@ public sealed class TodoAuthCoordinatorTests
         Assert.Equal(AuthSessionStatus.ReauthRequired, coordinator.AuthClient.CurrentSnapshot.Status);
         Assert.Equal(AuthReauthReason.PhoneVerificationRequired, coordinator.GetClassifiedReauthReason("uid-1"));
     }
+
+    [Fact]
+    public async Task AcquireAccessTokenRetriesTransientNetworkAndTimeoutErrorsWithinBudgetAndSkipsHttpErrors()
+    {
+        var now = 1_700_000_000_000L;
+        var config = TodoDeploymentConfig.Official.ToYunleAuthConfig();
+
+        // 1. Retries HttpRequestException (NetworkError) with identical refresh_token.
+        var storage1 = new InMemoryAuthSessionStorage();
+        await storage1.SaveSessionAsync(new PersistedAuthSession(
+            config.StorageNamespace, config.IssuerUrl, config.ClientId, config.Resource,
+            "sess-1", "uid-1", "rt-1", new AuthProfile("uid-1", "Tester", null, now), now));
+        var bodies = new List<string>();
+        var attempts1 = 0;
+        using var http1 = new HttpClient(new GatedHttpMessageHandler(async (req, _) =>
+        {
+            bodies.Add(req.Content is null ? string.Empty : await req.Content.ReadAsStringAsync());
+            attempts1++;
+            if (attempts1 == 1)
+                throw new HttpRequestException("connection reset");
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"access_token":"acc-2","refresh_token":"rt-2","token_type":"Bearer","expires_in":300}""", Encoding.UTF8, "application/json"),
+            };
+        }));
+        using var coord1 = new TodoAuthCoordinator(
+            TodoDeploymentConfig.Official, storage1, http1, () => now,
+            refreshRetryDelays: [TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(1200)],
+            refreshRetryBudget: TimeSpan.FromSeconds(22),
+            refreshRetryDelayAsync: _ => Task.CompletedTask);
+        await coord1.AuthClient.InitializeAsync();
+        var token1 = await TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(coord1.AuthClient, "uid-1", forceRefresh: true);
+        Assert.Equal("acc-2", token1);
+        Assert.Equal(2, attempts1);
+        Assert.Equal(bodies[0], bodies[1]);
+        Assert.Contains("refresh_token=rt-1", bodies[0], StringComparison.Ordinal);
+        Assert.Equal("rt-2", (await storage1.LoadSessionAsync(config.StorageNamespace))?.RefreshToken);
+
+        // 2. Retries TaskCanceledException (HttpClient.Timeout).
+        var storage2 = new InMemoryAuthSessionStorage();
+        await storage2.SaveSessionAsync(new PersistedAuthSession(
+            config.StorageNamespace, config.IssuerUrl, config.ClientId, config.Resource,
+            "sess-2", "uid-2", "rt-t1", new AuthProfile("uid-2", "Tester", null, now), now));
+        var attempts2 = 0;
+        using var http2 = new HttpClient(new GatedHttpMessageHandler((_, _) =>
+        {
+            attempts2++;
+            if (attempts2 == 1)
+                throw new TaskCanceledException("timeout");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"access_token":"acc-t2","refresh_token":"rt-t2","token_type":"Bearer","expires_in":300}""", Encoding.UTF8, "application/json"),
+            });
+        }));
+        using var coord2 = new TodoAuthCoordinator(
+            TodoDeploymentConfig.Official, storage2, http2, () => now,
+            refreshRetryDelayAsync: _ => Task.CompletedTask);
+        await coord2.AuthClient.InitializeAsync();
+        var token2 = await TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(coord2.AuthClient, "uid-2", forceRefresh: true);
+        Assert.Equal("acc-t2", token2);
+        Assert.Equal(2, attempts2);
+
+        // 3. Does NOT retry HTTP 400 invalid_grant or HTTP 503.
+        var storage3 = new InMemoryAuthSessionStorage();
+        await storage3.SaveSessionAsync(new PersistedAuthSession(
+            config.StorageNamespace, config.IssuerUrl, config.ClientId, config.Resource,
+            "sess-3", "uid-3", "rt-3", new AuthProfile("uid-3", "Tester", null, now), now));
+        var attempts400 = 0;
+        using var http400 = new HttpClient(new GatedHttpMessageHandler((_, _) =>
+        {
+            attempts400++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("""{"error":"invalid_grant","error_description":"expired"}""", Encoding.UTF8, "application/json"),
+            });
+        }));
+        using var coord400 = new TodoAuthCoordinator(
+            TodoDeploymentConfig.Official, storage3, http400, () => now,
+            refreshRetryDelayAsync: _ => Task.CompletedTask);
+        await coord400.AuthClient.InitializeAsync();
+        await Assert.ThrowsAsync<YunleAuthException>(() =>
+            TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(coord400.AuthClient, "uid-3", forceRefresh: true));
+        Assert.Equal(1, attempts400);
+
+        var storage4 = new InMemoryAuthSessionStorage();
+        await storage4.SaveSessionAsync(new PersistedAuthSession(
+            config.StorageNamespace, config.IssuerUrl, config.ClientId, config.Resource,
+            "sess-4", "uid-4", "rt-4", new AuthProfile("uid-4", "Tester", null, now), now));
+        var attempts503 = 0;
+        using var http503 = new HttpClient(new GatedHttpMessageHandler((_, _) =>
+        {
+            attempts503++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new StringContent("""{"error":"temporarily_unavailable"}""", Encoding.UTF8, "application/json"),
+            });
+        }));
+        using var coord503 = new TodoAuthCoordinator(
+            TodoDeploymentConfig.Official, storage4, http503, () => now,
+            refreshRetryDelayAsync: _ => Task.CompletedTask);
+        await coord503.AuthClient.InitializeAsync();
+        await Assert.ThrowsAsync<YunleAuthException>(() =>
+            TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(coord503.AuthClient, "uid-4", forceRefresh: true));
+        Assert.Equal(1, attempts503);
+
+        // 4. Stops retrying once elapsed time exceeds refreshRetryBudget.
+        var clockMs = 1_700_000_000_000L;
+        var storage5 = new InMemoryAuthSessionStorage();
+        await storage5.SaveSessionAsync(new PersistedAuthSession(
+            config.StorageNamespace, config.IssuerUrl, config.ClientId, config.Resource,
+            "sess-5", "uid-5", "rt-5", new AuthProfile("uid-5", "Tester", null, clockMs), clockMs));
+        var budgetAttempts = 0;
+        using var httpBudget = new HttpClient(new GatedHttpMessageHandler((_, _) =>
+        {
+            budgetAttempts++;
+            clockMs += 20_000L;
+            throw new HttpRequestException("connection reset");
+        }));
+        using var coordBudget = new TodoAuthCoordinator(
+            TodoDeploymentConfig.Official, storage5, httpBudget, () => clockMs,
+            refreshRetryDelays: [TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(1200)],
+            refreshRetryBudget: TimeSpan.FromSeconds(22),
+            refreshRetryDelayAsync: _ => Task.CompletedTask);
+        await coordBudget.AuthClient.InitializeAsync();
+        await Assert.ThrowsAsync<YunleAuthException>(() =>
+            TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(coordBudget.AuthClient, "uid-5", forceRefresh: true));
+        Assert.Equal(2, budgetAttempts);
+    }
 }

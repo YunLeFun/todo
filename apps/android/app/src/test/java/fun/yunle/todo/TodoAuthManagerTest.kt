@@ -1230,6 +1230,110 @@ class TodoAuthManagerTest {
         assertEquals(true, storage3.readSession()?.reauthRequired)
     }
 
+    @Test
+    fun refreshRetriesTransientIoErrorsWithinBudgetAndSkipsHttpErrors() = runTest {
+        val now = 1_000L
+        val appScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+
+        // 1. Retries SocketTimeoutException with identical refresh_token and persists rotated token.
+        val retryStorage = InMemoryAuthSessionStorage { now }
+        retryStorage.writeSession(
+            PersistedAuthSession(uid = "uid-retry", sessionId = "sess-retry", refreshToken = "rt-1", updatedAt = now),
+        )
+        val bodies = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var attempt = 0
+        val retryClient = OAuthClient(
+            connectionFactory = { url ->
+                FakeThrowingHttpConnection(url) { body ->
+                    bodies.add(body)
+                    attempt += 1
+                    if (attempt == 1) {
+                        throw java.net.SocketTimeoutException("timed out")
+                    }
+                    FakeResponse(200, """{"access_token":"acc-2","refresh_token":"rt-2","token_type":"Bearer","expires_in":300}""")
+                }
+            },
+            retryDelaysMs = listOf(300L, 800L),
+            refreshRetryBudgetMs = 22_000L,
+            nowMs = { 0L },
+            retryDelay = {},
+        )
+        val retryManager = TodoAuthManager(storage = retryStorage, oauthClient = retryClient, nowMs = { now }, refreshScope = appScope)
+        val token = retryManager.getAccessToken(forceRefresh = true)
+        assertEquals("acc-2", token)
+        assertEquals(2, attempt)
+        assertEquals(bodies[0], bodies[1])
+        assertTrue(bodies[0].contains("refresh_token=rt-1"))
+        assertEquals("rt-2", retryStorage.readSession()?.refreshToken)
+
+        // 2. Does NOT retry HTTP 400 invalid_grant or HTTP 503.
+        var attempts400 = 0
+        val client400 = OAuthClient(
+            connectionFactory = { url ->
+                FakeHttpConnection(url) {
+                    attempts400 += 1
+                    FakeResponse(400, """{"error":"invalid_grant","error_description":"expired"}""")
+                }
+            },
+            retryDelay = {},
+        )
+        val err400 = runCatching { client400.refreshAccessToken("rt-400") }.exceptionOrNull()
+        assertTrue(err400 is OAuthTokenException && err400.status == 400)
+        assertEquals(1, attempts400)
+
+        var attempts503 = 0
+        val client503 = OAuthClient(
+            connectionFactory = { url ->
+                FakeHttpConnection(url) {
+                    attempts503 += 1
+                    FakeResponse(503, """{"error":"temporarily_unavailable"}""")
+                }
+            },
+            retryDelay = {},
+        )
+        val err503 = runCatching { client503.refreshAccessToken("rt-503") }.exceptionOrNull()
+        assertTrue(err503 is OAuthTokenException && err503.status == 503)
+        assertEquals(1, attempts503)
+
+        // 3. Stops retrying when elapsed time exceeds refreshRetryBudgetMs.
+        var elapsedMs = 0L
+        var attemptsBudget = 0
+        val budgetClient = OAuthClient(
+            connectionFactory = { url ->
+                FakeThrowingHttpConnection(url) {
+                    attemptsBudget += 1
+                    elapsedMs += 20_000L
+                    throw java.io.IOException("connection reset")
+                }
+            },
+            retryDelaysMs = listOf(300L, 800L),
+            refreshRetryBudgetMs = 22_000L,
+            nowMs = { elapsedMs },
+            retryDelay = {},
+        )
+        val budgetErr = runCatching { budgetClient.refreshAccessToken("rt-budget") }.exceptionOrNull()
+        assertTrue(budgetErr is java.io.IOException)
+        assertEquals(2, attemptsBudget)
+    }
+
+    private class FakeThrowingHttpConnection(
+        url: URL,
+        private val handler: (requestBody: String) -> FakeResponse,
+    ) : HttpURLConnection(url) {
+        private val outStream = ByteArrayOutputStream()
+        private val response by lazy { handler(outStream.toString(Charsets.UTF_8.name())) }
+
+        override fun connect() = Unit
+        override fun disconnect() = Unit
+        override fun usingProxy(): Boolean = false
+        override fun getOutputStream(): OutputStream = outStream
+        override fun getResponseCode(): Int = response.code
+        override fun getInputStream(): InputStream = ByteArrayInputStream(response.body.toByteArray())
+        override fun getErrorStream(): InputStream = ByteArrayInputStream(response.body.toByteArray())
+        override fun getHeaderField(name: String?): String? =
+            response.headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+    }
+
     private class InMemoryAuthSessionStorage(
         private val nowMs: () -> Long,
     ) : AuthSessionStorage {

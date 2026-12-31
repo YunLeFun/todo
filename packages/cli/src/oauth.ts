@@ -444,6 +444,16 @@ export interface RefreshOptions {
   fetchImpl?: typeof fetch
   now?: () => number
   forceRefresh?: boolean
+  retryDelaysMs?: readonly number[]
+  retryBudgetMs?: number
+  sleep?: (ms: number) => Promise<void>
+}
+
+const DEFAULT_REFRESH_RETRY_DELAYS_MS: readonly number[] = [400, 1200]
+const DEFAULT_REFRESH_RETRY_BUDGET_MS = 22_000
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 function isTerminalRefreshError(status: number, code: string): boolean {
@@ -464,6 +474,9 @@ export async function ensureValidSession(options: RefreshOptions): Promise<Store
   const lockPath = options.lockPath ?? getRefreshLockPath(profileKey, options.env, options.store)
   const fetchFn = options.fetchImpl ?? fetch
   const nowFn = options.now ?? Date.now
+  const retryDelaysMs = options.retryDelaysMs ?? DEFAULT_REFRESH_RETRY_DELAYS_MS
+  const retryBudgetMs = options.retryBudgetMs ?? DEFAULT_REFRESH_RETRY_BUDGET_MS
+  const sleepFn = options.sleep ?? defaultSleep
 
   return withFileLock(lockPath, async () => {
     const current = await options.store.get(profileKey)
@@ -494,21 +507,36 @@ export async function ensureValidSession(options: RefreshOptions): Promise<Store
     })
 
     let res: Response
-    try {
-      res = await fetchFn(tokenUrl, {
-        method: 'POST',
-        redirect: 'error',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Accept': 'application/json',
-        },
-        body: body.toString(),
-        signal: AbortSignal.timeout(15_000),
-      })
-    }
-    catch {
-      // Transient network error MUST NOT wipe stored credentials.
-      throw new YunleTodoError(503, 'auth_unavailable', '刷新访问令牌时网络不可用，已保留现有登录状态，请稍后重试')
+    const startedAt = nowFn()
+    let attempt = 0
+    while (true) {
+      try {
+        res = await fetchFn(tokenUrl, {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Accept': 'application/json',
+          },
+          body: body.toString(),
+          signal: AbortSignal.timeout(15_000),
+        })
+        break
+      }
+      catch {
+        if (attempt < retryDelaysMs.length) {
+          const delayMs = retryDelaysMs[attempt]!
+          const elapsedMs = Math.max(0, nowFn() - startedAt)
+          if (elapsedMs <= retryBudgetMs && delayMs <= retryBudgetMs - elapsedMs) {
+            attempt += 1
+            if (delayMs > 0)
+              await sleepFn(delayMs)
+            continue
+          }
+        }
+        // Transient network error MUST NOT wipe stored credentials.
+        throw new YunleTodoError(503, 'auth_unavailable', '刷新访问令牌时网络不可用，已保留现有登录状态，请稍后重试')
+      }
     }
 
     const json = await res.json().catch(() => null) as TokenResponseBody | null

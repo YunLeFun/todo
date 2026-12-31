@@ -1277,6 +1277,115 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         XCTAssertEqual(soManager.snapshot.status, .guest)
         XCTAssertNil(try signOutStorage.readSession())
     }
+
+    func testRefreshRetriesTransientTransportErrorsWithinBudgetAndSkipsHttpErrors() async throws {
+        let clock = ClockBox(1_000)
+
+        // 1. Retries URLError(.networkConnectionLost) with identical refresh_token and persists rotated token.
+        let retryStorage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try retryStorage.writeSession(
+            PersistedAuthSession(uid: "uid-retry", sessionId: "sess-retry", refreshToken: "rt-1", updatedAt: 1_000)
+        )
+        let seenTokens = TokenRecorder()
+        let attemptBox = StatusBox(0)
+        let retryClient = OAuthClient(
+            transport: { request in
+                let current = await attemptBox.get()
+                await attemptBox.set(current + 1)
+                let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+                await seenTokens.append(body)
+                if current == 0 {
+                    throw URLError(.networkConnectionLost)
+                }
+                let url = try XCTUnwrap(request.url)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"access_token":"acc-2","refresh_token":"rt-2","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+            },
+            retryDelaysNanoseconds: [300_000_000, 800_000_000],
+            refreshRetryBudgetNanoseconds: 22_000_000_000,
+            nowNanoseconds: { 0 },
+            retrySleep: { _ in }
+        )
+        let retryManager = TodoAuthManager(storage: retryStorage, oauthClient: retryClient, nowMs: { clock.get() })
+        let token = try await retryManager.getAccessToken(forceRefresh: true)
+        XCTAssertEqual(token, "acc-2")
+        let capturedAttemptCount = await attemptBox.get()
+        XCTAssertEqual(capturedAttemptCount, 2)
+        let bodies = await seenTokens.values()
+        XCTAssertEqual(bodies.count, 2)
+        XCTAssertEqual(bodies[0], bodies[1])
+        XCTAssertTrue(bodies[0].contains("refresh_token=rt-1"))
+        XCTAssertEqual(try retryStorage.readSession()?.refreshToken, "rt-2")
+
+        // 2. Does NOT retry HTTP 400 invalid_grant.
+        let invalidGrantStorage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try invalidGrantStorage.writeSession(
+            PersistedAuthSession(uid: "uid-400", sessionId: "sess-400", refreshToken: "rt-400", updatedAt: 1_000)
+        )
+        let attempts400 = StatusBox(0)
+        let client400 = OAuthClient(
+            transport: { request in
+                await attempts400.set(await attempts400.get() + 1)
+                let url = try XCTUnwrap(request.url)
+                let resp = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"error":"invalid_grant","error_description":"expired"}"#.utf8), resp)
+            },
+            retrySleep: { _ in }
+        )
+        let manager400 = TodoAuthManager(storage: invalidGrantStorage, oauthClient: client400, nowMs: { clock.get() })
+        do {
+            _ = try await manager400.getAccessToken(forceRefresh: true)
+            XCTFail("Expected invalid_grant failure")
+        } catch {}
+        let count400 = await attempts400.get()
+        XCTAssertEqual(count400, 1)
+        XCTAssertEqual(manager400.snapshot.status, .reauthRequired)
+
+        // 3. Does NOT retry HTTP 503 and preserves session.
+        let storage503 = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage503.writeSession(
+            PersistedAuthSession(uid: "uid-503", sessionId: "sess-503", refreshToken: "rt-503", updatedAt: 1_000)
+        )
+        let attempts503 = StatusBox(0)
+        let client503 = OAuthClient(
+            transport: { request in
+                await attempts503.set(await attempts503.get() + 1)
+                let url = try XCTUnwrap(request.url)
+                let resp = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"error":"temporarily_unavailable"}"#.utf8), resp)
+            },
+            retrySleep: { _ in }
+        )
+        let manager503 = TodoAuthManager(storage: storage503, oauthClient: client503, nowMs: { clock.get() })
+        do {
+            _ = try await manager503.getAccessToken(forceRefresh: true)
+            XCTFail("Expected 503 failure")
+        } catch {}
+        let count503 = await attempts503.get()
+        XCTAssertEqual(count503, 1)
+        XCTAssertEqual(manager503.snapshot.status, .authenticated)
+
+        // 4. Stops retrying once elapsed time exceeds refreshRetryBudgetNanoseconds.
+        let budgetClock = ClockBox(0)
+        let attemptsBudget = StatusBox(0)
+        let budgetClient = OAuthClient(
+            transport: { _ in
+                await attemptsBudget.set(await attemptsBudget.get() + 1)
+                budgetClock.set(budgetClock.get() + 20_000_000_000)
+                throw URLError(.timedOut)
+            },
+            retryDelaysNanoseconds: [300_000_000, 800_000_000],
+            refreshRetryBudgetNanoseconds: 22_000_000_000,
+            nowNanoseconds: { UInt64(max(0, budgetClock.get())) },
+            retrySleep: { _ in }
+        )
+        do {
+            _ = try await budgetClient.refreshAccessToken(refreshToken: "rt-budget")
+            XCTFail("Expected timeout error")
+        } catch {}
+        let countBudget = await attemptsBudget.get()
+        XCTAssertEqual(countBudget, 2)
+    }
 }
 
 private nonisolated final class EventBox: @unchecked Sendable {
