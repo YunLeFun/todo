@@ -7,8 +7,15 @@ import { sharedTokenManager, useAuth } from '../use-auth'
 describe('hint-based silent auto-login', () => {
   const assignSpy = vi.fn()
   const originalLocation = window.location
+  const originalLanguage = navigator.language
+  const originalLanguages = navigator.languages
 
   beforeEach(() => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'zh-CN' })
+    Object.defineProperty(navigator, 'languages', {
+      configurable: true,
+      value: ['zh-CN'],
+    })
     assignSpy.mockReset()
     window.sessionStorage.clear()
     if (typeof window.localStorage?.clear === 'function')
@@ -28,6 +35,8 @@ describe('hint-based silent auto-login', () => {
   })
 
   afterEach(() => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: originalLanguage })
+    Object.defineProperty(navigator, 'languages', { configurable: true, value: originalLanguages })
     Object.defineProperty(window, 'location', {
       configurable: true,
       value: originalLocation,
@@ -205,5 +214,30 @@ describe('hint-based silent auto-login', () => {
 
     const retried = await trySilentLogin()
     expect(retried).toBe(false)
+  })
+
+  it('localizes callback cancellation in en-US', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    Object.defineProperty(navigator, 'languages', {
+      configurable: true,
+      value: ['en-US'],
+    })
+    const { config, completeCallback } = useAuth()
+    const state = 'en-cancel-state-123456'
+    savePendingAuthFlow({
+      state,
+      nonce: 'en-cancel-nonce-123456',
+      codeVerifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+      redirectUri: 'https://todo.yunle.fun/auth/callback',
+      deploymentId: getDeploymentId(config),
+      returnTo: '/',
+      createdAt: Date.now(),
+    }, window.sessionStorage, getDeploymentStorageSuffix(config))
+
+    await expect(completeCallback(new URLSearchParams({
+      error: 'access_denied',
+      error_description: 'Raw provider text',
+      state,
+    }))).rejects.toThrow('Authorization was cancelled.')
   })
 })

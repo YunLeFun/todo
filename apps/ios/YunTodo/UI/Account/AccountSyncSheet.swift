@@ -515,7 +515,7 @@ struct AccountSyncSheet: View {
                                 .font(.title3.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                            Text("登录已过期，本地改动已安全保留")
+                            Text(TodoAuthErrorLocalization.reauthLocalDataKeptSubtitle())
                                 .font(.footnote)
                                 .foregroundStyle(TodoColors.overdueRed)
                                 .lineLimit(1)
@@ -549,7 +549,7 @@ struct AccountSyncSheet: View {
             if let authError = authSnapshot.errorMessage, !authError.isEmpty {
                 SettingsSectionNoticeRow(
                     systemImage: "exclamationmark.triangle.fill",
-                    text: authError,
+                    text: TodoAuthErrorLocalization.reauthDisplayMessage(for: authSnapshot),
                     color: TodoColors.overdueRed
                 )
             }

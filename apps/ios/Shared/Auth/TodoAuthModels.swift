@@ -16,6 +16,7 @@ nonisolated struct AuthSnapshot: Equatable, Sendable {
     var profileScopeGranted: Bool?
     var busy: Bool = false
     var errorMessage: String?
+    var reauthReason: AuthReauthReason? = nil
 
     var needsProfileScopeUpgrade: Bool {
         status == .authenticated && profileScopeGranted == false
@@ -28,6 +29,7 @@ nonisolated struct PersistedAuthSession: Codable, Equatable, Sendable {
     var deploymentId: String?
     var refreshToken: String
     var reauthRequired: Bool = false
+    var reauthReason: AuthReauthReason? = nil
     var updatedAt: Int64
     var displayName: String?
     var avatarUrl: String?
@@ -81,20 +83,17 @@ nonisolated struct OAuthTokenError: Error, LocalizedError, Sendable {
     let status: Int
     let code: String
     let message: String
+    let rawMessage: String
 
-    init(status: Int, code: String, message: String) {
+    init(status: Int, code: String, message: String, language: AuthErrorLanguage? = nil) {
         self.status = status
         self.code = code
+        self.rawMessage = message
         guard status == 403 else {
             self.message = message
             return
         }
-        self.message = switch code {
-        case "PHONE_VERIFICATION_REQUIRED": "请在云乐坊安全设置中绑定中国大陆手机号，再重新授权。"
-        case "ADMISSION_INCONSISTENT": "账号验证记录异常，请联系云乐坊客服核对，无需更换手机号。"
-        case "ACCOUNT_DISABLED": "此账号已停用或受限，请在云乐坊查看账号状态。"
-        default: "请切换账号，或联系管理员确认云待办访问权限。"
-        }
+        self.message = TodoAuthErrorLocalization.admissionMessage(code: code, language: language)
     }
 
     var errorDescription: String? { message }
@@ -102,9 +101,11 @@ nonisolated struct OAuthTokenError: Error, LocalizedError, Sendable {
 
 nonisolated struct ReauthRequiredError: Error, LocalizedError, Sendable {
     let message: String
+    let reason: AuthReauthReason?
 
-    init(message: String = "需要重新授权云乐坊账号") {
-        self.message = message
+    init(message: String? = nil, reason: AuthReauthReason? = nil) {
+        self.reason = reason
+        self.message = message ?? TodoAuthErrorLocalization.reauthMessage(for: reason ?? .sessionExpired)
     }
 
     var errorDescription: String? { message }

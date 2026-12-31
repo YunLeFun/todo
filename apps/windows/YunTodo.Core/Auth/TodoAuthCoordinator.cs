@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
@@ -15,15 +16,13 @@ namespace YunTodo.Core.Auth;
 public sealed class TodoAuthCoordinator : IDisposable
 {
     public static string LoginFailureMessage(Exception error) =>
-        error is YunleAuthException { HttpStatus: 403 } denial
-            ? denial.OAuthError switch
-            {
-                "PHONE_VERIFICATION_REQUIRED" => "请在云乐坊安全设置中绑定中国大陆手机号，再重新授权。",
-                "ADMISSION_INCONSISTENT" => "账号验证记录异常，请联系云乐坊客服核对，无需更换手机号。",
-                "ACCOUNT_DISABLED" => "此账号已停用或受限，请在云乐坊查看账号状态。",
-                _ => "请切换账号，或联系管理员确认云待办访问权限。",
-            }
-            : error.Message;
+        TodoAuthErrorMessages.FormatLoginFailure(error);
+
+    public static string LoginFailureMessage(Exception error, CultureInfo? culture) =>
+        TodoAuthErrorMessages.FormatLoginFailure(error, culture);
+
+    public static string UserFacingAuthErrorMessage(Exception error, CultureInfo? culture = null) =>
+        TodoAuthErrorMessages.FormatAuthError(error, culture);
 
     public const string SubjectHeaderName = "Yunle-Todo-Subject";
 
@@ -32,13 +31,126 @@ public sealed class TodoAuthCoordinator : IDisposable
     private sealed class AuthSessionTracker
     {
         private long _generation;
+        private readonly object _reasonLock = new();
+        private (string Subject, AuthReauthReason Reason)? _lastReauthReason;
+
+        public event EventHandler<(string Subject, AuthReauthReason Reason)>? ReauthReasonClassified;
 
         public AuthSessionTracker(YunleAuthClient client)
         {
-            client.SnapshotChanged += (_, _) => Interlocked.Increment(ref _generation);
+            client.SnapshotChanged += (_, snapshot) =>
+            {
+                Interlocked.Increment(ref _generation);
+                if (snapshot.Status != AuthSessionStatus.ReauthRequired)
+                {
+                    lock (_reasonLock)
+                        _lastReauthReason = null;
+                }
+            };
         }
 
         public long Generation => Interlocked.Read(ref _generation);
+
+        public void SetReauthReason(string subject, AuthReauthReason reason)
+        {
+            lock (_reasonLock)
+                _lastReauthReason = (subject, reason);
+            ReauthReasonClassified?.Invoke(this, (subject, reason));
+        }
+
+        public AuthReauthReason? GetReauthReason(string? subject)
+        {
+            if (string.IsNullOrWhiteSpace(subject))
+                return null;
+            lock (_reasonLock)
+            {
+                return _lastReauthReason is { } entry
+                    && string.Equals(entry.Subject, subject, StringComparison.Ordinal)
+                    ? entry.Reason
+                    : null;
+            }
+        }
+    }
+
+    private sealed record PersistedReauthReasonEntry(string DeploymentKey, string Subject, string Reason);
+
+    private readonly string? _reauthReasonStorePath;
+    private readonly AuthSessionTracker _tracker;
+
+    public event EventHandler<(string Subject, AuthReauthReason Reason)>? ReauthReasonClassified;
+
+    public AuthReauthReason? GetClassifiedReauthReason(string? subject)
+    {
+        var live = _tracker.GetReauthReason(subject);
+        if (live.HasValue)
+            return live;
+        if (string.IsNullOrWhiteSpace(subject) || string.IsNullOrWhiteSpace(_reauthReasonStorePath))
+            return null;
+        return LoadPersistedReauthReason(_reauthReasonStorePath, Deployment.DeploymentKey, subject);
+    }
+
+    private void PersistReauthReason(string subject, AuthReauthReason? reason)
+    {
+        if (string.IsNullOrWhiteSpace(_reauthReasonStorePath))
+            return;
+        try
+        {
+            if (!reason.HasValue)
+            {
+                var entries = LoadAllPersistedReauthReasons(_reauthReasonStorePath);
+                entries.RemoveAll(e => string.Equals(e.DeploymentKey, Deployment.DeploymentKey, StringComparison.Ordinal));
+                SaveAllPersistedReauthReasons(_reauthReasonStorePath, entries);
+                return;
+            }
+            var updated = LoadAllPersistedReauthReasons(_reauthReasonStorePath);
+            updated.RemoveAll(e => string.Equals(e.DeploymentKey, Deployment.DeploymentKey, StringComparison.Ordinal));
+            updated.Add(new PersistedReauthReasonEntry(Deployment.DeploymentKey, subject, reason.Value.ToString()));
+            SaveAllPersistedReauthReasons(_reauthReasonStorePath, updated);
+        }
+        catch
+        {
+            // Best-effort metadata persistence must never disrupt auth state transitions.
+        }
+    }
+
+    private static List<PersistedReauthReasonEntry> LoadAllPersistedReauthReasons(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+                return [];
+            var json = File.ReadAllText(path);
+            return JsonSerializer.Deserialize<List<PersistedReauthReasonEntry>>(json) ?? [];
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private static void SaveAllPersistedReauthReasons(string path, List<PersistedReauthReasonEntry> entries)
+    {
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+        if (entries.Count == 0)
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+            return;
+        }
+        var json = JsonSerializer.Serialize(entries);
+        File.WriteAllText(path, json);
+    }
+
+    private static AuthReauthReason? LoadPersistedReauthReason(string path, string deploymentKey, string subject)
+    {
+        var match = LoadAllPersistedReauthReasons(path).FirstOrDefault(e =>
+            string.Equals(e.DeploymentKey, deploymentKey, StringComparison.Ordinal)
+            && string.Equals(e.Subject, subject, StringComparison.Ordinal));
+        return match is not null && Enum.TryParse<AuthReauthReason>(match.Reason, ignoreCase: false, out var parsed)
+            ? parsed
+            : null;
     }
 
     private readonly HttpClient _httpClient;
@@ -47,17 +159,29 @@ public sealed class TodoAuthCoordinator : IDisposable
     public YunleAuthClient AuthClient { get; }
     public event EventHandler<AuthSnapshot>? AccountSessionChanged;
 
-    private void InvalidateAccountReads(object? sender, AuthSnapshot snapshot) =>
+    private void InvalidateAccountReads(object? sender, AuthSnapshot snapshot)
+    {
+        if (snapshot.Status != AuthSessionStatus.ReauthRequired)
+            PersistReauthReason(snapshot.Subject ?? string.Empty, null);
         AccountSessionChanged?.Invoke(this, snapshot);
+    }
+
+    private void OnTrackerReauthReasonClassified(object? sender, (string Subject, AuthReauthReason Reason) args)
+    {
+        PersistReauthReason(args.Subject, args.Reason);
+        ReauthReasonClassified?.Invoke(this, args);
+    }
 
     public TodoAuthCoordinator(
         TodoDeploymentConfig deployment,
         IAuthSessionStorage? storage = null,
         HttpClient? httpClient = null,
-        Func<long>? nowMs = null)
+        Func<long>? nowMs = null,
+        string? reauthReasonStorePath = null)
     {
         Deployment = deployment;
         _httpClient = httpClient ?? new HttpClient();
+        _reauthReasonStorePath = reauthReasonStorePath;
         AuthClient = new YunleAuthClient(
             deployment.ToYunleAuthConfig(),
             storage,
@@ -66,7 +190,8 @@ public sealed class TodoAuthCoordinator : IDisposable
                 ProbeAuthoritativeSubjectAsync(_httpClient, deployment, accessToken, userInfoSubject, ct),
             nowMs: nowMs);
         AuthClient.SnapshotChanged += InvalidateAccountReads;
-        _ = SessionTrackers.GetValue(AuthClient, static c => new AuthSessionTracker(c));
+        _tracker = SessionTrackers.GetValue(AuthClient, static c => new AuthSessionTracker(c));
+        _tracker.ReauthReasonClassified += OnTrackerReauthReasonClassified;
     }
 
     public async Task<AuthSnapshot> SignInWithBrowserAsync(
@@ -123,7 +248,16 @@ public sealed class TodoAuthCoordinator : IDisposable
             throw new SessionSwitchedException("当前会话账号已切换或未登录，已中止请求。");
         }
 
-        var accessToken = await authClient.GetValidAccessTokenAsync(forceRefresh, cancellationToken).ConfigureAwait(false);
+        string accessToken;
+        try
+        {
+            accessToken = await authClient.GetValidAccessTokenAsync(forceRefresh, cancellationToken).ConfigureAwait(false);
+        }
+        catch (YunleAuthException ex) when (TodoAuthErrorMessages.IsTerminalRefreshFailure(ex))
+        {
+            tracker.SetReauthReason(expectedSubject, TodoAuthErrorMessages.ClassifyRefreshFailure(ex));
+            throw;
+        }
 
         var genAfter = tracker.Generation;
         var snapAfter = authClient.CurrentSnapshot;
@@ -206,7 +340,8 @@ public sealed class TodoAuthCoordinator : IDisposable
         AccountSessionChanged += Changed;
         async Task<T> ReadAsync(bool refresh)
         {
-            var token = await AcquireAccessTokenForSubjectAsync(AuthClient, subject, refresh, lifetime.Token);
+            var token = await AcquireAccessTokenForSubjectAsync(AuthClient, subject, refresh, cancellationToken);
+            lifetime.Token.ThrowIfCancellationRequested();
             var result = await request(CreateAccountClient(), token, lifetime.Token);
             lifetime.Token.ThrowIfCancellationRequested();
             return result;
@@ -273,7 +408,9 @@ public sealed class TodoAuthCoordinator : IDisposable
     public void Dispose()
     {
         AuthClient.SnapshotChanged -= InvalidateAccountReads;
-        InvalidateAccountReads(this, AuthSnapshot.Guest);
+        _tracker.ReauthReasonClassified -= OnTrackerReauthReasonClassified;
+        // Do not wipe persisted reauth-reason metadata during shutdown/restart disposal.
+        AccountSessionChanged?.Invoke(this, AuthSnapshot.Guest);
         AuthClient.Dispose();
     }
 }

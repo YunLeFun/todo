@@ -2,6 +2,12 @@ import type { AuthPrompt } from '@yunlefun/auth'
 import { buildLogoutUrl, hasAuthHintCookie, isSilentAuthError, sanitizeReturnPath } from '@yunlefun/auth'
 import { computed, hasInjectionContext, inject, provide, ref } from 'vue'
 import { getDeploymentId, getDeploymentStorageSuffix, getTodoConfig, isRuntimeConfigDegraded } from '@/config/env'
+import {
+  formatAdmissionError,
+  formatAuthUiText,
+  formatCallbackError,
+  formatCodeExchangeError,
+} from './error-messages'
 import { buildAuthorizeUrl, exchangeAuthorizationCode, extractJwtScopes, fetchUserInfo, OAuthTokenError } from './oauth-client'
 import { computeCodeChallenge, consumePendingAuthFlow, generateRandomToken, savePendingAuthFlow } from './pkce'
 import { createTokenManager } from './token-manager'
@@ -260,6 +266,7 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
   const avatarUrl = computed(() => snapshot.value.profile?.avatarUrl ?? null)
   const isAuthenticated = computed(() => snapshot.value.status === 'authenticated')
   const needsReauth = computed(() => snapshot.value.status === 'reauth_required')
+  const reauthReason = computed(() => snapshot.value.reauthReason ?? null)
   const needsProfileScopeUpgrade = computed(
     () => snapshot.value.status === 'authenticated' && snapshot.value.profileScopeGranted === false,
   )
@@ -278,7 +285,7 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
     },
   ): Promise<void> {
     if (isRuntimeConfigDegraded())
-      throw new Error('未能加载服务端运行配置，请刷新页面后重试')
+      throw new Error(formatAuthUiText().runtimeConfigDegraded)
     const isSilent = extra?.silent === true || prompt === 'none'
 
     // Returning to local mode after a manual denial must not launch another silent flow.
@@ -363,20 +370,21 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
   }
 
   async function completeCallback(searchParams: URLSearchParams): Promise<CallbackResult> {
+    const ui = formatAuthUiText()
     callbackRetryReturnTo.value = undefined
     if (isRuntimeConfigDegraded())
-      throw new Error('未能加载服务端运行配置，请刷新页面后重试')
+      throw new Error(ui.runtimeConfigDegraded)
 
     const expectedIssuer = `${config.authOrigin}/api/auth`
     const iss = searchParams.get('iss')?.trim()
     if (iss && iss !== expectedIssuer)
-      throw new Error('授权签发方不匹配，请重新发起登录')
+      throw new Error(ui.issuerMismatch)
 
     const oauthError = searchParams.get('error')
     const state = searchParams.get('state') || ''
     const code = searchParams.get('code') || ''
     if (!state || (!code && !oauthError) || (code && oauthError))
-      throw new Error('授权回调参数无效，请重新发起登录。')
+      throw new Error(ui.invalidCallbackParams)
 
     const flow = consumePendingAuthFlow(
       state,
@@ -386,7 +394,7 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
       getDeploymentId(config),
     )
     if (!flow)
-      throw new Error('授权会话已过期或状态不匹配，请重新发起登录')
+      throw new Error(ui.flowExpired)
 
     const returnTo = resolveSafeReturnTo(flow.returnTo)
     callbackRetryReturnTo.value = returnTo
@@ -395,9 +403,7 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
         callbackRetryReturnTo.value = undefined
         return { outcome: 'silent_ignored', returnTo }
       }
-      throw new Error(oauthError === 'access_denied'
-        ? '此次授权已取消。你可以重新授权或返回待办。'
-        : '登录会话未能完成，请重新授权。')
+      throw new Error(formatCallbackError(oauthError))
     }
 
     function handleForbidden(error?: OAuthTokenError): CallbackResult {
@@ -405,15 +411,10 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
         callbackRetryReturnTo.value = undefined
         return { outcome: 'silent_ignored', returnTo }
       }
-      if (error?.code === 'PHONE_VERIFICATION_REQUIRED')
-        throw new PhoneVerificationRequiredError('请在云乐坊绑定中国大陆手机号，完成后回到此页重新授权。')
-      if (error?.code === 'ADMISSION_INCONSISTENT')
-        throw new AccountAccessDeniedError('请联系云乐坊客服核对验证记录，无需更换手机号。', '账号验证记录异常')
-      if (error?.code === 'ACCOUNT_DISABLED')
-        throw new AccountAccessDeniedError('请在云乐坊查看账号状态，或切换账号后继续。', '此账号已停用或受限')
-      throw new AccountAccessDeniedError(returnTo === '/join'
-        ? '请切换到受邀账号，或联系清单发起人确认访问权限。'
-        : '请切换账号，或联系管理员确认云待办访问权限。权限开通后可重新授权。')
+      const formatted = formatAdmissionError(error?.code, returnTo)
+      if (formatted.kind === 'phone')
+        throw new PhoneVerificationRequiredError(formatted.message)
+      throw new AccountAccessDeniedError(formatted.message, formatted.title)
     }
 
     let tokens
@@ -427,6 +428,8 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
     catch (error) {
       if (error instanceof OAuthTokenError && error.status === 403)
         return handleForbidden(error)
+      if (error instanceof OAuthTokenError)
+        throw new Error(formatCodeExchangeError(error.status, error.code, error.message))
       throw error
     }
 
@@ -689,6 +692,7 @@ export function useAuth(loginReturnTo?: () => string | undefined) {
     avatarUrl,
     isAuthenticated,
     needsReauth,
+    reauthReason,
     needsProfileScopeUpgrade,
     refreshingProfile,
     canGlobalSignOut,

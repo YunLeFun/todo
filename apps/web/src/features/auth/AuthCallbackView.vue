@@ -3,10 +3,12 @@ import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { getTodoConfig } from '@/config/env'
 import { readPendingInvite } from '@/features/shared/pending-invite'
+import { formatAuthUiText } from './error-messages'
 import { AccountAccessDeniedError, PhoneVerificationRequiredError, UpgradeAuthAbortedError, useAuth } from './use-auth'
 
 const router = useRouter()
 const { completeCallback, startLogin, switchAccount, uid, callbackRetryReturnTo } = useAuth()
+const ui = computed(() => formatAuthUiText())
 const failure = ref<Error>()
 const redirecting = ref(false)
 const bindingUrl = computed(() => failure.value instanceof PhoneVerificationRequiredError
@@ -16,14 +18,14 @@ const denied = computed(() => failure.value instanceof AccountAccessDeniedError)
 const aborted = computed(() => failure.value instanceof UpgradeAuthAbortedError)
 const title = computed(() => {
   if (!failure.value)
-    return '正在登录云待办'
+    return ui.value.callbackLoadingTitle
   if (bindingUrl.value)
-    return '需要验证手机号'
+    return ui.value.callbackPhoneTitle
   if (failure.value instanceof AccountAccessDeniedError)
     return failure.value.title
   if (aborted.value)
-    return '已取消账号切换'
-  return '授权未完成'
+    return ui.value.callbackAbortedTitle
+  return ui.value.callbackFailedTitle
 })
 
 async function authorize(changeAccount = false) {
@@ -42,7 +44,7 @@ async function authorize(changeAccount = false) {
   catch (error) {
     failure.value = error instanceof Error
       ? error
-      : new Error('暂时无法打开云乐坊，请稍后重试。')
+      : new Error(ui.value.callbackOpenFailed)
     redirecting.value = false
   }
 }
@@ -57,7 +59,7 @@ onMounted(async () => {
   catch (error) {
     failure.value = error instanceof Error
       ? error
-      : new Error('暂时无法登录，请稍后重试。')
+      : new Error(ui.value.callbackLoginFailed)
   }
 })
 </script>
@@ -67,10 +69,10 @@ onMounted(async () => {
     <section class="p-6 border border-border rounded-ylf-xl bg-surface max-w-420px w-full shadow-panel sm:p-8" aria-labelledby="auth-title">
       <header class="text-sm font-semibold flex gap-2.5 items-center">
         <img class="rounded-ylf-sm" src="/todo-app-icon.svg" alt="" width="32" height="32">
-        云待办
+        {{ ui.callbackProductName }}
         <span class="text-xs text-fg-muted font-normal ml-auto flex gap-1.5 items-center">
           <span class="i-lucide-shield-check size-4" />
-          云乐坊账号
+          {{ ui.callbackAccountLabel }}
         </span>
       </header>
 
@@ -80,25 +82,25 @@ onMounted(async () => {
           {{ title }}
         </h1>
         <p class="text-sm text-fg-muted leading-relaxed mt-2 [overflow-wrap:anywhere]">
-          {{ failure?.message || '正在确认账号和同步权限，请稍候。' }}
+          {{ failure?.message || ui.callbackLoadingSubtitle }}
         </p>
       </div>
 
       <div v-if="failure" class="mt-6 flex flex-col gap-2">
         <a v-if="bindingUrl" :href="bindingUrl" target="_blank" rel="noopener noreferrer" class="action primary">
-          前往绑定手机号
+          {{ ui.callbackBindPhone }}
           <span class="i-lucide-external-link size-4" />
         </a>
         <button v-if="denied" class="action primary" :disabled="redirecting" @click="authorize(true)">
           <span class="i-lucide-users size-4" />
-          切换云乐坊账号
+          {{ ui.callbackSwitchAccount }}
         </button>
         <button v-if="!aborted" class="action" :class="bindingUrl || denied ? 'secondary' : 'primary'" :disabled="redirecting" @click="authorize()">
           <span class="i-lucide-refresh-cw size-4" />
-          重新授权
+          {{ ui.reauthButton }}
         </button>
         <button class="action" :class="aborted ? 'primary' : 'quiet'" :disabled="redirecting" @click="router.replace('/')">
-          {{ aborted || uid ? '返回待办' : '返回本地模式' }}
+          {{ aborted || uid ? ui.callbackBackToTodos : ui.callbackBackToLocal }}
         </button>
       </div>
     </section>

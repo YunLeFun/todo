@@ -127,6 +127,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import `fun`.yunle.todo.BuildConfig
 import `fun`.yunle.todo.GuestMigrationPrompt
 import `fun`.yunle.todo.R
+import `fun`.yunle.todo.auth.AuthErrorMessages
 import `fun`.yunle.todo.auth.AuthSnapshot
 import `fun`.yunle.todo.data.shared.SharedListsRepository
 import `fun`.yunle.todo.data.shared.SharedListsUiState
@@ -4339,7 +4340,7 @@ private fun SyncInfoSheet(
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "登录状态已失效（$accountDisplay）",
+                                        text = AuthErrorMessages.reauthTitle(accountDisplay),
                                         style = MaterialTheme.typography.labelLarge,
                                         color = MaterialTheme.colorScheme.error,
                                         maxLines = 1,
@@ -4357,8 +4358,7 @@ private fun SyncInfoSheet(
                                 }
                             }
                             Text(
-                                text = authSnapshot.errorMessage
-                                    ?: "你的离线修改与待发送队列（$pendingCount 条）已完整保留，重新授权后会自动继续同步。",
+                                text = AuthErrorMessages.reauthDisplayMessage(authSnapshot),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -4372,10 +4372,10 @@ private fun SyncInfoSheet(
                             onClick = { onLogin(true) },
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("重新授权")
+                            Text(AuthErrorMessages.reauthActionLabel())
                         }
                         OutlinedButton(onClick = onSignOut) {
-                            Text("退出")
+                            Text(AuthErrorMessages.signOutLabel())
                         }
                     }
                 }

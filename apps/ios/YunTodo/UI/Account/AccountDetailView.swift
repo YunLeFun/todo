@@ -298,7 +298,7 @@ struct AccountDetailView: View {
     private var statusSubtitle: String {
         switch authSnapshot.status {
         case .reauthRequired:
-            return "需要重新授权以恢复云端同步"
+            return TodoAuthErrorLocalization.reauthAccountDetailSubtitle()
         case .authenticated, .guest:
             return SyncServer.active == nil ? "云乐坊账号" : "自建账号"
         }

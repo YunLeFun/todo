@@ -3,7 +3,7 @@ import YunleAuth
 
 nonisolated enum CallbackParseResult: Equatable, Sendable {
     case success(code: String, state: String)
-    case failure(message: String, state: String? = nil, isProviderError: Bool = false)
+    case failure(message: String, code: String? = nil, state: String? = nil, isProviderError: Bool = false)
 }
 
 typealias HttpTransport = YunleAuth.AuthHttpTransport
@@ -182,10 +182,52 @@ nonisolated final class OAuthClient: Sendable {
             return .success(code: code, state: state)
         case .failure(let error, let state):
             switch error {
-            case .providerError:
-                return .failure(message: error.localizedDescription, state: state, isProviderError: true)
+            case .providerError(let code, let description):
+                return .failure(
+                    message: TodoAuthErrorLocalization.callbackErrorMessage(
+                        code: code,
+                        rawMessage: description,
+                        isProviderError: true
+                    ),
+                    code: code,
+                    state: state,
+                    isProviderError: true
+                )
+            case .stateMismatch:
+                return .failure(
+                    message: TodoAuthErrorLocalization.callbackErrorMessage(code: "state_mismatch", rawMessage: error.localizedDescription, isProviderError: false),
+                    code: "state_mismatch",
+                    state: state,
+                    isProviderError: false
+                )
+            case .issuerMismatch:
+                return .failure(
+                    message: TodoAuthErrorLocalization.callbackErrorMessage(code: "issuer_mismatch", rawMessage: error.localizedDescription, isProviderError: false),
+                    code: "issuer_mismatch",
+                    state: state,
+                    isProviderError: false
+                )
+            case .missingIssuer:
+                return .failure(
+                    message: TodoAuthErrorLocalization.callbackErrorMessage(code: "missing_issuer", rawMessage: error.localizedDescription, isProviderError: false),
+                    code: "missing_issuer",
+                    state: state,
+                    isProviderError: false
+                )
+            case .invalidCallback(let code, let message):
+                return .failure(
+                    message: TodoAuthErrorLocalization.callbackErrorMessage(code: code, rawMessage: message, isProviderError: false),
+                    code: code,
+                    state: state,
+                    isProviderError: false
+                )
             default:
-                return .failure(message: error.localizedDescription, state: state, isProviderError: false)
+                return .failure(
+                    message: TodoAuthErrorLocalization.callbackErrorMessage(code: nil, rawMessage: error.localizedDescription, isProviderError: false),
+                    code: nil,
+                    state: state,
+                    isProviderError: false
+                )
             }
         }
     }

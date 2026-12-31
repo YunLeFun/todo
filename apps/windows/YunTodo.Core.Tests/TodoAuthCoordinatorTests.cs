@@ -1,9 +1,11 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 using Xunit;
 using Yunle.Auth;
 using YunTodo.Core.Auth;
 using YunTodo.Core.Config;
+using YunTodo.Core.Models;
 using YunTodo.Core.Sync;
 
 namespace YunTodo.Core.Tests;
@@ -33,7 +35,34 @@ public sealed class TodoAuthCoordinatorTests
     public void AdmissionFailureUsesTrustedRecoveryMessage(string code, string expected)
     {
         var error = new YunleAuthException(YunleAuthErrorCode.TokenRequestFailed, "raw", 403, code);
-        Assert.Contains(expected, TodoAuthCoordinator.LoginFailureMessage(error));
+        Assert.Contains(expected, TodoAuthCoordinator.LoginFailureMessage(error, CultureInfo.GetCultureInfo("zh-CN")));
+    }
+
+    [Theory]
+    [InlineData("session not found", "session not found")]
+    [InlineData("refresh token expired", "refresh token expired")]
+    [InlineData("OAuth client disabled", "OAuth client disabled")]
+    [InlineData("Phone verification required", "Phone verification required")]
+    public void FormatSnapshotErrorNeverLeaksRawServerText(string raw, string forbidden)
+    {
+        var snapshot = new AuthSnapshot(AuthSessionStatus.ReauthRequired, "uid-1", ErrorMessage: raw);
+        var zh = TodoAuthErrorMessages.FormatSnapshotError(snapshot, CultureInfo.GetCultureInfo("zh-CN"));
+        var en = TodoAuthErrorMessages.FormatSnapshotError(snapshot, CultureInfo.GetCultureInfo("en-US"));
+
+        Assert.DoesNotContain(forbidden, zh, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(forbidden, en, StringComparison.OrdinalIgnoreCase);
+        Assert.False(string.IsNullOrWhiteSpace(zh));
+        Assert.False(string.IsNullOrWhiteSpace(en));
+    }
+
+    [Fact]
+    public void FormatSnapshotErrorDoesNotInferPhoneVerificationFromDescription()
+    {
+        var snapshot = new AuthSnapshot(AuthSessionStatus.ReauthRequired, "uid-1", ErrorMessage: "Phone verification required");
+        var zh = TodoAuthErrorMessages.FormatSnapshotError(snapshot, CultureInfo.GetCultureInfo("zh-CN"));
+        var en = TodoAuthErrorMessages.FormatSnapshotError(snapshot, CultureInfo.GetCultureInfo("en-US"));
+        Assert.DoesNotContain("手机号", zh, StringComparison.Ordinal);
+        Assert.DoesNotContain("phone number", en, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -200,5 +229,110 @@ public sealed class TodoAuthCoordinatorTests
         var ex = await Assert.ThrowsAsync<YunleAuthException>(() => coordinator.AuthClient.CompleteCallbackAsync(callback, pending.AttemptId));
         Assert.Equal(YunleAuthErrorCode.SubjectMismatch, ex.Code);
         Assert.Equal("guest", coordinator.GetActivePartition().Subject);
+    }
+
+    [Theory]
+    [InlineData("zh-CN", "PHONE_VERIFICATION_REQUIRED", "绑定")]
+    [InlineData("zh-CN", "ADMISSION_INCONSISTENT", "无需更换手机号")]
+    [InlineData("zh-CN", "ACCOUNT_DISABLED", "账号状态")]
+    [InlineData("zh-CN", "unknown", "切换账号")]
+    [InlineData("en-US", "PHONE_VERIFICATION_REQUIRED", "phone number")]
+    [InlineData("en-US", "ADMISSION_INCONSISTENT", "Support")]
+    [InlineData("en-US", "ACCOUNT_DISABLED", "disabled")]
+    [InlineData("en-US", "unknown", "switch accounts")]
+    public void LoginFailureMessageSupportsZhAndEn(string cultureName, string code, string expected)
+    {
+        var error = new YunleAuthException(YunleAuthErrorCode.TokenRequestFailed, "raw", 403, code);
+        var message = TodoAuthCoordinator.LoginFailureMessage(error, CultureInfo.GetCultureInfo(cultureName));
+        Assert.Contains(expected, message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("zh-CN", "当前登录会话已失效")]
+    [InlineData("en-US", "no longer active")]
+    public void WrappedSyncRunAuthErrorLocalizesSessionNotFound(string cultureName, string expected)
+    {
+        var culture = CultureInfo.GetCultureInfo(cultureName);
+        var inner = new YunleAuthException(YunleAuthErrorCode.InvalidGrant, "session not found", 400, "invalid_grant");
+        var wrapped = new SyncRunException(inner, [new SyncNotice("n1", SyncNoticeKind.Conflict, "existing")]);
+        var message = TodoAuthCoordinator.UserFacingAuthErrorMessage(wrapped, culture);
+        Assert.Contains(expected, message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("session not found", message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Http503InvalidGrantIsNotTerminalRefreshFailure()
+    {
+        var transient = new YunleAuthException(YunleAuthErrorCode.TokenRequestFailed, "session not found", 503, "invalid_grant");
+        Assert.False(TodoAuthErrorMessages.IsTerminalRefreshFailure(transient));
+        var transientMsgZh = TodoAuthCoordinator.UserFacingAuthErrorMessage(transient, CultureInfo.GetCultureInfo("zh-CN"));
+        var transientMsgEn = TodoAuthCoordinator.UserFacingAuthErrorMessage(transient, CultureInfo.GetCultureInfo("en-US"));
+        Assert.Contains("暂时不可用", transientMsgZh, StringComparison.Ordinal);
+        Assert.Contains("temporarily unavailable", transientMsgEn, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("session not found", transientMsgZh, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("session not found", transientMsgEn, StringComparison.OrdinalIgnoreCase);
+
+        var nonTerminal400 = new YunleAuthException(YunleAuthErrorCode.TokenRequestFailed, "invalid_request", 400, "invalid_request");
+        Assert.False(TodoAuthErrorMessages.IsTerminalRefreshFailure(nonTerminal400));
+
+        var terminal = new YunleAuthException(YunleAuthErrorCode.InvalidGrant, "session not found", 400, "invalid_grant");
+        Assert.True(TodoAuthErrorMessages.IsTerminalRefreshFailure(terminal));
+    }
+
+    [Fact]
+    public void FormatSnapshotErrorPrefersStructuredAdmissionReasonOverGenericDescription()
+    {
+        var snapshot = new AuthSnapshot(AuthSessionStatus.ReauthRequired, "uid-1", ErrorMessage: "Access denied by policy");
+        var zh = TodoAuthErrorMessages.FormatSnapshotError(snapshot, CultureInfo.GetCultureInfo("zh-CN"), AuthReauthReason.PhoneVerificationRequired);
+        var en = TodoAuthErrorMessages.FormatSnapshotError(snapshot, CultureInfo.GetCultureInfo("en-US"), AuthReauthReason.PhoneVerificationRequired);
+        Assert.Contains("绑定中国大陆手机号", zh, StringComparison.Ordinal);
+        Assert.Contains("phone number", en, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task CoordinatorRefreshPreservesSessionOn503InvalidGrantAndCapturesAdmissionReason()
+    {
+        var now = 1_700_000_000_000L;
+        var storage = new InMemoryAuthSessionStorage();
+        var config = TodoDeploymentConfig.Official.ToYunleAuthConfig();
+        await storage.SaveSessionAsync(new PersistedAuthSession(
+            config.StorageNamespace, config.IssuerUrl, config.ClientId, config.Resource,
+            "sess-1", "uid-1", "rt-1", new AuthProfile("uid-1", "Tester", null, now), now));
+
+        var status = HttpStatusCode.ServiceUnavailable;
+        var body = """{"error":"invalid_grant","error_description":"session not found"}""";
+        using var http = new HttpClient(new StubHttpMessageHandler(_ =>
+            new HttpResponseMessage(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            }));
+        var reasonPath = Path.Combine(Path.GetTempPath(), $"yunle-reason-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var coordinator = new TodoAuthCoordinator(TodoDeploymentConfig.Official, storage, http, () => now, reauthReasonStorePath: reasonPath);
+            await coordinator.AuthClient.InitializeAsync();
+
+            await Assert.ThrowsAsync<YunleAuthException>(() =>
+                TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(coordinator.AuthClient, "uid-1", forceRefresh: true));
+            Assert.Equal(AuthSessionStatus.Authenticated, coordinator.AuthClient.CurrentSnapshot.Status);
+
+            status = HttpStatusCode.Forbidden;
+            body = """{"error":"PHONE_VERIFICATION_REQUIRED","error_description":"Generic policy rejection"}""";
+            await Assert.ThrowsAsync<YunleAuthException>(() =>
+                TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(coordinator.AuthClient, "uid-1", forceRefresh: true));
+            Assert.Equal(AuthSessionStatus.ReauthRequired, coordinator.AuthClient.CurrentSnapshot.Status);
+            Assert.Equal(AuthReauthReason.PhoneVerificationRequired, coordinator.GetClassifiedReauthReason("uid-1"));
+
+            // Restarting with a fresh coordinator restores the persisted admission reason.
+            using var restarted = new TodoAuthCoordinator(TodoDeploymentConfig.Official, storage, http, () => now, reauthReasonStorePath: reasonPath);
+            await restarted.AuthClient.InitializeAsync();
+            Assert.Equal(AuthSessionStatus.ReauthRequired, restarted.AuthClient.CurrentSnapshot.Status);
+            Assert.Equal(AuthReauthReason.PhoneVerificationRequired, restarted.GetClassifiedReauthReason("uid-1"));
+        }
+        finally
+        {
+            if (File.Exists(reasonPath))
+                File.Delete(reasonPath);
+        }
     }
 }

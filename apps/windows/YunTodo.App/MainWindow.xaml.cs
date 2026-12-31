@@ -1173,8 +1173,8 @@ public sealed partial class MainWindow : Window
         }
         else if (ViewModel.AuthStatus == AuthSessionStatus.ReauthRequired)
         {
-            AccountSubtitleText.Text = "登录已过期 · 点击重新授权";
-            TitleBarSyncBadgeText.Text = "需要重新授权";
+            AccountSubtitleText.Text = TodoAuthErrorMessages.ReauthSubtitle();
+            TitleBarSyncBadgeText.Text = TodoAuthErrorMessages.ReauthBadgeText();
         }
         else if (ViewModel.IsSyncing)
         {
@@ -1243,6 +1243,8 @@ public sealed partial class MainWindow : Window
 
         if (!string.IsNullOrWhiteSpace(ViewModel.StatusBannerMessage))
         {
+            if (ViewModel.IsReauthBannerActive)
+                ClearStatusBannerUndo();
             StatusBannerInfoBar.Title = ViewModel.StatusBannerMessage;
             if (_bannerUndoAction is not null)
             {
@@ -3586,7 +3588,7 @@ public sealed partial class MainWindow : Window
 
         var switchItem = new MenuFlyoutItem
         {
-            Text = ViewModel.AuthStatus == AuthSessionStatus.ReauthRequired ? "重新授权登录" : "切换账号",
+            Text = ViewModel.AuthStatus == AuthSessionStatus.ReauthRequired ? TodoAuthErrorMessages.ReauthActionLabel() : "切换账号",
             Icon = new FontIcon { Glyph = "\uE748" },
         };
         switchItem.Click += async (_, _) => await RunSignInFlowAsync(

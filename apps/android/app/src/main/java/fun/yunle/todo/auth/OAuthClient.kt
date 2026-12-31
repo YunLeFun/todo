@@ -22,6 +22,7 @@ sealed interface CallbackParseResult {
     data class Success(val code: String, val state: String) : CallbackParseResult
     data class Failure(
         val message: String,
+        val code: String? = null,
         val state: String? = null,
         val isProviderError: Boolean = false,
     ) : CallbackParseResult
@@ -119,12 +120,36 @@ class OAuthClient(
             )
             is SdkCallbackParseResult.Failure -> when (val err = parsed.error) {
                 is YunleAuthException.ProviderError -> CallbackParseResult.Failure(
-                    message = err.message,
+                    message = AuthErrorMessages.callbackErrorMessage(
+                        code = err.code,
+                        rawMessage = err.description,
+                        isProviderError = true,
+                    ),
+                    code = err.code,
                     state = parsed.state,
                     isProviderError = true,
                 )
+                is YunleAuthException.StateMismatch -> CallbackParseResult.Failure(
+                    message = AuthErrorMessages.callbackErrorMessage("state_mismatch", err.message, isProviderError = false),
+                    code = "state_mismatch",
+                    state = parsed.state,
+                    isProviderError = false,
+                )
+                is YunleAuthException.IssuerMismatch -> CallbackParseResult.Failure(
+                    message = AuthErrorMessages.callbackErrorMessage("issuer_mismatch", err.message, isProviderError = false),
+                    code = "issuer_mismatch",
+                    state = parsed.state,
+                    isProviderError = false,
+                )
+                is YunleAuthException.MissingIssuer -> CallbackParseResult.Failure(
+                    message = AuthErrorMessages.callbackErrorMessage("missing_issuer", err.message, isProviderError = false),
+                    code = "missing_issuer",
+                    state = parsed.state,
+                    isProviderError = false,
+                )
                 else -> CallbackParseResult.Failure(
-                    message = err.message,
+                    message = AuthErrorMessages.callbackErrorMessage(null, err.message, isProviderError = false),
+                    code = null,
                     state = parsed.state,
                     isProviderError = false,
                 )

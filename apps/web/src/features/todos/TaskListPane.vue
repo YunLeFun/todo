@@ -23,7 +23,7 @@ import {
   DialogTitle,
 } from 'reka-ui'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { useAuth } from '@/features/auth'
+import { formatAuthUiText, formatReauthBanner, useAuth } from '@/features/auth'
 import {
   extractDueDateInput,
   getTagColorStyle,
@@ -67,7 +67,9 @@ interface Props {
 const COMPLETE_LINGER_MS = 650
 
 const store = useTodoStore()
-const { sessionId, isAuthenticated, needsReauth, startLogin } = useAuth()
+const { sessionId, isAuthenticated, needsReauth, reauthReason, startLogin } = useAuth()
+const authUi = computed(() => formatAuthUiText())
+const reauthBannerMessage = computed(() => formatReauthBanner(reauthReason.value, store.pendingCount))
 const { showToast, dismissToast } = useToast()
 const isOnline = useOnline()
 
@@ -1498,18 +1500,19 @@ defineExpose({
       <div class="mx-auto max-w-780px space-y-4">
         <div
           v-if="needsReauth"
+          data-testid="reauth-banner"
           class="text-sm text-warning-text px-4 py-3 border border-warning/35 rounded-ylf bg-warning-soft flex flex-wrap gap-3 items-center justify-between"
         >
           <div class="flex gap-2.5 items-center">
             <span class="i-lucide-key-round shrink-0 size-4.5" />
-            <span>云乐坊登录授权已过期。你离线编辑的 {{ store.pendingCount }} 条更改已安全保留，重新登录后继续提交。</span>
+            <span>{{ reauthBannerMessage }}</span>
           </div>
           <button
             type="button"
             class="text-xs text-fg-onAccent font-medium px-3 py-1.5 rounded-ylf-sm bg-brand cursor-pointer hover:bg-brand-hover"
             @click="startLogin()"
           >
-            重新授权
+            {{ authUi.reauthButton }}
           </button>
         </div>
 

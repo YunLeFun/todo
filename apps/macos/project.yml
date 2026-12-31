@@ -12,7 +12,7 @@ configFiles:
 packages:
   YunleApple:
     url: https://github.com/YunLeFun/ylf.git
-    revision: d11a0df98f989ab421e2685782387bb0b4efe5e1
+    revision: 5b7fa8f35a29e0e19c87e0b333e7626dbf835ebb
 settings:
   base:
     SWIFT_VERSION: '6.0'

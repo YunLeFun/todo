@@ -5,13 +5,22 @@ import { AccountAccessDeniedError, PhoneVerificationRequiredError, sharedTokenMa
 
 describe('auth callback 403 admission handling', () => {
   const originalFetch = globalThis.fetch
+  const originalLanguage = navigator.language
+  const originalLanguages = navigator.languages
 
   beforeEach(() => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'zh-CN' })
+    Object.defineProperty(navigator, 'languages', {
+      configurable: true,
+      value: ['zh-CN'],
+    })
     window.sessionStorage.clear()
     sharedTokenManager.clearSession()
   })
 
   afterEach(() => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: originalLanguage })
+    Object.defineProperty(navigator, 'languages', { configurable: true, value: originalLanguages })
     globalThis.fetch = originalFetch
     vi.restoreAllMocks()
   })
@@ -107,5 +116,39 @@ describe('auth callback 403 admission handling', () => {
     expect(request).toHaveBeenCalledTimes(step === 'sync'
       ? 2
       : 1)
+  })
+
+  it('localizes admission and code-exchange errors in en-US without leaking raw text', async () => {
+    Object.defineProperty(navigator, 'language', { configurable: true, value: 'en-US' })
+    Object.defineProperty(navigator, 'languages', {
+      configurable: true,
+      value: ['en-US'],
+    })
+
+    const state1 = 'en-phone-state-1234'
+    seedPendingFlow(state1)
+    globalThis.fetch = vi.fn(async () => Response.json({
+      error: 'PHONE_VERIFICATION_REQUIRED',
+      error_description: 'Phone verification required',
+    }, { status: 403 })) as unknown as typeof fetch
+
+    await expect(useAuth().completeCallback(new URLSearchParams({ code: 'auth-code-en-1', state: state1 })))
+      .rejects
+      .toMatchObject({
+        name: 'PhoneVerificationRequiredError',
+        message: 'Please link a Mainland China phone number on YunLeFun, then return here to sign in again.',
+      })
+
+    const state2 = 'en-ended-state-1234'
+    seedPendingFlow(state2)
+    globalThis.fetch = vi.fn(async () => Response.json({
+      error: 'invalid_grant',
+      error_description: 'session not found',
+    }, { status: 400 })) as unknown as typeof fetch
+
+    const err = await useAuth().completeCallback(new URLSearchParams({ code: 'auth-code-en-2', state: state2 })).catch(e => e)
+    expect(err).toBeInstanceOf(Error)
+    expect(err.message.toLowerCase()).toContain('no longer active')
+    expect(err.message.toLowerCase()).not.toContain('session not found')
   })
 })

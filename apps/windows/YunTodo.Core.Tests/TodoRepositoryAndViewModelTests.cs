@@ -799,4 +799,82 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
                 Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    private sealed class ThrowingSyncApiClient : ITodoApiClient
+    {
+        private int _syncCalls;
+        public string DeploymentKey => "official";
+
+        public Task<SyncResponse> SyncPageAsync(string cursor, int limit, string expectedSubject, CancellationToken cancellationToken = default)
+        {
+            _syncCalls++;
+            if (_syncCalls == 1)
+                return Task.FromResult(new SyncResponse { Records = [], Cursor = "1", HasMore = false });
+            throw new YunleAuthException(YunleAuthErrorCode.InvalidGrant, "session not found", 400, "invalid_grant");
+        }
+
+        public Task<MutationResponse> ApplyMutationAsync(OutboxMutation mutation, string expectedSubject, CancellationToken cancellationToken = default)
+        {
+            throw new TodoApiException(422, "validation_error", "rejected by server");
+        }
+    }
+
+    [Fact]
+    public async Task ViewModel_SyncNowPreservesWrappedNoticesAndLocalizesReauthBannerLifecycle()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"yunle-vm-reauth-{Guid.NewGuid():N}");
+        try
+        {
+            await using var repo = new TodoRepository(tempRoot);
+            var engine = new TodoSyncEngine(new ThrowingSyncApiClient());
+            var vm = new TodoWorkspaceViewModel(repo, () => engine, () => new DateOnly(2027, 1, 14));
+            var auth = new AuthSnapshot(AuthSessionStatus.Authenticated, "uid-reauth");
+            await vm.InitializeAsync(TodoDeploymentConfig.Official, auth);
+
+            await repo.CreateTaskAsync("触发推送通知");
+            await vm.SyncNowAsync();
+
+            Assert.True(vm.Notices.Count >= 2);
+            Assert.Contains(vm.Notices, n => n.Kind == SyncNoticeKind.Error && n.Message.Contains("rejected by server", StringComparison.Ordinal));
+            Assert.DoesNotContain(vm.Notices, n => n.Message.Contains("session not found", StringComparison.OrdinalIgnoreCase));
+
+            await vm.ApplyAuthChangeAsync(
+                TodoDeploymentConfig.Official,
+                new AuthSnapshot(AuthSessionStatus.ReauthRequired, "uid-reauth", ErrorMessage: "session not found"),
+                triggerSync: false);
+            Assert.False(string.IsNullOrWhiteSpace(vm.StatusBannerMessage));
+            Assert.DoesNotContain("session not found", vm.StatusBannerMessage, StringComparison.OrdinalIgnoreCase);
+
+            await vm.ApplyAuthChangeAsync(TodoDeploymentConfig.Official, auth, triggerSync: false);
+            Assert.Null(vm.StatusBannerMessage);
+
+            await vm.ApplyAuthChangeAsync(
+                TodoDeploymentConfig.Official,
+                new AuthSnapshot(AuthSessionStatus.ReauthRequired, "uid-reauth", ErrorMessage: "refresh token expired"),
+                triggerSync: false);
+            Assert.False(string.IsNullOrWhiteSpace(vm.StatusBannerMessage));
+            await vm.ApplyAuthChangeAsync(TodoDeploymentConfig.Official, AuthSnapshot.Guest, triggerSync: false);
+            Assert.Null(vm.StatusBannerMessage);
+
+            // Background reauth status update preserves SelectedTask and unsaved inspector draft edits.
+            await vm.ApplyAuthChangeAsync(TodoDeploymentConfig.Official, auth, triggerSync: false);
+            var draftTaskId = await repo.CreateTaskAsync("草稿任务");
+            await vm.ReloadSnapshotAsync();
+            var draftTask = vm.GetAllTasksSnapshot().Single(t => t.Id == draftTaskId);
+            vm.SelectTask(draftTask);
+            vm.DraftTitle = "未保存编辑";
+            vm.UpdateAuthStatusPreservingSelection(
+                TodoDeploymentConfig.Official,
+                new AuthSnapshot(AuthSessionStatus.ReauthRequired, "uid-reauth", ErrorMessage: "session not found"));
+            Assert.Equal(AuthSessionStatus.ReauthRequired, vm.AuthStatus);
+            Assert.Equal(draftTaskId, vm.SelectedTask?.Id);
+            Assert.Equal("未保存编辑", vm.DraftTitle);
+            Assert.DoesNotContain("session not found", vm.StatusBannerMessage, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

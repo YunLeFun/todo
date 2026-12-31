@@ -588,7 +588,7 @@ struct ListsOverviewView: View {
                 Image(systemName: "exclamationmark.icloud.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(TodoColors.overdueRed)
-                Text("登录已过期，点击重新授权恢复同步")
+                Text(TodoAuthErrorLocalization.reauthOverviewBanner())
                     .font(.subheadline)
                     .foregroundStyle(TodoColors.overdueRed)
                     .lineLimit(1)
@@ -1072,7 +1072,7 @@ struct ListsOverviewView: View {
             }
             return identityLabel
         case .reauthRequired:
-            return authSnapshot.errorMessage ?? "点击重新登录恢复同步"
+            return TodoAuthErrorLocalization.reauthDisplayMessage(for: authSnapshot)
         case .guest:
             return "点击登录云乐坊账号，开启跨端同步"
         }

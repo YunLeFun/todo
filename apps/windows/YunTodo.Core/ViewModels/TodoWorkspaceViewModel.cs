@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Yunle.Auth;
+using YunTodo.Core.Auth;
 using YunTodo.Core.Backup;
 using YunTodo.Core.Config;
 using YunTodo.Core.Models;
@@ -153,6 +154,12 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     private int _inboxCount;
     private string _currentViewTitle = "我的一天";
     private string? _statusBannerMessage;
+    private string? _reauthBannerMessage;
+    private (string DeploymentKey, string Subject, AuthReauthReason Reason)? _knownReauthReason;
+
+    public bool IsReauthBannerActive =>
+        _reauthBannerMessage is not null
+        && string.Equals(StatusBannerMessage, _reauthBannerMessage, StringComparison.Ordinal);
 
     private List<TodoTaskItem> _allTasks = [];
     private Dictionary<string, string> _listTitleById = new(StringComparer.OrdinalIgnoreCase);
@@ -521,9 +528,10 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public async Task InitializeAsync(
         TodoDeploymentConfig deployment,
         AuthSnapshot authSnapshot,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AuthReauthReason? knownReauthReason = null)
     {
-        ApplyAuthAndDeployment(deployment, authSnapshot);
+        ApplyAuthAndDeployment(deployment, authSnapshot, knownReauthReason);
         var targetPartition = authSnapshot.Status == AuthSessionStatus.Guest || string.IsNullOrWhiteSpace(authSnapshot.Subject)
             ? TodoPartitionKey.Guest()
             : new TodoPartitionKey(deployment.DeploymentKey, authSnapshot.Subject);
@@ -538,9 +546,10 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         TodoDeploymentConfig deployment,
         AuthSnapshot authSnapshot,
         bool triggerSync = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AuthReauthReason? knownReauthReason = null)
     {
-        ApplyAuthAndDeployment(deployment, authSnapshot);
+        ApplyAuthAndDeployment(deployment, authSnapshot, knownReauthReason);
         var targetPartition = authSnapshot.Status == AuthSessionStatus.Guest || string.IsNullOrWhiteSpace(authSnapshot.Subject)
             ? TodoPartitionKey.Guest()
             : new TodoPartitionKey(deployment.DeploymentKey, authSnapshot.Subject);
@@ -1757,13 +1766,17 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
                 {
                     foreach (var notice in ex.Notices)
                         Notices.Add(notice);
-                    Notices.Add(new SyncNotice(Guid.NewGuid().ToString("D"), SyncNoticeKind.Error, ex.Message));
+                    RecordReauthReasonIfTerminal(ex.InnerException);
+                    var message = TodoAuthErrorMessages.FormatAuthError(ex);
+                    Notices.Add(new SyncNotice(Guid.NewGuid().ToString("D"), SyncNoticeKind.Error, message));
                     await ReloadSnapshotAsync(cancellationToken);
                     lastResult = null;
                 }
                 catch (Exception ex)
                 {
-                    Notices.Add(new SyncNotice(Guid.NewGuid().ToString("D"), SyncNoticeKind.Error, ex.Message));
+                    RecordReauthReasonIfTerminal(ex);
+                    var message = TodoAuthErrorMessages.FormatAuthError(ex);
+                    Notices.Add(new SyncNotice(Guid.NewGuid().ToString("D"), SyncNoticeKind.Error, message));
                     await ReloadSnapshotAsync(cancellationToken);
                     lastResult = null;
                 }
@@ -1795,7 +1808,35 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             Notices.Remove(target);
     }
 
-    private void ApplyAuthAndDeployment(TodoDeploymentConfig deployment, AuthSnapshot authSnapshot)
+    public void UpdateAuthStatusPreservingSelection(
+        TodoDeploymentConfig deployment,
+        AuthSnapshot authSnapshot,
+        AuthReauthReason? knownReason = null)
+    {
+        ApplyAuthAndDeployment(deployment, authSnapshot, knownReason);
+    }
+
+    private void RecordReauthReasonIfTerminal(Exception? error)
+    {
+        if (error is not YunleAuthException authEx || !TodoAuthErrorMessages.IsTerminalRefreshFailure(authEx))
+            return;
+        var deploymentKey = ActivePartition.DeploymentKey;
+        var subject = ActivePartition.Subject;
+        if (string.IsNullOrWhiteSpace(deploymentKey) || string.IsNullOrWhiteSpace(subject))
+            return;
+        var reason = TodoAuthErrorMessages.ClassifyRefreshFailure(authEx);
+        _knownReauthReason = (deploymentKey, subject, reason);
+        if (AuthStatus == AuthSessionStatus.ReauthRequired)
+        {
+            _reauthBannerMessage = TodoAuthErrorMessages.FormatReauthMessage(reason);
+            StatusBannerMessage = _reauthBannerMessage;
+        }
+    }
+
+    private void ApplyAuthAndDeployment(
+        TodoDeploymentConfig deployment,
+        AuthSnapshot authSnapshot,
+        AuthReauthReason? knownReason = null)
     {
         AuthStatus = authSnapshot.Status;
         DeploymentOriginDisplay = deployment.ApiOrigin;
@@ -1804,13 +1845,45 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             AccountDisplayName = "离线访客";
             AccountAvatarUrl = null;
             PartitionLabel = "guest (本机离线)";
+            _knownReauthReason = null;
+            ClearReauthBannerIfActive();
         }
         else
         {
             AccountDisplayName = authSnapshot.Profile?.DisplayName ?? authSnapshot.Subject;
             AccountAvatarUrl = authSnapshot.Profile?.AvatarUrl;
             PartitionLabel = $"{deployment.DeploymentKey}/{authSnapshot.Subject}";
+            if (authSnapshot.Status == AuthSessionStatus.ReauthRequired)
+            {
+                var matchingReason = knownReason
+                    ?? (_knownReauthReason is { } entry
+                        && string.Equals(entry.DeploymentKey, deployment.DeploymentKey, StringComparison.Ordinal)
+                        && string.Equals(entry.Subject, authSnapshot.Subject, StringComparison.Ordinal)
+                        ? entry.Reason
+                        : null);
+                if (matchingReason.HasValue)
+                    _knownReauthReason = (deployment.DeploymentKey, authSnapshot.Subject, matchingReason.Value);
+                else
+                    _knownReauthReason = null;
+                _reauthBannerMessage = TodoAuthErrorMessages.FormatSnapshotError(authSnapshot, knownReason: matchingReason);
+                StatusBannerMessage = _reauthBannerMessage;
+            }
+            else
+            {
+                _knownReauthReason = null;
+                ClearReauthBannerIfActive();
+            }
         }
+    }
+
+    private void ClearReauthBannerIfActive()
+    {
+        if (_reauthBannerMessage is not null
+            && string.Equals(StatusBannerMessage, _reauthBannerMessage, StringComparison.Ordinal))
+        {
+            StatusBannerMessage = null;
+        }
+        _reauthBannerMessage = null;
     }
 
     private void ApplyCurrentFilter()

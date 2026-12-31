@@ -3,7 +3,7 @@ import type { GroupStorage } from './group-storage'
 import type { MyDayDisplayStrategy } from './myday-strategy'
 import type { SidebarItem, SidebarKey, SidebarOrder, SidebarTarget } from './sidebar-order'
 import type { StartupViewOption } from './startup-view'
-import type { AuthStatus } from '@/features/auth'
+import type { AuthReauthReason, AuthStatus } from '@/features/auth'
 import type {
   CompletedCleanupMode,
   CompletedCleanupResponse,
@@ -28,7 +28,7 @@ import type {
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { getDeploymentStorageSuffix, getTodoConfig } from '@/config/env'
-import { ReauthRequiredError, sharedTokenManager } from '@/features/auth'
+import { formatReauthReasonMessage, ReauthRequiredError, sharedTokenManager } from '@/features/auth'
 import { playCompletionSound, unlockCompletionSound } from '@/features/completion-sound'
 import {
   buildUpdatedTaskValue,
@@ -172,7 +172,7 @@ export interface CreateTodoStoreDeps {
   syncEngine?: SyncEngine
   cleanupCompletedTasks?: (body: { mode: CompletedCleanupMode, olderThanDays?: number | null, dryRun?: boolean, limit?: number }, expectedUid?: string, expectedSessionId?: string) => Promise<CompletedCleanupResponse>
   getAuthSnapshot?: () => { status: AuthStatus, uid: string | null, sessionId?: string | null }
-  markReauthRequired?: (uid?: string, expectedSessionId?: string) => void
+  markReauthRequired?: (uid?: string, expectedSessionId?: string, reason?: AuthReauthReason) => void
   isOnline?: () => boolean
 }
 
@@ -1211,9 +1211,9 @@ export const useTodoStore = defineStore('todo', () => {
 
         if (error instanceof ReauthRequiredError) {
           if (deps.markReauthRequired)
-            deps.markReauthRequired(targetUid, targetSessionId)
+            deps.markReauthRequired(targetUid, targetSessionId, error.reason)
           else
-            sharedTokenManager.markReauthRequired(targetUid, targetSessionId)
+            sharedTokenManager.markReauthRequired(targetUid, targetSessionId, error.reason)
           return 'reauth_required'
         }
         if (!isSameSession())
@@ -3784,15 +3784,15 @@ export const useTodoStore = defineStore('todo', () => {
           }
           if (error instanceof ReauthRequiredError) {
             if (deps.markReauthRequired)
-              deps.markReauthRequired(targetUid, targetSessionId ?? undefined)
+              deps.markReauthRequired(targetUid, targetSessionId ?? undefined, error.reason)
             else
-              sharedTokenManager.markReauthRequired(targetUid, targetSessionId ?? undefined)
+              sharedTokenManager.markReauthRequired(targetUid, targetSessionId ?? undefined, error.reason)
             return {
               importedLists,
               importedTasks,
               skipped,
               aborted: true,
-              error: '登录状态已过期，请重新登录后再试',
+              error: error.message || formatReauthReasonMessage(error.reason ?? 'session_expired'),
               importedIds,
             }
           }

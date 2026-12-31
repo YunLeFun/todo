@@ -421,7 +421,7 @@ struct MacAccountSettingsView: View {
                 if let authError = auth.errorMessage, !authError.isEmpty {
                     SettingsSectionNoticeRow(
                         systemImage: "exclamationmark.triangle.fill",
-                        text: authError,
+                        text: TodoAuthErrorLocalization.reauthDisplayMessage(for: auth),
                         color: TodoColors.overdueRed
                     )
                 }
@@ -753,7 +753,7 @@ struct MacAccountSettingsView: View {
 
     private func syncStatusText(auth: AuthSnapshot, syncState: SyncUiState) -> String {
         if auth.status == .reauthRequired {
-            return "需要重新授权"
+            return TodoAuthErrorLocalization.reauthStatusShort()
         }
         return syncState.isSyncing ? "正在同步…" : "正常"
     }

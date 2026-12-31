@@ -63,10 +63,14 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
     }
 
     func testAdmissionErrorsUseTrustedRecoveryMessages() {
-        let error = OAuthTokenError(status: 403, code: "ADMISSION_INCONSISTENT", message: "raw")
-        XCTAssertTrue(error.localizedDescription.contains("无需更换手机号"))
-        XCTAssertFalse(OAuthTokenError(status: 403, code: "unknown", message: "raw").message.contains("手机号"))
-        XCTAssertEqual(OAuthTokenError(status: 503, code: "unknown", message: "retry").message, "retry")
+        let zhError = OAuthTokenError(status: 403, code: "ADMISSION_INCONSISTENT", message: "raw", language: .zhHans)
+        XCTAssertTrue(zhError.localizedDescription.contains("无需更换手机号"))
+        XCTAssertFalse(OAuthTokenError(status: 403, code: "unknown", message: "raw", language: .zhHans).message.contains("手机号"))
+        XCTAssertEqual(OAuthTokenError(status: 503, code: "unknown", message: "retry", language: .zhHans).message, "retry")
+
+        let enError = OAuthTokenError(status: 403, code: "ADMISSION_INCONSISTENT", message: "raw", language: .en)
+        XCTAssertTrue(enError.localizedDescription.lowercased().contains("phone number"))
+        XCTAssertFalse(OAuthTokenError(status: 403, code: "unknown", message: "raw", language: .en).message.lowercased().contains("phone"))
     }
 
     func testPkceChallengeMatchesRfc7636TestVector() {
@@ -101,7 +105,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         let denied = client.parseCallbackUrl(
             URL(string: "fun.yunle.todo:/oauth/callback?error=access_denied&error_description=User+cancelled&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!
         )
-        if case .failure(_, _, let isProviderError) = denied {
+        if case .failure(_, _, _, let isProviderError) = denied {
             XCTAssertTrue(isProviderError)
         } else {
             XCTFail("Expected provider error")
@@ -964,6 +968,162 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         let payload = base64Url(["sub": "u1", "scope": scope])
         return "\(header).\(payload).sig"
     }
+
+    func testRefreshReadAndWriteFailuresPreserveNewestRotatedToken() async throws {
+        let clock = ClockBox(1_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage.writeSession(
+            PersistedAuthSession(uid: "uid-r", sessionId: "sess-r", refreshToken: "rt-1", updatedAt: 100)
+        )
+        let seenTokens = TokenRecorder()
+        let step = StatusBox(0)
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            if let tokenPart = body.split(separator: "&").first(where: { $0.hasPrefix("refresh_token=") }) {
+                await seenTokens.append(String(tokenPart.dropFirst("refresh_token=".count)))
+            }
+            let current = await step.get() + 1
+            await step.set(current)
+            if current == 1 {
+                storage.readError = KeychainStorageError(status: errSecIO)
+                storage.writeError = KeychainStorageError(status: errSecIO)
+            } else if current == 2 {
+                storage.writeError = KeychainStorageError(status: errSecIO)
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let payload = #"{"access_token":"at-\#(current + 1)","refresh_token":"rt-\#(current + 1)","token_type":"Bearer","expires_in":300}"#
+            return (Data(payload.utf8), resp)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { clock.get() }, language: .zhHans)
+        let tok2 = try await manager.getAccessToken(forceRefresh: true)
+        XCTAssertEqual(tok2, "at-2")
+        // Second rotation while storage still fails must send rt-2 (not rt-1) and retain rt-3.
+        let tok3 = try await manager.getAccessToken(forceRefresh: true)
+        XCTAssertEqual(tok3, "at-3")
+        let recorded = await seenTokens.values()
+        XCTAssertEqual(recorded, ["rt-1", "rt-2"])
+
+        // Storage recovers -> next call flushes newest credential (rt-3) without re-rotating.
+        storage.readError = nil
+        storage.writeError = nil
+        let cached = try await manager.getAccessToken(forceRefresh: false)
+        XCTAssertEqual(cached, "at-3")
+        XCTAssertEqual(try storage.readSession()?.refreshToken, "rt-3")
+    }
+
+    func testPendingWriteCannotResurrectAfterReauthOrSignOutAndReloadKeepsPending() async throws {
+        let clock = ClockBox(1_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage.writeSession(
+            PersistedAuthSession(uid: "uid-p", sessionId: "sess-p", refreshToken: "rt-1", updatedAt: 100)
+        )
+        let mode = PictureBox("rotate")
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            if await mode.get() == "rotate" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"access_token":"at-2","refresh_token":"rt-2","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"error":"invalid_grant","error_description":"session not found"}"#.utf8), resp)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { clock.get() }, language: .zhHans)
+        storage.writeError = KeychainStorageError(status: errSecIO)
+        _ = try await manager.getAccessToken(forceRefresh: true)
+        // Reload while pending write is unsaved must keep authenticated state.
+        manager.reloadSessionFromStorage()
+        XCTAssertEqual(manager.snapshot.status, .authenticated)
+
+        // Reauth while storage write still fails must supersede the pending authenticated write.
+        await mode.set("session-not-found")
+        do {
+            _ = try await manager.getAccessToken(forceRefresh: true)
+            XCTFail("Expected ReauthRequiredError")
+        } catch let error as ReauthRequiredError {
+            XCTAssertFalse(error.message.lowercased().contains("session not found"))
+            XCTAssertEqual(error.reason, .sessionEnded)
+            XCTAssertEqual(manager.snapshot.errorMessage, error.message)
+        }
+        XCTAssertEqual(manager.snapshot.status, .reauthRequired)
+
+        // Once storage recovers, flushing pending state persists reauthRequired (never resurrects authenticated).
+        storage.writeError = nil
+        manager.reloadSessionFromStorage()
+        XCTAssertEqual(manager.snapshot.status, .reauthRequired)
+        XCTAssertEqual(try storage.readSession()?.reauthRequired, true)
+        XCTAssertEqual(try storage.readSession()?.reauthReason, .sessionEnded)
+
+        // Failed signOut preserves session; successful signOut clears it permanently.
+        storage.writeError = KeychainStorageError(status: errSecIO)
+        XCTAssertFalse(manager.signOut())
+        XCTAssertEqual(manager.snapshot.status, .reauthRequired)
+
+        storage.writeError = nil
+        XCTAssertTrue(manager.signOut())
+        XCTAssertEqual(manager.snapshot.status, .guest)
+        XCTAssertNil(try storage.readSession())
+    }
+
+    func testHttp503WithInvalidGrantPreservesSessionAndLocalizationCoversZhAndEn() async throws {
+        let clock = ClockBox(1_000_000)
+        let storage503 = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage503.writeSession(
+            PersistedAuthSession(uid: "uid-503", sessionId: "sess-503", refreshToken: "rt-1", updatedAt: 100)
+        )
+        let client503 = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            let resp = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"error":"invalid_grant","error_description":"session not found"}"#.utf8), resp)
+        })
+        let manager503 = TodoAuthManager(storage: storage503, oauthClient: client503, nowMs: { clock.get() }, language: .zhHans)
+        do {
+            _ = try await manager503.getAccessToken(forceRefresh: true)
+            XCTFail("Expected OAuthTokenError for 503")
+        } catch let error as OAuthTokenError {
+            XCTAssertEqual(error.status, 503)
+        }
+        XCTAssertEqual(manager503.snapshot.status, .authenticated)
+        XCTAssertEqual(try storage503.readSession()?.reauthRequired, false)
+
+        // Verify English localization never leaks raw "session not found".
+        let storageEn = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storageEn.writeSession(
+            PersistedAuthSession(uid: "uid-en", sessionId: "sess-en", refreshToken: "rt-1", updatedAt: 100)
+        )
+        let client400 = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            let resp = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"error":"invalid_grant","error_description":"session not found"}"#.utf8), resp)
+        })
+        let managerEn = TodoAuthManager(storage: storageEn, oauthClient: client400, nowMs: { clock.get() }, language: .en)
+        do {
+            _ = try await managerEn.getAccessToken(forceRefresh: true)
+            XCTFail("Expected ReauthRequiredError")
+        } catch let error as ReauthRequiredError {
+            XCTAssertFalse(error.message.lowercased().contains("session not found"))
+            XCTAssertTrue(error.message.lowercased().contains("no longer active"))
+            XCTAssertEqual(managerEn.snapshot.errorMessage, error.message)
+        }
+
+        // Verify callback ProviderError is localized in both zh-Hans and en.
+        let zhCb = TodoAuthErrorLocalization.callbackErrorMessage(code: "access_denied", rawMessage: "User cancelled", isProviderError: true, language: .zhHans)
+        let enCb = TodoAuthErrorLocalization.callbackErrorMessage(code: "access_denied", rawMessage: "User cancelled", isProviderError: true, language: .en)
+        XCTAssertEqual(zhCb, "此次授权已取消")
+        XCTAssertEqual(enCb, "Authorization was cancelled.")
+
+        // Secondary markReauthRequired without reason preserves the existing specific reason.
+        managerEn.markReauthRequired(errorMessage: nil, expectedUid: "uid-en", expectedSessionId: "sess-en")
+        XCTAssertEqual(managerEn.snapshot.reauthReason, .sessionEnded)
+    }
+}
+
+private actor TokenRecorder {
+    private var items: [String] = []
+    func append(_ value: String) { items.append(value) }
+    func values() -> [String] { items }
 }
 
 private actor PictureBox {

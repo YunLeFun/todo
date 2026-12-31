@@ -1,6 +1,8 @@
 package `fun`.yunle.todo
 
 import android.net.Uri
+import `fun`.yunle.todo.auth.AuthErrorMessages
+import `fun`.yunle.todo.auth.AuthReauthReason
 import `fun`.yunle.todo.auth.AuthSessionStorage
 import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.auth.CallbackParseResult
@@ -84,9 +86,24 @@ class TodoAuthManagerTest {
 
     @Test
     fun admissionErrorsUseTrustedRecoveryMessages() {
-        assertTrue(OAuthTokenException(403, "ADMISSION_INCONSISTENT", "raw").message.contains("无需更换手机号"))
-        assertFalse(OAuthTokenException(403, "unknown", "raw").message.contains("手机号"))
-        assertEquals("retry", OAuthTokenException(503, "unknown", "retry").message)
+        assertTrue(
+            OAuthTokenException(403, "ADMISSION_INCONSISTENT", "raw", java.util.Locale.SIMPLIFIED_CHINESE)
+                .message.contains("无需更换手机号"),
+        )
+        assertFalse(
+            OAuthTokenException(403, "unknown", "raw", java.util.Locale.SIMPLIFIED_CHINESE)
+                .message.contains("手机号"),
+        )
+        assertEquals("retry", OAuthTokenException(503, "unknown", "retry", java.util.Locale.SIMPLIFIED_CHINESE).message)
+
+        assertTrue(
+            OAuthTokenException(403, "ADMISSION_INCONSISTENT", "raw", java.util.Locale.US)
+                .message.lowercase().contains("phone number"),
+        )
+        assertFalse(
+            OAuthTokenException(403, "unknown", "raw", java.util.Locale.US)
+                .message.lowercase().contains("phone"),
+        )
     }
 
 
@@ -912,14 +929,162 @@ class TodoAuthManagerTest {
         assertNull(coordinator.pendingGuestMigrationPrompt.value)
     }
 
+    @Test
+    fun refreshReadAndWriteFailuresPreserveNewestRotatedToken() = runTest {
+        var now = 1_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        storage.writeSession(
+            PersistedAuthSession(uid = "uid-r", sessionId = "sess-r", refreshToken = "rt-1", updatedAt = 100L),
+        )
+        val seenTokens = mutableListOf<String>()
+        var step = 0
+        val oauthClient = OAuthClient(
+            connectionFactory = { url ->
+                FakeHttpConnection(url) { body ->
+                    body.split("&").firstOrNull { it.startsWith("refresh_token=") }?.let {
+                        seenTokens.add(it.removePrefix("refresh_token="))
+                    }
+                    step += 1
+                    if (step == 1) {
+                        storage.readError = SecurityException("keystore read unavailable")
+                        storage.writeError = SecurityException("keystore write unavailable")
+                    } else if (step == 2) {
+                        storage.writeError = SecurityException("keystore write unavailable")
+                    }
+                    FakeResponse(200, """{"access_token":"at-${step + 1}","refresh_token":"rt-${step + 1}","token_type":"Bearer","expires_in":300}""")
+                }
+            },
+        )
+        val manager = TodoAuthManager(storage, oauthClient, nowMs = { now }, localeProvider = { java.util.Locale.SIMPLIFIED_CHINESE })
+        assertEquals("at-2", manager.getAccessToken(forceRefresh = true))
+        assertEquals("at-3", manager.getAccessToken(forceRefresh = true))
+        assertEquals(listOf("rt-1", "rt-2"), seenTokens)
+
+        storage.readError = null
+        storage.writeError = null
+        assertEquals("at-3", manager.getAccessToken(forceRefresh = false))
+        assertEquals("rt-3", storage.readSession()?.refreshToken)
+    }
+
+    @Test
+    fun pendingWriteCannotResurrectAfterReauthOrSignOutAnd503PreservesSession() = runTest {
+        val now = 1_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        storage.writeSession(
+            PersistedAuthSession(uid = "uid-p", sessionId = "sess-p", refreshToken = "rt-1", updatedAt = 100L),
+        )
+        var mode = "rotate"
+        val oauthClient = OAuthClient(
+            connectionFactory = { url ->
+                FakeHttpConnection(url) {
+                    when (mode) {
+                        "rotate" -> FakeResponse(200, """{"access_token":"at-2","refresh_token":"rt-2","token_type":"Bearer","expires_in":300}""")
+                        "503" -> FakeResponse(503, """{"error":"invalid_grant","error_description":"session not found"}""")
+                        else -> FakeResponse(400, """{"error":"invalid_grant","error_description":"session not found"}""")
+                    }
+                }
+            },
+        )
+        val manager = TodoAuthManager(storage, oauthClient, nowMs = { now }, localeProvider = { java.util.Locale.US })
+
+        // HTTP 503 carrying invalid_grant must preserve authenticated session.
+        mode = "503"
+        val err503 = runCatching { manager.getAccessToken(forceRefresh = true) }.exceptionOrNull()
+        assertTrue(err503 is OAuthTokenException && err503.status == 503)
+        assertEquals(AuthStatus.AUTHENTICATED, manager.snapshot.value.status)
+
+        // Write fails for rt-2, then session not found triggers reauth while write is still failing.
+        mode = "rotate"
+        storage.writeError = SecurityException("write failed")
+        assertEquals("at-2", manager.getAccessToken(forceRefresh = true))
+
+        mode = "session-not-found"
+        val reauthErr = runCatching { manager.getAccessToken(forceRefresh = true) }.exceptionOrNull()
+        assertTrue(reauthErr is ReauthRequiredException)
+        assertFalse(reauthErr!!.message.orEmpty().lowercase().contains("session not found"))
+        assertTrue(reauthErr.message.orEmpty().lowercase().contains("no longer active"))
+        assertEquals(AuthStatus.REAUTH_REQUIRED, manager.snapshot.value.status)
+        assertEquals(reauthErr.message, manager.snapshot.value.errorMessage)
+
+        // Storage recovers; next call persists reauthRequired instead of resurrecting authenticated state.
+        storage.writeError = null
+        runCatching { manager.getAccessToken(forceRefresh = false) }
+        assertTrue(storage.readSession()?.reauthRequired == true)
+
+        // Secondary markReauthRequired without reason preserves SESSION_ENDED.
+        manager.markReauthRequired(errorMessage = null, expectedUid = "uid-p", expectedSessionId = "sess-p")
+        assertEquals(AuthReauthReason.SESSION_ENDED, manager.snapshot.value.reauthReason)
+
+        // Failed signOut preserves state; successful signOut clears it.
+        storage.writeError = SecurityException("delete failed")
+        assertTrue(runCatching { manager.signOut() }.isFailure)
+        assertEquals(AuthStatus.REAUTH_REQUIRED, manager.snapshot.value.status)
+
+        storage.writeError = null
+        manager.signOut()
+        assertEquals(AuthStatus.GUEST, manager.snapshot.value.status)
+        assertNull(storage.readSession())
+
+        // Verify zh-Hans callback localization never leaks raw text.
+        assertEquals(
+            "此次授权已取消",
+            AuthErrorMessages.callbackErrorMessage("access_denied", "User cancelled", true, java.util.Locale.SIMPLIFIED_CHINESE),
+        )
+        assertEquals(
+            "Authorization was cancelled.",
+            AuthErrorMessages.callbackErrorMessage("access_denied", "User cancelled", true, java.util.Locale.US),
+        )
+    }
+
+    @Test
+    fun reauthReasonMetadataRoundTripsAndClearsOnSessionChange() {
+        val context = RuntimeEnvironment.getApplication()
+        val ns = TodoConfig.OFFICIAL_DEPLOYMENT_ID
+        val reauthSession = PersistedAuthSession(
+            uid = "uid-meta",
+            sessionId = "sess-meta-1",
+            deploymentId = ns,
+            refreshToken = "",
+            reauthRequired = true,
+            reauthReason = AuthReauthReason.PHONE_VERIFICATION_REQUIRED,
+            updatedAt = 1_000L,
+        )
+        KeystoreAuthSessionStorage.persistReauthReasonMeta(context, reauthSession, ns)
+        assertEquals(
+            AuthReauthReason.PHONE_VERIFICATION_REQUIRED,
+            KeystoreAuthSessionStorage.readReauthReasonMeta(context, ns, "uid-meta", "sess-meta-1"),
+        )
+        assertNull(KeystoreAuthSessionStorage.readReauthReasonMeta(context, ns, "uid-meta", "sess-other"))
+        assertNull(KeystoreAuthSessionStorage.readReauthReasonMeta(context, ns, "uid-other", "sess-meta-1"))
+
+        // Re-authenticated session or sign-out clears stored reason metadata.
+        KeystoreAuthSessionStorage.persistReauthReasonMeta(
+            context,
+            reauthSession.copy(reauthRequired = false, reauthReason = null, refreshToken = "rt-new"),
+            ns,
+        )
+        assertNull(KeystoreAuthSessionStorage.readReauthReasonMeta(context, ns, "uid-meta", "sess-meta-1"))
+
+        KeystoreAuthSessionStorage.persistReauthReasonMeta(context, reauthSession, ns)
+        KeystoreAuthSessionStorage.persistReauthReasonMeta(context, null, ns)
+        assertNull(KeystoreAuthSessionStorage.readReauthReasonMeta(context, ns, "uid-meta", "sess-meta-1"))
+    }
+
     private class InMemoryAuthSessionStorage(
         private val nowMs: () -> Long,
     ) : AuthSessionStorage {
         private var session: PersistedAuthSession? = null
         private var pendingFlow: PendingAuthFlow? = null
+        var readError: Throwable? = null
+        var writeError: Throwable? = null
 
-        override fun readSession(): PersistedAuthSession? = session
+        override fun readSession(): PersistedAuthSession? {
+            readError?.let { throw it }
+            return session
+        }
+
         override fun writeSession(session: PersistedAuthSession?) {
+            writeError?.let { throw it }
             this.session = session
         }
 

@@ -1,5 +1,7 @@
 package `fun`.yunle.todo.auth
 
+import java.util.Locale
+
 enum class AuthStatus {
     GUEST,
     AUTHENTICATED,
@@ -15,6 +17,7 @@ data class AuthSnapshot(
     val profileUpdatedAt: Long? = null,
     val busy: Boolean = false,
     val errorMessage: String? = null,
+    val reauthReason: AuthReauthReason? = null,
 )
 
 data class PersistedAuthSession(
@@ -27,6 +30,7 @@ data class PersistedAuthSession(
     val displayName: String? = null,
     val avatarUrl: String? = null,
     val profileUpdatedAt: Long? = null,
+    val reauthReason: AuthReauthReason? = null,
 )
 
 data class AuthUserInfo(
@@ -56,18 +60,19 @@ data class OAuthTokenResponse(
 class OAuthTokenException(
     val status: Int,
     val code: String,
-    message: String,
-) : RuntimeException(message) {
-    override val message: String = if (status != 403) message else when (code) {
-        "PHONE_VERIFICATION_REQUIRED" -> "请在云乐坊安全设置中绑定中国大陆手机号，再重新授权。"
-        "ADMISSION_INCONSISTENT" -> "账号验证记录异常，请联系云乐坊客服核对，无需更换手机号。"
-        "ACCOUNT_DISABLED" -> "此账号已停用或受限，请在云乐坊查看账号状态。"
-        else -> "请切换账号，或联系管理员确认云待办访问权限。"
+    val rawMessage: String,
+    locale: Locale = Locale.getDefault(),
+) : RuntimeException(rawMessage) {
+    override val message: String = if (status != 403) {
+        rawMessage
+    } else {
+        AuthErrorMessages.admissionMessage(code, locale)
     }
 }
 
 class ReauthRequiredException(
-    override val message: String = "需要重新授权云乐坊账号",
+    override val message: String = AuthErrorMessages.reauthMessage(AuthReauthReason.SESSION_EXPIRED),
+    val reason: AuthReauthReason? = null,
 ) : RuntimeException(message)
 
 class SessionSwitchedException(

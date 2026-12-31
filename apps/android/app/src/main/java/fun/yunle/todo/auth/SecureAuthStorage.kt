@@ -44,13 +44,18 @@ class KeystoreAuthSessionStorage(
     @Synchronized
     override fun readSession(): PersistedAuthSession? {
         migrateLegacySessionIfNeeded()
-        return runCatching { sdkStorage.readSession(namespace) }.getOrNull()?.toTodoSession()
+        return try {
+            sdkStorage.readSession(namespace)?.toTodoSession()
+        } catch (e: YunleAuthException) {
+            throw SecurityException(e.message, e)
+        }
     }
 
     @Synchronized
     override fun writeSession(session: PersistedAuthSession?) {
         try {
             sdkStorage.writeSession(session?.toSdkSession(namespace), namespace)
+            persistReauthReasonMeta(appContext, session, namespace)
         } catch (e: YunleAuthException) {
             throw SecurityException(e.message, e)
         }
@@ -166,6 +171,7 @@ class KeystoreAuthSessionStorage(
         deploymentId = namespace,
         refreshToken = refreshToken,
         reauthRequired = reauthRequired,
+        reauthReason = if (reauthRequired) readReauthReasonMeta(appContext, namespace, uid, sessionId) else null,
         updatedAt = updatedAtMs,
         displayName = displayName,
         avatarUrl = avatarUrl,
@@ -203,8 +209,46 @@ class KeystoreAuthSessionStorage(
         private const val LEGACY_PREFIX_GCM = "gcm:v1:"
         private const val LEGACY_PREFS_SESSION = "yunle_todo_auth_secure"
         private const val LEGACY_PREFS_FLOW = "yunle_todo_auth_flow"
+        private const val PREFS_AUTH_META = "yunle_todo_auth_meta"
         private const val LEGACY_KEY_SESSION_BLOB = "session_v1"
         private const val LEGACY_KEY_PENDING_FLOW = "pending_flow_v1"
         private const val FLOW_TTL_MS = SdkAuthSessionStorage.DEFAULT_FLOW_TTL_MS
+
+        internal fun persistReauthReasonMeta(
+            context: Context,
+            session: PersistedAuthSession?,
+            defaultNamespace: String,
+        ) {
+            val prefs = context.getSharedPreferences(PREFS_AUTH_META, Context.MODE_PRIVATE)
+            val ns = session?.deploymentId?.takeIf { it.isNotBlank() } ?: defaultNamespace
+            val keyPrefix = "reauth:$ns:"
+            val editor = prefs.edit()
+            if (session != null && session.reauthRequired && session.reauthReason != null) {
+                editor
+                    .putString("${keyPrefix}uid", session.uid)
+                    .putString("${keyPrefix}sessionId", session.sessionId)
+                    .putString("${keyPrefix}reason", session.reauthReason.name)
+            } else {
+                editor
+                    .remove("${keyPrefix}uid")
+                    .remove("${keyPrefix}sessionId")
+                    .remove("${keyPrefix}reason")
+            }
+            editor.commit()
+        }
+
+        internal fun readReauthReasonMeta(
+            context: Context,
+            ns: String,
+            uid: String,
+            sessionId: String,
+        ): AuthReauthReason? {
+            val prefs = context.getSharedPreferences(PREFS_AUTH_META, Context.MODE_PRIVATE)
+            val keyPrefix = "reauth:$ns:"
+            if (prefs.getString("${keyPrefix}uid", null) != uid) return null
+            if (prefs.getString("${keyPrefix}sessionId", null) != sessionId) return null
+            val raw = prefs.getString("${keyPrefix}reason", null) ?: return null
+            return runCatching { AuthReauthReason.valueOf(raw) }.getOrNull()
+        }
     }
 }

@@ -683,7 +683,7 @@ struct MacTodoSidebarView: View {
                 Button {
                     Task { await container.startLogin(switchAccount: false) }
                 } label: {
-                    Text("重新授权以恢复云同步")
+                    Text(TodoAuthErrorLocalization.reauthActionButton())
                         .font(.caption2.weight(.medium))
                 }
                 .macGlassButtonStyle()
@@ -723,7 +723,7 @@ struct MacTodoSidebarView: View {
         case .guest:
             return "登录后可云同步"
         case .reauthRequired:
-            return "登录已过期，需重新授权"
+            return TodoAuthErrorLocalization.reauthSidebarSubtitle()
         case .authenticated:
             let state = container.repository.syncState
             if let issue = MacSyncIssue(offline: container.isOffline, state: state, snapshot: snapshot) {

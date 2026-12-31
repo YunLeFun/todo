@@ -1,3 +1,5 @@
+import type { AuthReauthReason } from './error-messages'
+
 export type AuthStatus = 'guest' | 'authenticated' | 'reauth_required'
 
 export interface AuthConfig {
@@ -31,6 +33,7 @@ export interface PersistedAuthSession {
   deploymentId?: string
   refreshToken: string
   reauthRequired: boolean
+  reauthReason?: AuthReauthReason | null
   updatedAt: number
   profile?: AuthProfile | null
   profileScopeGranted?: boolean
@@ -55,4 +58,5 @@ export interface AuthSnapshot {
   sessionId: string | null
   profile: AuthProfile | null
   profileScopeGranted: boolean | null
+  reauthReason?: AuthReauthReason | null
 }

@@ -1318,10 +1318,10 @@ private struct SyncBannerView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(TodoColors.overdueRed)
-                    Text(authSnapshot.errorMessage ?? "登录状态已过期，请重新授权云同步。")
+                    Text(TodoAuthErrorLocalization.reauthDisplayMessage(for: authSnapshot))
                         .font(.caption)
                     Spacer()
-                    Button("去处理", action: onOpenAccount)
+                    Button(TodoAuthErrorLocalization.reauthHandleButton(), action: onOpenAccount)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .font(.caption.weight(.semibold))

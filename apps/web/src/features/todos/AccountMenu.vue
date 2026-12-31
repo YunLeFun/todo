@@ -7,7 +7,7 @@ import { onClickOutside, useDocumentVisibility, useOnline } from '@vueuse/core'
 import { fetchAccountBalances, formatAiPointBalance } from '@yunlefun/auth'
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { DEFAULT_API_ORIGIN, getDeploymentId, getTodoClientDownloadsConfig, isRuntimeConfigDegraded, OFFICIAL_DEPLOYMENT_ID } from '@/config/env'
-import { formatStorageBytes, useAuth, useEntitlements } from '@/features/auth'
+import { formatAuthUiText, formatReauthToast, formatStorageBytes, useAuth, useEntitlements } from '@/features/auth'
 import { completionSoundEnabled } from '@/features/completion-sound'
 import { accountReadOptions } from './account-usage'
 import AccountUsageDialog from './AccountUsageDialog.vue'
@@ -38,6 +38,7 @@ const {
   avatarUrl,
   isAuthenticated,
   needsReauth,
+  reauthReason,
   needsProfileScopeUpgrade,
   refreshingProfile,
   canGlobalSignOut,
@@ -225,11 +226,12 @@ const avatarInitial = computed(() => {
     : ''
 })
 
+const authUi = computed(() => formatAuthUiText())
 const accountTitle = computed(() => {
   if (isAuthenticated.value)
     return displayName.value || uid.value || accountLabel
   if (needsReauth.value)
-    return '授权已过期'
+    return authUi.value.accountTitleReauth
   return '本地离线模式'
 })
 
@@ -244,7 +246,7 @@ const accountSubtitle = computed(() => {
     return '云端已连接'
   }
   if (status.value === 'reauth_required')
-    return `待发送 ${store.pendingCount} 条本地保留`
+    return authUi.value.accountSubtitleReauth(store.pendingCount)
   return '数据仅保存在本机浏览器'
 })
 
@@ -375,12 +377,18 @@ async function handleSync() {
   const outcome = await store.syncNow()
   if (store.activeUid !== originUid || sessionId.value !== originSessionId)
     return
-  if (outcome === 'synced' && store.pendingCount === 0)
+  if (outcome === 'synced' && store.pendingCount === 0) {
     showToast({ message: '已与云端保持同步', tone: 'success' })
-  else if (outcome === 'offline')
+  }
+  else if (outcome === 'offline') {
     showToast({ message: '当前处于离线状态，恢复网络后将自动同步', tone: 'warning' })
-  else if (outcome === 'reauth_required')
-    showToast({ message: '登录授权已过期，请重新授权后再同步', tone: 'warning' })
+  }
+  else if (outcome === 'reauth_required') {
+    showToast({
+      message: formatReauthToast(reauthReason.value),
+      tone: 'warning',
+    })
+  }
 }
 
 function openCleanupDialog() {
@@ -489,15 +497,27 @@ async function handleBackupFileChange(event: Event) {
 
 async function handleSignOut() {
   closeMenu()
-  signOut()
+  try {
+    signOut()
+  }
+  catch {
+    showToast({ message: authUi.value.signOutFailed, tone: 'warning' })
+    return
+  }
   await store.switchPartition(null)
   showToast({ message: '已退出账号并切换为本地模式' })
 }
 
 async function handleGlobalSignOut() {
   closeMenu()
+  try {
+    signOutGlobal()
+  }
+  catch {
+    showToast({ message: authUi.value.signOutFailed, tone: 'warning' })
+    return
+  }
   await store.switchPartition(null)
-  signOutGlobal()
 }
 
 async function handleUpgradeProfileScope() {

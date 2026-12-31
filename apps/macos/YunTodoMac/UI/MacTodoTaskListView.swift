@@ -1340,10 +1340,10 @@ struct MacTodoTaskListView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(TodoColors.overdueRed)
-                    Text(authSnapshot.errorMessage ?? "登录状态已过期，请重新授权以恢复云端同步。")
+                    Text(TodoAuthErrorLocalization.reauthDisplayMessage(for: authSnapshot))
                         .font(.caption)
                     Spacer()
-                    Button("打开账号设置") {
+                    Button(TodoAuthErrorLocalization.openAccountSettingsButton()) {
                         settingsNavigation?.select(.account)
                         openSettings()
                     }

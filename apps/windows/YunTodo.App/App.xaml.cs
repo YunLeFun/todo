@@ -30,6 +30,7 @@ public partial class App : Application
 
     private TodoDeploymentConfig _deployment = TodoDeploymentConfig.Official;
     private TodoAuthCoordinator _coordinator;
+    private TodoAuthCoordinator? _observedCoordinator;
     private HttpTodoApiClient _apiClient;
     private HttpSharedListApiClient _sharedApiClient;
     private HttpTodoAttachmentApiClient _attachmentClient;
@@ -53,7 +54,8 @@ public partial class App : Application
     public App()
     {
         InitializeComponent();
-        _coordinator = new TodoAuthCoordinator(_deployment, _authStorage);
+        _coordinator = new TodoAuthCoordinator(_deployment, _authStorage, reauthReasonStorePath: ReauthReasonStorePath);
+        AttachCoordinatorObserver(_coordinator);
         _apiClient = new HttpTodoApiClient(_deployment, _coordinator.AuthClient);
         _sharedApiClient = new HttpSharedListApiClient(_deployment, _coordinator.AuthClient);
         _attachmentClient = new HttpTodoAttachmentApiClient(_deployment, _coordinator.AuthClient);
@@ -77,7 +79,10 @@ public partial class App : Application
 
         var snapshot = await _coordinator.AuthClient.InitializeAsync();
         await SwitchSharedStoreForSessionAsync(_deployment, snapshot);
-        await _viewModel.InitializeAsync(_deployment, snapshot);
+        await _viewModel.InitializeAsync(
+            _deployment,
+            snapshot,
+            knownReauthReason: _coordinator.GetClassifiedReauthReason(snapshot.Subject));
 
         if (snapshot.Status == AuthSessionStatus.Authenticated)
             _ = _viewModel.SyncNowAsync();
@@ -93,16 +98,18 @@ public partial class App : Application
         await BeginNativeHooksTransitionAsync();
         try
         {
-            nextCoordinator = new TodoAuthCoordinator(nextDeployment, _authStorage);
+            nextCoordinator = new TodoAuthCoordinator(nextDeployment, _authStorage, reauthReasonStorePath: ReauthReasonStorePath);
             var snapshot = await nextCoordinator.AuthClient.InitializeAsync();
             await _deploymentStore.SaveAsync(nextDeployment);
 
             if (nextDeployment != _deployment)
             {
+                DetachCoordinatorObserver();
                 _coordinator.Dispose();
                 _deployment = nextDeployment;
                 _coordinator = nextCoordinator;
                 nextCoordinator = null;
+                AttachCoordinatorObserver(_coordinator);
                 _apiClient = new HttpTodoApiClient(_deployment, _coordinator.AuthClient);
                 _sharedApiClient = new HttpSharedListApiClient(_deployment, _coordinator.AuthClient);
                 _attachmentClient = new HttpTodoAttachmentApiClient(_deployment, _coordinator.AuthClient);
@@ -115,7 +122,11 @@ public partial class App : Application
             }
 
             await SwitchSharedStoreForSessionAsync(_deployment, snapshot);
-            await _viewModel.ApplyAuthChangeAsync(_deployment, snapshot, triggerSync: true);
+            await _viewModel.ApplyAuthChangeAsync(
+                _deployment,
+                snapshot,
+                triggerSync: true,
+                knownReauthReason: _coordinator.GetClassifiedReauthReason(snapshot.Subject));
             transitioned = true;
         }
         finally
@@ -132,7 +143,11 @@ public partial class App : Application
         try
         {
             await SwitchSharedStoreForSessionAsync(_deployment, snapshot);
-            await _viewModel.ApplyAuthChangeAsync(_deployment, snapshot, triggerSync);
+            await _viewModel.ApplyAuthChangeAsync(
+                _deployment,
+                snapshot,
+                triggerSync,
+                knownReauthReason: _coordinator.GetClassifiedReauthReason(snapshot.Subject));
             transitioned = true;
         }
         finally
@@ -255,9 +270,11 @@ public partial class App : Application
         if (nextDeployment == _deployment)
             return;
 
+        DetachCoordinatorObserver();
         _coordinator.Dispose();
         _deployment = nextDeployment;
-        _coordinator = new TodoAuthCoordinator(_deployment, _authStorage);
+        _coordinator = new TodoAuthCoordinator(_deployment, _authStorage, reauthReasonStorePath: ReauthReasonStorePath);
+        AttachCoordinatorObserver(_coordinator);
         _apiClient = new HttpTodoApiClient(_deployment, _coordinator.AuthClient);
         _sharedApiClient = new HttpSharedListApiClient(_deployment, _coordinator.AuthClient);
         _attachmentClient = new HttpTodoAttachmentApiClient(_deployment, _coordinator.AuthClient);
@@ -506,6 +523,92 @@ public partial class App : Application
         {
             // Already disposed.
         }
+    }
+
+    private string ReauthReasonStorePath => Path.Combine(_appCacheRoot, "auth-reauth-reason.json");
+
+    private void AttachCoordinatorObserver(TodoAuthCoordinator coordinator)
+    {
+        DetachCoordinatorObserver();
+        _observedCoordinator = coordinator;
+        coordinator.AccountSessionChanged += OnActiveCoordinatorSessionChanged;
+        coordinator.ReauthReasonClassified += OnActiveCoordinatorReauthReasonClassified;
+    }
+
+    private void DetachCoordinatorObserver()
+    {
+        if (_observedCoordinator is not null)
+        {
+            _observedCoordinator.AccountSessionChanged -= OnActiveCoordinatorSessionChanged;
+            _observedCoordinator.ReauthReasonClassified -= OnActiveCoordinatorReauthReasonClassified;
+            _observedCoordinator = null;
+        }
+    }
+
+    private void OnActiveCoordinatorReauthReasonClassified(object? sender, (string Subject, AuthReauthReason Reason) args)
+    {
+        if (!_workspaceInitialized || !ReferenceEquals(sender, _coordinator))
+            return;
+
+        void ApplyClassified()
+        {
+            if (!ReferenceEquals(sender, _coordinator))
+                return;
+            var latest = _coordinator.AuthClient.CurrentSnapshot;
+            if (latest.Status != AuthSessionStatus.ReauthRequired)
+                return;
+            if (!string.Equals(latest.Subject, args.Subject, StringComparison.Ordinal))
+                return;
+            var samePartition = string.Equals(_viewModel.ActivePartition.DeploymentKey, _deployment.DeploymentKey, StringComparison.Ordinal)
+                && string.Equals(_viewModel.ActivePartition.Subject, args.Subject, StringComparison.Ordinal);
+            if (samePartition)
+                _viewModel.UpdateAuthStatusPreservingSelection(_deployment, latest, args.Reason);
+        }
+
+        var dq = _window?.DispatcherQueue;
+        if (dq is not null)
+        {
+            dq.TryEnqueue(ApplyClassified);
+            return;
+        }
+
+        ApplyClassified();
+    }
+
+    private void OnActiveCoordinatorSessionChanged(object? sender, AuthSnapshot snapshot)
+    {
+        if (!_workspaceInitialized || !ReferenceEquals(sender, _coordinator))
+            return;
+        if (snapshot.Status != AuthSessionStatus.ReauthRequired || _viewModel.AuthStatus == AuthSessionStatus.ReauthRequired)
+            return;
+
+        void ApplyReauthSnapshot(AuthSnapshot targetSnapshot)
+        {
+            if (!ReferenceEquals(sender, _coordinator))
+                return;
+            if (targetSnapshot.Status != AuthSessionStatus.ReauthRequired || _viewModel.AuthStatus == AuthSessionStatus.ReauthRequired)
+                return;
+            var knownReason = _coordinator.GetClassifiedReauthReason(targetSnapshot.Subject);
+            var samePartition = !string.IsNullOrWhiteSpace(targetSnapshot.Subject)
+                && string.Equals(_viewModel.ActivePartition.DeploymentKey, _deployment.DeploymentKey, StringComparison.Ordinal)
+                && string.Equals(_viewModel.ActivePartition.Subject, targetSnapshot.Subject, StringComparison.Ordinal);
+            if (samePartition)
+            {
+                // Preserve SelectedTask and unsaved inspector drafts when background refresh expires for the active account.
+                _viewModel.UpdateAuthStatusPreservingSelection(_deployment, targetSnapshot, knownReason);
+                return;
+            }
+            _ = HandleAuthStateTransitionAsync(targetSnapshot, triggerSync: false);
+        }
+
+        var dq = _window?.DispatcherQueue;
+        if (dq is not null)
+        {
+            dq.TryEnqueue(() => ApplyReauthSnapshot(_coordinator.AuthClient.CurrentSnapshot));
+            return;
+        }
+
+        ApplyReauthSnapshot(snapshot);
     }
 
     private async Task FlushPendingActivationsAsync()

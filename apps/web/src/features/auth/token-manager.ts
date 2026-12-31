@@ -1,5 +1,13 @@
+import type { AuthReauthReason } from './error-messages'
 import type { AuthConfig, AuthProfile, AuthSnapshot, OAuthTokenResponse, PersistedAuthSession } from './types'
 import { getDeploymentId, getDeploymentStorageSuffix, OFFICIAL_DEPLOYMENT_ID } from '@/config/env'
+import {
+  classifyRefreshFailure,
+  formatAuthUiText,
+  formatReauthReasonMessage,
+  isAuthReauthReason,
+  isTerminalRefreshFailure,
+} from './error-messages'
 import { extractJwtScopes, OAuthTokenError, refreshAccessToken, sanitizeAvatarUrl } from './oauth-client'
 
 const SESSION_KEY = 'yunlefun.todo.session.v1'
@@ -9,9 +17,12 @@ const TOKEN_SKEW_MS = 15_000
 const PROFILE_HINT_VALUE_RE = /^[\w.-]{1,64}$/
 
 export class ReauthRequiredError extends Error {
-  constructor(message = '需要重新授权云乐坊账号') {
+  readonly reason?: AuthReauthReason
+
+  constructor(message = formatReauthReasonMessage('session_expired'), reason?: AuthReauthReason) {
     super(message)
     this.name = 'ReauthRequiredError'
+    this.reason = reason
   }
 }
 
@@ -33,7 +44,8 @@ interface MemoryAccessToken {
 
 type AuthBroadcastMessage
   = | { type: 'session-updated', uid: string, sessionId: string, deploymentId: string }
-    | { type: 'reauth-required', uid: string, sessionId: string, deploymentId: string }
+    | { type: 'refresh-unpersisted', uid: string, sessionId: string, deploymentId: string }
+    | { type: 'reauth-required', uid: string, sessionId: string, deploymentId: string, reason?: AuthReauthReason }
     | { type: 'session-cleared', deploymentId: string }
 
 export interface GetAccessTokenOptions {
@@ -53,7 +65,7 @@ export interface TokenManager {
     granted: boolean,
     options?: { onlyIfUnknown?: boolean },
   ) => boolean
-  markReauthRequired: (uid?: string, expectedSessionId?: string) => void
+  markReauthRequired: (uid?: string, expectedSessionId?: string, reason?: AuthReauthReason) => void
   clearSession: () => void
   subscribe: (listener: (snapshot: AuthSnapshot) => void) => () => void
   dispose: () => void
@@ -95,6 +107,8 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
   const lockName = `${LOCK_NAME}${deploymentSuffix}`
 
   let memoryToken: MemoryAccessToken | null = null
+  let pendingPersistedSession: PersistedAuthSession | null = null
+  let peerUnpersistedKey: string | null = null
   let inProcessMutex: Promise<void> = Promise.resolve()
   const listeners = new Set<(snapshot: AuthSnapshot) => void>()
 
@@ -168,6 +182,9 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
         deploymentId: storedDeploymentId,
         refreshToken: parsed.refreshToken,
         reauthRequired: Boolean(parsed.reauthRequired),
+        ...(isAuthReauthReason(parsed.reauthReason)
+          ? { reauthReason: parsed.reauthReason }
+          : {}),
         updatedAt: typeof parsed.updatedAt === 'number'
           ? parsed.updatedAt
           : 0,
@@ -182,7 +199,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     }
   }
 
-  function writePersisted(session: PersistedAuthSession | null): void {
+  function writePersistedStrict(session: PersistedAuthSession | null): void {
     if (!storage)
       return
     if (!session)
@@ -191,8 +208,71 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
       storage.setItem(sessionKey, JSON.stringify(session))
   }
 
+  function tryWritePersisted(session: PersistedAuthSession | null): boolean {
+    if (!storage)
+      return true
+    try {
+      writePersistedStrict(session)
+      return true
+    }
+    catch {
+      return false
+    }
+  }
+
+  function isPendingSupersededBy(stored: PersistedAuthSession, pending: PersistedAuthSession): boolean {
+    return stored.uid !== pending.uid
+      || stored.sessionId !== pending.sessionId
+      || stored.updatedAt > pending.updatedAt
+      || (stored.reauthRequired && !pending.reauthRequired)
+  }
+
+  function readEffectivePersisted(): PersistedAuthSession | null {
+    const stored = readPersisted()
+    if (!pendingPersistedSession)
+      return stored
+    // Pending writes only represent updates to an already-persisted session;
+    // if another tab deleted storage, drop the pending update so logout cannot be undone.
+    if (!stored || isPendingSupersededBy(stored, pendingPersistedSession)) {
+      pendingPersistedSession = null
+      return stored
+    }
+    return pendingPersistedSession
+  }
+
+  function flushPendingPersisted(): void {
+    const pending = pendingPersistedSession
+    if (!pending)
+      return
+    const stored = readPersisted()
+    if (!stored || isPendingSupersededBy(stored, pending)) {
+      pendingPersistedSession = null
+      return
+    }
+    if (tryWritePersisted(pending)) {
+      pendingPersistedSession = null
+      if (!pending.reauthRequired && pending.refreshToken) {
+        broadcast({
+          type: 'session-updated',
+          uid: pending.uid,
+          sessionId: pending.sessionId,
+          deploymentId: currentDeploymentId,
+        })
+      }
+    }
+  }
+
+  function persistSessionState(session: PersistedAuthSession): boolean {
+    if (tryWritePersisted(session)) {
+      pendingPersistedSession = null
+      return true
+    }
+    pendingPersistedSession = session
+    return false
+  }
+
   function getSnapshot(): AuthSnapshot {
-    const persisted = readPersisted()
+    const persisted = readEffectivePersisted()
     if (!persisted) {
       return {
         status: 'guest',
@@ -211,6 +291,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
         sessionId: persisted.sessionId,
         profile,
         profileScopeGranted,
+        reauthReason: persisted.reauthReason ?? 'session_expired',
       }
     }
     return {
@@ -236,16 +317,82 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     const msg = event.data
     if (msg?.deploymentId && msg.deploymentId !== currentDeploymentId)
       return
+    if (msg?.type === 'session-cleared') {
+      pendingPersistedSession = null
+      peerUnpersistedKey = null
+      memoryToken = null
+      notify()
+      return
+    }
+    if (msg?.type === 'reauth-required') {
+      const key = `${msg.uid}:${msg.sessionId}`
+      if (peerUnpersistedKey === key)
+        peerUnpersistedKey = null
+      if (
+        pendingPersistedSession
+        && pendingPersistedSession.uid === msg.uid
+        && pendingPersistedSession.sessionId === msg.sessionId
+        && pendingPersistedSession.reauthRequired
+      ) {
+        if (msg.reason && (!pendingPersistedSession.reauthReason || pendingPersistedSession.reauthReason === 'session_expired')) {
+          pendingPersistedSession = {
+            ...pendingPersistedSession,
+            reauthReason: msg.reason,
+          }
+        }
+      }
+      else {
+        const stored = readPersisted()
+        const effective = readEffectivePersisted()
+        if (
+          effective
+          && effective.uid === msg.uid
+          && effective.sessionId === msg.sessionId
+          && !stored?.reauthRequired
+        ) {
+          pendingPersistedSession = {
+            uid: effective.uid,
+            sessionId: effective.sessionId,
+            deploymentId: currentDeploymentId,
+            refreshToken: '',
+            reauthRequired: true,
+            reauthReason: msg.reason ?? effective.reauthReason ?? 'session_expired',
+            updatedAt: now(),
+            profile: effective.profile ?? null,
+            ...(typeof effective.profileScopeGranted === 'boolean'
+              ? { profileScopeGranted: effective.profileScopeGranted }
+              : {}),
+          }
+        }
+      }
+      memoryToken = null
+      notify()
+      return
+    }
+    if (msg?.type === 'refresh-unpersisted') {
+      peerUnpersistedKey = `${msg.uid}:${msg.sessionId}`
+      return
+    }
     // Same-session refresh token rotation leaves existing stateless JWT access tokens valid;
     // only drop cached memoryToken when the session identity changes or expires.
+    if (msg?.type === 'session-updated' && peerUnpersistedKey === `${msg.uid}:${msg.sessionId}`)
+      peerUnpersistedKey = null
     if (
       msg?.type === 'session-updated'
       && memoryToken
       && memoryToken.uid === msg.uid
       && memoryToken.sessionId === msg.sessionId
     ) {
+      readEffectivePersisted()
       notify()
       return
+    }
+    if (
+      msg?.type === 'session-updated'
+      && pendingPersistedSession
+      && (pendingPersistedSession.uid !== msg.uid || pendingPersistedSession.sessionId !== msg.sessionId)
+    ) {
+      pendingPersistedSession = null
     }
     memoryToken = null
     notify()
@@ -257,7 +404,13 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
   const onStorage = (event: StorageEvent) => {
     if (event.key !== sessionKey)
       return
-    const persisted = readPersisted()
+    if (event.newValue === null) {
+      pendingPersistedSession = null
+      peerUnpersistedKey = null
+    }
+    const persisted = readEffectivePersisted()
+    if (persisted && peerUnpersistedKey === `${persisted.uid}:${persisted.sessionId}`)
+      peerUnpersistedKey = null
     if (
       !persisted
       || !memoryToken
@@ -293,19 +446,23 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
   }
 
   function assertExpectedSession(session: PersistedAuthSession | null, opts?: GetAccessTokenOptions): PersistedAuthSession {
+    const ui = formatAuthUiText()
     if (!session)
-      throw new ReauthRequiredError('尚未登录云乐坊账号')
+      throw new ReauthRequiredError(ui.notSignedIn)
     if (opts?.expectedUid && session.uid !== opts.expectedUid)
-      throw new ReauthRequiredError('账号已切换，请使用当前会话重试')
+      throw new ReauthRequiredError(ui.accountSwitched)
     if (opts?.expectedSessionId && session.sessionId !== opts.expectedSessionId)
-      throw new ReauthRequiredError('登录会话已变更，请重新同步')
-    if (session.reauthRequired || !session.refreshToken)
-      throw new ReauthRequiredError('登录凭据已失效，请重新授权')
+      throw new ReauthRequiredError(ui.sessionChangedSync)
+    if (session.reauthRequired || !session.refreshToken) {
+      const reason = session.reauthReason ?? 'session_expired'
+      throw new ReauthRequiredError(formatReauthReasonMessage(reason), reason)
+    }
     return session
   }
 
   async function getAccessToken(opts?: GetAccessTokenOptions): Promise<string> {
-    const observed = assertExpectedSession(readPersisted(), opts)
+    flushPendingPersisted()
+    const observed = assertExpectedSession(readEffectivePersisted(), opts)
 
     if (
       !opts?.forceRefresh
@@ -318,11 +475,12 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     }
 
     return runWithLock(async () => {
-      const latest = assertExpectedSession(readPersisted(), opts)
+      flushPendingPersisted()
+      const latest = assertExpectedSession(readEffectivePersisted(), opts)
       if (latest.sessionId !== observed.sessionId) {
         if (memoryToken?.sessionId === observed.sessionId)
           memoryToken = null
-        throw new ReauthRequiredError('登录会话已变更，请重新操作')
+        throw new ReauthRequiredError(formatAuthUiText().sessionChangedRetry)
       }
 
       if (
@@ -335,19 +493,22 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
         return memoryToken.token
       }
 
+      if (!pendingPersistedSession && peerUnpersistedKey === `${latest.uid}:${latest.sessionId}`)
+        throw new Error(formatAuthUiText().pendingPeerCredentials)
+
       try {
         const refreshed = await refreshAccessToken(options.config, latest.refreshToken, fetchImpl)
-        const after = readPersisted()
+        const after = readEffectivePersisted()
         if (!after || after.uid !== latest.uid || after.sessionId !== latest.sessionId) {
           if (memoryToken?.sessionId === latest.sessionId)
             memoryToken = null
-          throw new ReauthRequiredError('账号状态已变更，请重新登录')
+          throw new ReauthRequiredError(formatAuthUiText().accountStateChanged)
         }
         const nextRefreshToken = refreshed.refresh_token || latest.refreshToken
         const profileScopeGranted = resolveProfileScopeGranted(refreshed, options.config.scopes)
           ?? after.profileScopeGranted
           ?? latest.profileScopeGranted
-        writePersisted({
+        const nextSession: PersistedAuthSession = {
           uid: latest.uid,
           sessionId: latest.sessionId,
           deploymentId: currentDeploymentId,
@@ -358,33 +519,49 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
           ...(typeof profileScopeGranted === 'boolean'
             ? { profileScopeGranted }
             : {}),
-        })
+        }
+        // Retain rotated credentials in memory before persisting so transient storage errors never lose them.
         memoryToken = {
           token: refreshed.access_token,
           expiresAt: now() + (refreshed.expires_in ?? 300) * 1000,
           uid: latest.uid,
           sessionId: latest.sessionId,
         }
-        broadcast({
-          type: 'session-updated',
-          uid: latest.uid,
-          sessionId: latest.sessionId,
-          deploymentId: currentDeploymentId,
-        })
+        const durable = persistSessionState(nextSession)
+        if (durable) {
+          peerUnpersistedKey = null
+          broadcast({
+            type: 'session-updated',
+            uid: latest.uid,
+            sessionId: latest.sessionId,
+            deploymentId: currentDeploymentId,
+          })
+        }
+        else {
+          broadcast({
+            type: 'refresh-unpersisted',
+            uid: latest.uid,
+            sessionId: latest.sessionId,
+            deploymentId: currentDeploymentId,
+          })
+        }
         notify()
         return refreshed.access_token
       }
       catch (error) {
-        if (error instanceof OAuthTokenError && (error.status === 400 || error.status === 401 || error.status === 403)) {
-          const after = readPersisted()
+        if (error instanceof OAuthTokenError && isTerminalRefreshFailure(error.status, error.code)) {
+          const reason = classifyRefreshFailure(error.status, error.code, error.message)
+          const after = readEffectivePersisted()
           if (after && after.uid === latest.uid && after.sessionId === latest.sessionId) {
             memoryToken = null
-            writePersisted({
+            peerUnpersistedKey = null
+            persistSessionState({
               uid: latest.uid,
               sessionId: latest.sessionId,
               deploymentId: currentDeploymentId,
               refreshToken: '',
               reauthRequired: true,
+              reauthReason: reason,
               updatedAt: now(),
               profile: after.profile ?? latest.profile ?? null,
               ...(typeof (after.profileScopeGranted ?? latest.profileScopeGranted) === 'boolean'
@@ -396,10 +573,11 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
               uid: latest.uid,
               sessionId: latest.sessionId,
               deploymentId: currentDeploymentId,
+              reason,
             })
             notify()
           }
-          throw new ReauthRequiredError(error.message)
+          throw new ReauthRequiredError(formatReauthReasonMessage(reason), reason)
         }
         throw error
       }
@@ -410,24 +588,30 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     const sessionId = crypto.randomUUID()
     const refreshToken = tokenResponse.refresh_token ?? ''
     const profileScopeGranted = resolveProfileScopeGranted(tokenResponse, options.config.scopes)
+    const nextSession: PersistedAuthSession = {
+      uid,
+      sessionId,
+      deploymentId: currentDeploymentId,
+      refreshToken,
+      reauthRequired: !refreshToken,
+      ...(!refreshToken
+        ? { reauthReason: 'session_expired' as const }
+        : {}),
+      updatedAt: now(),
+      profile: sanitizeStoredProfile(profile),
+      ...(typeof profileScopeGranted === 'boolean'
+        ? { profileScopeGranted }
+        : {}),
+    }
+    // Require durable persistence on login/account switch so callers never report success for an unpersisted account.
+    writePersistedStrict(nextSession)
+    pendingPersistedSession = null
     memoryToken = {
       token: tokenResponse.access_token,
       expiresAt: now() + (tokenResponse.expires_in ?? 300) * 1000,
       uid,
       sessionId,
     }
-    writePersisted({
-      uid,
-      sessionId,
-      deploymentId: currentDeploymentId,
-      refreshToken,
-      reauthRequired: !refreshToken,
-      updatedAt: now(),
-      profile: sanitizeStoredProfile(profile),
-      ...(typeof profileScopeGranted === 'boolean'
-        ? { profileScopeGranted }
-        : {}),
-    })
     broadcast({
       type: 'session-updated',
       uid,
@@ -438,14 +622,24 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
   }
 
   function updateProfile(uid: string, expectedSessionId: string, profile: AuthProfile | null): boolean {
-    const current = readPersisted()
+    const current = readEffectivePersisted()
     if (!current || current.uid !== uid || current.sessionId !== expectedSessionId)
       return false
-    writePersisted({
+    // Optional profile enrichment must never overwrite pendingPersistedSession on quota failure.
+    if (!tryWritePersisted({
       ...current,
       deploymentId: currentDeploymentId,
       profile: sanitizeStoredProfile(profile),
-    })
+    })) {
+      return false
+    }
+    if (
+      pendingPersistedSession
+      && pendingPersistedSession.uid === uid
+      && pendingPersistedSession.sessionId === expectedSessionId
+    ) {
+      pendingPersistedSession = null
+    }
     broadcast({
       type: 'session-updated',
       uid,
@@ -462,14 +656,14 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     granted: boolean,
     updateOptions?: { onlyIfUnknown?: boolean },
   ): boolean {
-    const current = readPersisted()
+    const current = readEffectivePersisted()
     if (!current || current.uid !== uid || current.sessionId !== expectedSessionId)
       return false
     if (updateOptions?.onlyIfUnknown && typeof current.profileScopeGranted === 'boolean')
       return false
     if (current.profileScopeGranted === granted)
       return true
-    writePersisted({
+    persistSessionState({
       ...current,
       deploymentId: currentDeploymentId,
       profileScopeGranted: granted,
@@ -484,21 +678,24 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     return true
   }
 
-  function markReauthRequired(uid?: string, expectedSessionId?: string): void {
-    const current = readPersisted()
+  function markReauthRequired(uid?: string, expectedSessionId?: string, reason?: AuthReauthReason): void {
+    const current = readEffectivePersisted()
     if (!current)
       return
     if (uid && current.uid !== uid)
       return
     if (expectedSessionId && current.sessionId !== expectedSessionId)
       return
+    const nextReason: AuthReauthReason = reason ?? current.reauthReason ?? 'session_expired'
     memoryToken = null
-    writePersisted({
+    peerUnpersistedKey = null
+    persistSessionState({
       uid: current.uid,
       sessionId: current.sessionId,
       deploymentId: currentDeploymentId,
       refreshToken: '',
       reauthRequired: true,
+      reauthReason: nextReason,
       updatedAt: now(),
       profile: current.profile ?? null,
       ...(typeof current.profileScopeGranted === 'boolean'
@@ -510,13 +707,16 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
       uid: current.uid,
       sessionId: current.sessionId,
       deploymentId: currentDeploymentId,
+      reason: nextReason,
     })
     notify()
   }
 
   function clearSession(): void {
+    writePersistedStrict(null)
+    pendingPersistedSession = null
+    peerUnpersistedKey = null
     memoryToken = null
-    writePersisted(null)
     broadcast({ type: 'session-cleared', deploymentId: currentDeploymentId })
     notify()
   }
