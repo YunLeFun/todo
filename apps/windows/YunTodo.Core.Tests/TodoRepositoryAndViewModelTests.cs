@@ -1001,13 +1001,13 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
         Assert.Equal("未开始", TodoStatusPresentation.GetDisplayLabel(TodoStatus.NotStarted));
         Assert.Equal("进行中", TodoStatusPresentation.GetDisplayLabel(TodoStatus.InProgress));
         Assert.Equal("已完成", TodoStatusPresentation.GetDisplayLabel(TodoStatus.Completed));
-        Assert.Equal("等待他人", TodoStatusPresentation.GetDisplayLabel(TodoStatus.WaitingOnOthers));
+        Assert.Equal("等待中", TodoStatusPresentation.GetDisplayLabel(TodoStatus.WaitingOnOthers));
         Assert.Equal("已推迟", TodoStatusPresentation.GetDisplayLabel(TodoStatus.Deferred));
 
         Assert.Null(TodoStatusPresentation.GetSecondaryBadgeLabel(TodoStatus.NotStarted));
         Assert.Null(TodoStatusPresentation.GetSecondaryBadgeLabel(TodoStatus.Completed));
         Assert.Equal("进行中", TodoStatusPresentation.GetSecondaryBadgeLabel(TodoStatus.InProgress));
-        Assert.Equal("等待他人", TodoStatusPresentation.GetSecondaryBadgeLabel(TodoStatus.WaitingOnOthers));
+        Assert.Equal("等待中", TodoStatusPresentation.GetSecondaryBadgeLabel(TodoStatus.WaitingOnOthers));
         Assert.Equal("已推迟", TodoStatusPresentation.GetSecondaryBadgeLabel(TodoStatus.Deferred));
 
         Assert.False(TodoStatusPresentation.HasSecondaryBadge(TodoStatus.NotStarted));

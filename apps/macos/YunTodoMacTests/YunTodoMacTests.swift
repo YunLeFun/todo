@@ -962,7 +962,7 @@ nonisolated final class YunTodoMacTests: XCTestCase {
         XCTAssertNil(TodoStatus.completed.secondaryStatusLabel)
         XCTAssertEqual(TodoStatus.inProgress.secondaryStatusLabel, "进行中")
         XCTAssertEqual(TodoStatus.inProgress.secondaryStatusSymbolName, "play.circle")
-        XCTAssertEqual(TodoStatus.waitingOnOthers.secondaryStatusLabel, "等待他人")
+        XCTAssertEqual(TodoStatus.waitingOnOthers.secondaryStatusLabel, "等待中")
         XCTAssertEqual(TodoStatus.waitingOnOthers.secondaryStatusSymbolName, "hourglass")
         XCTAssertEqual(TodoStatus.deferred.secondaryStatusLabel, "已推迟")
         XCTAssertEqual(TodoStatus.deferred.secondaryStatusSymbolName, "pause.circle")

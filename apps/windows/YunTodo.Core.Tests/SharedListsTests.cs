@@ -575,7 +575,7 @@ public sealed class SharedListsTests : IAsyncLifetime
         Assert.Equal("", Make(TodoStatus.NotStarted).SubtitleText);
         Assert.Equal("", Make(TodoStatus.Completed).SubtitleText);
         Assert.Equal("进行中", Make(TodoStatus.InProgress).SubtitleText);
-        Assert.Equal("等待他人", Make(TodoStatus.WaitingOnOthers).SubtitleText);
+        Assert.Equal("等待中", Make(TodoStatus.WaitingOnOthers).SubtitleText);
         Assert.Equal("已推迟", Make(TodoStatus.Deferred).SubtitleText);
     }
 }

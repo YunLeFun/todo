@@ -28,7 +28,7 @@ public static class TodoStatusPresentation
         TodoStatus.NotStarted => "未开始",
         TodoStatus.InProgress => "进行中",
         TodoStatus.Completed => "已完成",
-        TodoStatus.WaitingOnOthers => "等待他人",
+        TodoStatus.WaitingOnOthers => "等待中",
         TodoStatus.Deferred => "已推迟",
         _ => "未开始",
     };

@@ -12,7 +12,7 @@ nonisolated enum TodoStatus: String, Codable, Sendable, CaseIterable {
         case .notStarted: "未开始"
         case .inProgress: "进行中"
         case .completed: "已完成"
-        case .waitingOnOthers: "等待他人"
+        case .waitingOnOthers: "等待中"
         case .deferred: "已推迟"
         }
     }

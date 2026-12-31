@@ -644,13 +644,13 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
         XCTAssertEqual(TodoStatus.notStarted.displayLabel, "未开始")
         XCTAssertEqual(TodoStatus.inProgress.displayLabel, "进行中")
         XCTAssertEqual(TodoStatus.completed.displayLabel, "已完成")
-        XCTAssertEqual(TodoStatus.waitingOnOthers.displayLabel, "等待他人")
+        XCTAssertEqual(TodoStatus.waitingOnOthers.displayLabel, "等待中")
         XCTAssertEqual(TodoStatus.deferred.displayLabel, "已推迟")
 
         XCTAssertNil(TodoStatus.notStarted.secondaryStatusLabel)
         XCTAssertNil(TodoStatus.completed.secondaryStatusLabel)
         XCTAssertEqual(TodoStatus.inProgress.secondaryStatusLabel, "进行中")
-        XCTAssertEqual(TodoStatus.waitingOnOthers.secondaryStatusLabel, "等待他人")
+        XCTAssertEqual(TodoStatus.waitingOnOthers.secondaryStatusLabel, "等待中")
         XCTAssertEqual(TodoStatus.deferred.secondaryStatusLabel, "已推迟")
 
         XCTAssertNil(TodoStatus.notStarted.secondaryStatusSymbolName)

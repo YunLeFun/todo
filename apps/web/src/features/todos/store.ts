@@ -162,7 +162,7 @@ export const STATUS_LABELS: Record<TodoStatus, string> = {
   notStarted: '未开始',
   inProgress: '进行中',
   completed: '已完成',
-  waitingOnOthers: '等待他人',
+  waitingOnOthers: '等待中',
   deferred: '已推迟',
 }
 

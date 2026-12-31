@@ -21,7 +21,7 @@ enum class TodoStatus(val wireValue: String) {
             NOT_STARTED -> "未开始"
             IN_PROGRESS -> "进行中"
             COMPLETED -> "已完成"
-            WAITING_ON_OTHERS -> "等待他人"
+            WAITING_ON_OTHERS -> "等待中"
             DEFERRED -> "已推迟"
         }
 

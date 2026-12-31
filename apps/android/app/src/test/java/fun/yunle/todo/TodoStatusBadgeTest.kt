@@ -15,13 +15,13 @@ class TodoStatusBadgeTest {
         assertEquals("未开始", TodoStatus.NOT_STARTED.displayLabel)
         assertEquals("进行中", TodoStatus.IN_PROGRESS.displayLabel)
         assertEquals("已完成", TodoStatus.COMPLETED.displayLabel)
-        assertEquals("等待他人", TodoStatus.WAITING_ON_OTHERS.displayLabel)
+        assertEquals("等待中", TodoStatus.WAITING_ON_OTHERS.displayLabel)
         assertEquals("已推迟", TodoStatus.DEFERRED.displayLabel)
 
         assertNull(TodoStatus.NOT_STARTED.secondaryStatusLabel)
         assertNull(TodoStatus.COMPLETED.secondaryStatusLabel)
         assertEquals("进行中", TodoStatus.IN_PROGRESS.secondaryStatusLabel)
-        assertEquals("等待他人", TodoStatus.WAITING_ON_OTHERS.secondaryStatusLabel)
+        assertEquals("等待中", TodoStatus.WAITING_ON_OTHERS.secondaryStatusLabel)
         assertEquals("已推迟", TodoStatus.DEFERRED.secondaryStatusLabel)
 
         assertEquals(

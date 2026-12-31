@@ -129,7 +129,7 @@ const HELP_TEXT = `ylf-todo — 云待办 CLI（@yunlefun/todo）
   unbind [--repo]                        解除当前目录绑定
 
 待办操作:
-  brief [--limit <1-100>]                 单命令 AI 巡检视图（进行中/待验收/我的一天/逾期/近期）
+  brief [--limit <1-100>]                 单命令 AI 巡检视图（进行中/等待中/我的一天/逾期/近期）
   tasks [--all] [--all-scopes] [--status <csv>] [--tag <tag>] [--assignee me|<uid>]
         [--search <query>] [--my-day] [--important] [--due-before <date>]
         [--updated-since <date|7d|24h>] [--sort <updated|created|due|importance|status>]
@@ -150,7 +150,7 @@ const HELP_TEXT = `ylf-todo — 云待办 CLI（@yunlefun/todo）
   start <id> [--no-assign]               标记进行中 (inProgress) 并默认指派给自己（仅共享）
   wait <id> [--note-append <text> | --note-append-file <path|->]
             [--link <url>...] [--link-title <t>...] [--step-check <step|all>...]
-                                         标记等待他人验收 (waitingOnOthers)
+                                         标记等待中 (waitingOnOthers)
   done <id> [--note-append <text> | --note-append-file <path|->]
             [--link <url>...] [--link-title <t>...] [--step-check <step|all>...]
                                          标记已完成 (completed)
@@ -1925,7 +1925,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           counts.inProgress,
         ],
         [
-          '待验收',
+          '等待中',
           waitingAll.slice(0, limit),
           counts.waitingOnOthers,
         ],
@@ -2621,7 +2621,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         ? 'waitingOnOthers'
         : 'completed'
       const actionLabel = command === 'wait'
-        ? '已提交待验收'
+        ? '已标记等待中'
         : '已完成'
       assertMaxPositionals(positionals, 2, `ylf-todo ${command} <id> [--note-append ...] [--link ...] [--step-check ...]`)
       const idOrPrefix = positionals[1]

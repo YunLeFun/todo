@@ -143,8 +143,8 @@ export interface TaskAdapter {
 const STATUS_LABELS: Record<TodoStatus, string> = {
   notStarted: '未开始',
   inProgress: '进行中',
-  waitingOnOthers: '待验收',
-  deferred: '已延期',
+  waitingOnOthers: '等待中',
+  deferred: '已推迟',
   completed: '已完成',
 }
 
