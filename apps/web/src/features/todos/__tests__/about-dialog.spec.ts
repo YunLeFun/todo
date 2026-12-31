@@ -1,3 +1,4 @@
+import { DEFAULT_PRIVACY_POLICY_URL, OFFICIAL_WECHAT_ACCOUNT } from '@yunlefun/support-client/catalog'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
 import {
@@ -5,7 +6,6 @@ import {
   DEFAULT_LANDING_URL,
   setRuntimeConfigOverride,
 } from '@/config/env'
-import { DEFAULT_PRIVACY_POLICY_URL, OFFICIAL_WECHAT_ACCOUNT } from '../about-catalog'
 import AboutDialog from '../AboutDialog.vue'
 
 function mountAboutDialog() {
@@ -64,6 +64,18 @@ describe('aboutDialog', () => {
       for (const link of links) {
         expect(link.getAttribute('target')).toBe('_blank')
         expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+      }
+
+      for (const id of ['yunlefun', 'cook', 'life']) {
+        const img = document.body.querySelector(`[data-testid="support.apps.${id}"] img`)
+        expect(img).not.toBeNull()
+        expect(img?.getAttribute('src')?.startsWith('data:image/png;base64,')).toBe(true)
+      }
+      expect(document.body.querySelector('[data-testid="support.apps.todo"]')).toBeNull()
+
+      expect(document.body.querySelector('[data-testid="support.wechat-official.copy"] svg')).not.toBeNull()
+      for (const id of ['github', 'x', 'bilibili', 'website']) {
+        expect(document.body.querySelector(`[data-testid="support.social.${id}"] svg`)).not.toBeNull()
       }
     }
     finally {

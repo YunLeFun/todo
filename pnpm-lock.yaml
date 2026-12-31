@@ -86,6 +86,9 @@ importers:
       '@yunlefun/auth':
         specifier: 0.7.2
         version: 0.7.2
+      '@yunlefun/support-client':
+        specifier: 0.6.0
+        version: 0.6.0(vue@3.5.48(typescript@6.0.3))
       '@yunlefun/ui':
         specifier: ^0.5.0
         version: 0.5.0
@@ -2182,6 +2185,16 @@ packages:
     resolution: {integrity: sha512-3q7WchzOk3Ef/sDwRyIYTX4WljfqdvOtMFR6+ne9XebDb3TFYAL+1kd5HNs5BW5V7MZ23hP9ACAeU0yF+AUe4A==}
     engines: {node: '>=22.18.0'}
     hasBin: true
+
+  '@yunlefun/support-client@0.6.0':
+    resolution: {integrity: sha512-YcHsOQLV6i5pALewfQ4e29oph/Qoh7i+e8vJs0M9Q3NPNKXtK/ZKYxClESRG2jRHA/jondyK6zkMxf3G0mdSNQ==}
+    engines: {node: '>=18.15.0'}
+    hasBin: true
+    peerDependencies:
+      vue: ^3.5.0
+    peerDependenciesMeta:
+      vue:
+        optional: true
 
   '@yunlefun/types@0.2.1':
     resolution: {integrity: sha512-KwfJo4efOA4yb5652Q6MHwSDd/wr4BsuFm4CPDQCLRQ6xpVmBMamgVmp+y1Ouh4CMhOHOcgGee1etflREG8ECg==}
@@ -6632,6 +6645,10 @@ snapshots:
       jose: 6.3.1
 
   '@yunlefun/deploy-dokploy@0.2.0': {}
+
+  '@yunlefun/support-client@0.6.0(vue@3.5.48(typescript@6.0.3))':
+    optionalDependencies:
+      vue: 3.5.48(typescript@6.0.3)
 
   '@yunlefun/types@0.2.1': {}
 
