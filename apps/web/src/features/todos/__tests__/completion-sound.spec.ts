@@ -288,3 +288,177 @@ it('falls back to HTML audio when async decoding fails', async () => {
     globalThis.fetch = originalFetch
   }
 })
+
+it('coalesces multiple completions queued while AudioContext resume and decode are pending', async () => {
+  vi.resetModules()
+  let resolveResume!: () => void
+  let resolveDecode!: (buffer: AudioBuffer) => void
+  let markDecodeStarted!: () => void
+  const decodeStarted = new Promise<void>((resolve) => {
+    markDecodeStarted = resolve
+  })
+  const start = vi.fn()
+  const mockCtx = {
+    state: 'suspended' as AudioContextState,
+    destination: {},
+    resume: vi.fn(() => new Promise<void>((resolve) => {
+      resolveResume = () => {
+        mockCtx.state = 'running'
+        resolve()
+      }
+    })),
+    decodeAudioData: vi.fn(() => {
+      markDecodeStarted()
+      return new Promise<AudioBuffer>((resolve) => {
+        resolveDecode = resolve
+      })
+    }),
+    createBufferSource: vi.fn(() => ({
+      buffer: null,
+      connect: vi.fn(),
+      start,
+    })),
+    createGain: vi.fn(() => ({
+      gain: { value: 0 },
+      connect: vi.fn(),
+    })),
+  }
+  const originalAudioContext = window.AudioContext
+  const originalFetch = globalThis.fetch
+  const fallbackPlay = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+  window.AudioContext = function MockAudioContext() {
+    return mockCtx
+  } as unknown as typeof AudioContext
+  globalThis.fetch = vi.fn().mockResolvedValue({
+    ok: true,
+    arrayBuffer: async () => new ArrayBuffer(8),
+  }) as unknown as typeof fetch
+
+  try {
+    const sound = await import('@/features/completion-sound')
+    sound.unlockCompletionSound()
+    sound.playCompletionSound(undefined, {
+      isCurrent: () => true,
+    })
+    sound.playCompletionSound(undefined, {
+      isCurrent: () => true,
+    })
+    sound.playCompletionSound(undefined, {
+      isCurrent: () => true,
+    })
+    await decodeStarted
+    expect(start).not.toHaveBeenCalled()
+
+    resolveResume()
+    resolveDecode({} as AudioBuffer)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(fallbackPlay).not.toHaveBeenCalled()
+  }
+  finally {
+    window.AudioContext = originalAudioContext
+    globalThis.fetch = originalFetch
+  }
+})
+
+it('discards stale deferred playback requests after TTL expires', async () => {
+  vi.resetModules()
+  let now = 1_000
+  vi.spyOn(Date, 'now').mockImplementation(() => now)
+  let resolveResume!: () => void
+  let resolveDecode!: (buffer: AudioBuffer) => void
+  let markDecodeStarted!: () => void
+  const decodeStarted = new Promise<void>((resolve) => {
+    markDecodeStarted = resolve
+  })
+  const start = vi.fn()
+  const mockCtx = {
+    state: 'suspended' as AudioContextState,
+    destination: {},
+    resume: vi.fn(() => new Promise<void>((resolve) => {
+      resolveResume = () => {
+        mockCtx.state = 'running'
+        resolve()
+      }
+    })),
+    decodeAudioData: vi.fn(() => {
+      markDecodeStarted()
+      return new Promise<AudioBuffer>((resolve) => {
+        resolveDecode = resolve
+      })
+    }),
+    createBufferSource: vi.fn(() => ({
+      buffer: null,
+      connect: vi.fn(),
+      start,
+    })),
+    createGain: vi.fn(() => ({
+      gain: { value: 0 },
+      connect: vi.fn(),
+    })),
+  }
+  const originalAudioContext = window.AudioContext
+  const originalFetch = globalThis.fetch
+  const fallbackPlay = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+  window.AudioContext = function MockAudioContext() {
+    return mockCtx
+  } as unknown as typeof AudioContext
+  globalThis.fetch = vi.fn().mockResolvedValue({
+    ok: true,
+    arrayBuffer: async () => new ArrayBuffer(8),
+  }) as unknown as typeof fetch
+
+  try {
+    const sound = await import('@/features/completion-sound')
+    sound.unlockCompletionSound()
+    sound.playCompletionSound(undefined, {
+      isCurrent: () => true,
+    })
+    await decodeStarted
+    now = 3_500
+    resolveResume()
+    resolveDecode({} as AudioBuffer)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(start).not.toHaveBeenCalled()
+    expect(fallbackPlay).not.toHaveBeenCalled()
+  }
+  finally {
+    window.AudioContext = originalAudioContext
+    globalThis.fetch = originalFetch
+  }
+})
+
+it('lazily constructs and caches the fallback Audio element only when needed', async () => {
+  vi.resetModules()
+  const play = vi.fn().mockResolvedValue(undefined)
+  function MockAudio() {
+    return {
+      preload: '',
+      volume: 1,
+      currentTime: 0,
+      play,
+    }
+  }
+  const audioCtor = vi.fn(MockAudio)
+  const originalAudio = window.Audio
+  window.Audio = audioCtor as unknown as typeof Audio
+
+  try {
+    const sound = await import('@/features/completion-sound')
+    expect(audioCtor).not.toHaveBeenCalled()
+
+    sound.completionSoundEnabled.value = false
+    sound.playCompletionSound()
+    expect(audioCtor).not.toHaveBeenCalled()
+    expect(play).not.toHaveBeenCalled()
+
+    sound.completionSoundEnabled.value = true
+    sound.playCompletionSound()
+    sound.playCompletionSound()
+    expect(audioCtor).toHaveBeenCalledTimes(1)
+    expect(play).toHaveBeenCalledTimes(2)
+  }
+  finally {
+    window.Audio = originalAudio
+  }
+})

@@ -31,7 +31,7 @@
     "typecheck": "pnpm -r --if-present run typecheck",
     "lint": "eslint .",
     "test": "pnpm -r --if-present run test",
-    "check": "pnpm lint && node scripts/sync-smart-add-routing.mjs --check && pnpm typecheck && pnpm test && pnpm build && pnpm server:build && pnpm cli:build && pnpm docs:openapi:check && node apps/server/dist/entry-node.js --check",
+    "check": "pnpm lint && node scripts/sync-smart-add-routing.mjs --check && node scripts/sync-completion-sound.mjs --check && pnpm typecheck && pnpm test && pnpm build && pnpm server:build && pnpm cli:build && pnpm docs:openapi:check && node apps/server/dist/entry-node.js --check",
     "android:build": "apps/android/gradlew -p apps/android :app:assembleDirectDebug :app:assembleStoreDebug",
     "android:build:release": "apps/android/gradlew -p apps/android :app:assembleDirectRelease",
     "android:build:store-release": "apps/android/gradlew -p apps/android :app:bundleStoreRelease",

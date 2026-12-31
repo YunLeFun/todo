@@ -15,11 +15,26 @@ function prepareChime() {
   }
 }
 
-const chime = prepareChime()
+const DEFERRED_PLAY_TTL_MS = 2_000
+
+interface DeferredPlayRequest {
+  requestedAt: number
+  isCurrent?: () => boolean
+}
+
+let chime: HTMLAudioElement | null | undefined
 let audioContext: AudioContext | null = null
 let decodedBuffer: AudioBuffer | null = null
 let decodingPromise: Promise<void> | null = null
 let resumePromise: Promise<void> | null = null
+let pendingPlay: DeferredPlayRequest | null = null
+let flushScheduled = false
+
+function getFallbackChime(): HTMLAudioElement | null {
+  if (chime === undefined)
+    chime = prepareChime()
+  return chime
+}
 
 function ensureAudioContext(): AudioContext | null {
   if (typeof window === 'undefined')
@@ -92,14 +107,59 @@ function playBuffer(ctx: AudioContext, buffer: AudioBuffer) {
 }
 
 function playFallbackAudio() {
-  if (!chime)
+  const fallback = getFallbackChime()
+  if (!fallback)
     return
   try {
-    chime.currentTime = 0
-    void chime.play().catch(() => {})
+    fallback.currentTime = 0
+    void fallback.play().catch(() => {})
   }
   catch {
     // Audio availability and autoplay policy must never affect a saved task.
+  }
+}
+
+function flushDeferredPlayback() {
+  const pending: Promise<void>[] = []
+  if (resumePromise)
+    pending.push(resumePromise)
+  if (decodingPromise)
+    pending.push(decodingPromise)
+  if (pending.length === 0) {
+    flushScheduled = false
+    const req = pendingPlay
+    pendingPlay = null
+    if (!req)
+      return
+    if (Date.now() - req.requestedAt > DEFERRED_PLAY_TTL_MS)
+      return
+    if (!completionSoundEnabled.value || !(req.isCurrent?.() ?? true))
+      return
+    if (audioContext && audioContext.state === 'running' && decodedBuffer) {
+      try {
+        playBuffer(audioContext, decodedBuffer)
+        return
+      }
+      catch {
+        // Fall through to HTMLAudioElement fallback.
+      }
+    }
+    playFallbackAudio()
+    return
+  }
+  void Promise.allSettled(pending).then(() => {
+    flushDeferredPlayback()
+  })
+}
+
+function scheduleDeferredPlayback(options?: { isCurrent?: () => boolean }) {
+  pendingPlay = {
+    requestedAt: Date.now(),
+    isCurrent: options?.isCurrent,
+  }
+  if (!flushScheduled) {
+    flushScheduled = true
+    flushDeferredPlayback()
   }
 }
 
@@ -121,6 +181,7 @@ export function playCompletionSound(player?: HTMLAudioElement | null, options?: 
   }
   if (audioContext) {
     if (audioContext.state === 'running' && decodedBuffer) {
+      pendingPlay = null
       try {
         playBuffer(audioContext, decodedBuffer)
         return
@@ -130,25 +191,7 @@ export function playCompletionSound(player?: HTMLAudioElement | null, options?: 
       }
     }
     else if (resumePromise || decodingPromise) {
-      const pending: Promise<void>[] = []
-      if (resumePromise)
-        pending.push(resumePromise)
-      if (decodingPromise)
-        pending.push(decodingPromise)
-      void Promise.allSettled(pending).then(() => {
-        if (!canPlay())
-          return
-        if (audioContext && audioContext.state === 'running' && decodedBuffer) {
-          try {
-            playBuffer(audioContext, decodedBuffer)
-            return
-          }
-          catch {
-            // Fall through to HTMLAudioElement fallback.
-          }
-        }
-        playFallbackAudio()
-      })
+      scheduleDeferredPlayback(options)
       return
     }
   }
