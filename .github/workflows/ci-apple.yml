@@ -56,8 +56,9 @@ jobs:
         if: (inputs.platform || 'all') == 'all' || inputs.platform == 'macos'
         run: |
           set -euo pipefail
+          export TODO_MACOS_DERIVED_DATA="$RUNNER_TEMP/macos/DerivedData.noindex"
           bash apps/macos/scripts/macos-app.sh build
-          app="apps/macos/build/DerivedData/Build/Products/Debug/YunTodo.app"
+          app="$TODO_MACOS_DERIVED_DATA/Build/Products/Debug/YunTodo.app"
           ditto -c -k --keepParent "$app" "$RUNNER_TEMP/YunTodo-Debug.zip"
           bash apps/macos/scripts/macos-app.sh test
       - uses: actions/upload-artifact@v4
@@ -71,10 +72,11 @@ jobs:
         if: (inputs.platform || 'all') == 'all' || inputs.platform == 'ios'
         run: |
           set -euo pipefail
+          export TODO_IOS_DERIVED_DATA="$RUNNER_TEMP/ios/DerivedData.noindex"
           xcrun simctl list runtimes
           xcrun simctl list devices available
           bash apps/ios/scripts/ios-sim.sh build
-          app="apps/ios/build/DerivedData/Build/Products/Debug-iphonesimulator/YunTodo.app"
+          app="$TODO_IOS_DERIVED_DATA/Build/Products/Debug-iphonesimulator/YunTodo.app"
           ditto -c -k --keepParent "$app" "$RUNNER_TEMP/YunTodo-Debug-iphonesimulator.zip"
           bash apps/ios/scripts/ios-sim.sh test
       - uses: actions/upload-artifact@v4
