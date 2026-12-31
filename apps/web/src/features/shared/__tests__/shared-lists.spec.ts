@@ -420,6 +420,47 @@ describe('useSharedListsStore', () => {
         ? 1
         : 2)
     }
+
+    // Quick uncomplete hitting 409 when peer moved task to waitingOnOthers preserves server status without retrying.
+    mutateTask.mockClear()
+    mutateTask.mockRejectedValueOnce(new SharedApiError(409, 'version_conflict', 'conflict', {
+      task: {
+        ...task,
+        version: 9,
+        value: { title: 'Renamed by peer', status: 'waitingOnOthers' },
+      },
+      listRevision: '14',
+    }))
+    const reopened = await sharedStore.mutateTask(listId, {
+      taskId,
+      expectedVersion: 8,
+      value: { title: 'Renamed by peer', status: 'notStarted' },
+      isQuickCompleteToggle: true,
+    })
+    expect(reopened?.value?.status).toBe('waitingOnOthers')
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+    expect(sharedStore.conflictState).toBeNull()
+
+    // Quick complete hitting 409 when peer already completed returns idempotently without retrying or chiming.
+    mutateTask.mockClear()
+    mutateTask.mockRejectedValueOnce(new SharedApiError(409, 'version_conflict', 'conflict', {
+      task: {
+        ...task,
+        version: 10,
+        value: { title: 'Renamed by peer', status: 'completed' },
+      },
+      listRevision: '15',
+    }))
+    const alreadyDone = await sharedStore.mutateTask(listId, {
+      taskId,
+      expectedVersion: 9,
+      value: { title: 'Renamed by peer', status: 'completed' },
+      isQuickCompleteToggle: true,
+    })
+    expect(alreadyDone?.value?.status).toBe('completed')
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+    expect(play).toHaveBeenCalledTimes(2)
+    expect(sharedStore.conflictState).toBeNull()
     play.mockRestore()
 
     // 409 version_conflict on deleted task sets isDeletedOnServer=true and disables overwrite

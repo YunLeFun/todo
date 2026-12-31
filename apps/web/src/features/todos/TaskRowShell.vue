@@ -14,6 +14,7 @@ interface Props {
   keyboardFocused?: boolean
   lingeringCompleted?: boolean
   disabled?: boolean
+  allowCheckWhileDisabled?: boolean
   canDelete?: boolean
   hasMoreMenu?: boolean
   draggable?: boolean
@@ -32,6 +33,7 @@ const props = withDefaults(defineProps<Props>(), {
   keyboardFocused: false,
   lingeringCompleted: false,
   disabled: false,
+  allowCheckWhileDisabled: false,
   canDelete: false,
   hasMoreMenu: false,
   draggable: false,
@@ -137,7 +139,7 @@ const overflowTagCount = computed(() => Math.max(0, props.tags.length - 3))
     <TaskCheckbox
       v-else
       :checked="isVisuallyCompleted"
-      :disabled="disabled"
+      :disabled="disabled && !allowCheckWhileDisabled"
       :label="checkAriaLabel"
       @toggle="emit('toggleComplete', taskId)"
     />

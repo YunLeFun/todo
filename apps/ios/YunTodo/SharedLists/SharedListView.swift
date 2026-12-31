@@ -26,6 +26,8 @@ struct SharedListView: View {
     @State private var localActionError: String?
     @State private var completionCoordinator = TaskCompletionCoordinator()
     @State private var optimisticCompletedIds: Set<String> = []
+    @State private var mutatingCompleteTaskIds: Set<String> = []
+    @State private var pendingLingerUndoStatus: [String: TodoStatus] = [:]
     @State private var externalCelebrationTriggers: [String: Int] = [:]
     @FocusState private var isQuickAddFocused: Bool
     @FocusState private var focusedGroupQuickAdd: Bool
@@ -479,6 +481,8 @@ struct SharedListView: View {
             isGroupTagsSheetPresented = false
             localActionError = nil
             optimisticCompletedIds.removeAll()
+            mutatingCompleteTaskIds.removeAll()
+            pendingLingerUndoStatus.removeAll()
             externalCelebrationTriggers.removeAll()
             completionCoordinator.clearAll()
             openLinkedTask()
@@ -497,6 +501,8 @@ struct SharedListView: View {
             isGroupTagsSheetPresented = false
             localActionError = nil
             optimisticCompletedIds.removeAll()
+            mutatingCompleteTaskIds.removeAll()
+            pendingLingerUndoStatus.removeAll()
             externalCelebrationTriggers.removeAll()
             completionCoordinator.clearAll()
         }
@@ -512,6 +518,8 @@ struct SharedListView: View {
             isGroupTagsSheetPresented = false
             localActionError = nil
             optimisticCompletedIds.removeAll()
+            mutatingCompleteTaskIds.removeAll()
+            pendingLingerUndoStatus.removeAll()
             externalCelebrationTriggers.removeAll()
             completionCoordinator.clearAll()
         }
@@ -771,18 +779,26 @@ struct SharedListView: View {
     ) async {
         guard var val = task.value else { return }
 
-        if completionCoordinator.lingerStore.contains(task.id) {
+        if let lingerEntry = completionCoordinator.lingerStore.entry(for: task.id) {
+            let restoreStatus: TodoStatus = lingerEntry.previousStatus == .completed ? .notStarted : lingerEntry.previousStatus
             completionCoordinator.cancelExternalLinger(taskId: task.id)
             optimisticCompletedIds.remove(task.id)
             TodoFeedbackEngine.shared.playTaskUncompleted()
-            if val.isCompleted {
-                val.status = "notStarted"
+            if mutatingCompleteTaskIds.contains(task.id) {
+                pendingLingerUndoStatus[task.id] = restoreStatus
+                return
+            }
+            let latestTask = store.snapshotsByListId[listId]?.tasks.first(where: { $0.id == task.id }) ?? task
+            if var latestVal = latestTask.value, latestVal.isCompleted {
+                mutatingCompleteTaskIds.insert(task.id)
+                defer { mutatingCompleteTaskIds.remove(task.id) }
+                latestVal.status = restoreStatus.rawValue
                 do {
                     _ = try await store.mutateTask(
                         listId: listId,
-                        taskId: task.id,
-                        expectedVersion: task.version,
-                        value: val,
+                        taskId: latestTask.id,
+                        expectedVersion: latestTask.version,
+                        value: latestVal,
                         allowVersionConflictQuickRetry: true
                     )
                 } catch {
@@ -792,13 +808,22 @@ struct SharedListView: View {
             return
         }
 
+        guard !mutatingCompleteTaskIds.contains(task.id) else { return }
+        mutatingCompleteTaskIds.insert(task.id)
+        defer { mutatingCompleteTaskIds.remove(task.id) }
+
+        let previousStatus = TodoStatus.fromWire(val.status)
         let willComplete = !val.isCompleted
         val.status = willComplete ? "completed" : "notStarted"
         if willComplete {
             let idx = displayedActiveSlice.firstIndex { $0.id == task.id }
             let insertAfterId: String? = if let idx, idx > 0 { displayedActiveSlice[idx - 1].id } else { nil }
             optimisticCompletedIds.insert(task.id)
-            completionCoordinator.beginExternalLinger(taskId: task.id, insertAfterId: insertAfterId)
+            completionCoordinator.beginExternalLinger(
+                taskId: task.id,
+                insertAfterId: insertAfterId,
+                previousStatus: previousStatus
+            )
             if triggerExternalCelebration {
                 externalCelebrationTriggers[task.id, default: 0] += 1
             }
@@ -808,7 +833,7 @@ struct SharedListView: View {
         }
 
         do {
-            _ = try await store.mutateTask(
+            let outcome = try await store.mutateTask(
                 listId: listId,
                 taskId: task.id,
                 expectedVersion: task.version,
@@ -816,7 +841,22 @@ struct SharedListView: View {
                 allowVersionConflictQuickRetry: true
             )
             optimisticCompletedIds.remove(task.id)
+            if let queuedRestore = pendingLingerUndoStatus.removeValue(forKey: task.id),
+               let completedTask = outcome.task,
+               var completedValue = completedTask.value,
+               completedValue.isCompleted
+            {
+                completedValue.status = queuedRestore.rawValue
+                _ = try await store.mutateTask(
+                    listId: listId,
+                    taskId: completedTask.id,
+                    expectedVersion: completedTask.version,
+                    value: completedValue,
+                    allowVersionConflictQuickRetry: true
+                )
+            }
         } catch {
+            pendingLingerUndoStatus.removeValue(forKey: task.id)
             optimisticCompletedIds.remove(task.id)
             if willComplete {
                 completionCoordinator.cancelExternalLinger(taskId: task.id)

@@ -617,6 +617,13 @@ final class SharedListsStore {
                    listEpochByListId[listId, default: 0] == startEpoch,
                    currentMembershipInstanceId(for: listId) == membershipInstanceId
                 {
+                    let desiredCompleted = (desiredStatus == "completed")
+                    if desiredCompleted == nextValue.isCompleted {
+                        return SharedMutationOutcome(
+                            task: serverTask,
+                            listRevision: apiError.listRevision ?? snapshotsByListId[listId]?.list.listRevision ?? ""
+                        )
+                    }
                     nextValue.status = desiredStatus
                     let retryInitiatedCompletion = serverTask.value?.isCompleted == false && nextValue.isCompleted
                     let retryOutcome = try await apiClient.mutateTask(

@@ -625,7 +625,17 @@ fun SharedTaskDetailSheet(
                                 Text("采用最新版本")
                             }
                             Button(onClick = {
-                                val serverVer = conflict.serverTask?.version
+                                val serverTask = conflict.serverTask
+                                val serverVer = serverTask?.version
+                                if (serverTask?.value != null) {
+                                    if (!didEditStatus) {
+                                        originalStatus = serverTask.value.status
+                                        completed = serverTask.value.isCompleted
+                                    }
+                                    if (!didEditDueDate) {
+                                        originalDueDateTime = serverTask.value.dueDateTime
+                                    }
+                                }
                                 if (serverVer != null) {
                                     draftBaseVersion = serverVer
                                 }

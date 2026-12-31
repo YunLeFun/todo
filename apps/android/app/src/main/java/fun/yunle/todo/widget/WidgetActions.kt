@@ -10,7 +10,6 @@ import `fun`.yunle.todo.MainActivity
 import `fun`.yunle.todo.QuickAddActivity
 import `fun`.yunle.todo.TodoApplication
 import `fun`.yunle.todo.auth.AuthStatus
-import `fun`.yunle.todo.data.model.TodoStatus
 
 val WidgetTaskIdKey = ActionParameters.Key<String>("task_id")
 val WidgetExpectedUidKey = ActionParameters.Key<String>("expected_uid")
@@ -35,7 +34,10 @@ class ToggleTaskAction : ActionCallback {
                 taskId = taskId,
                 expectedUid = expectedUid ?: app.repository.activeUid,
             )
-            false -> app.repository.setTaskStatusWithResult(taskId, TodoStatus.NOT_STARTED)
+            false -> app.repository.reopenTaskFromWidget(
+                taskId = taskId,
+                expectedUid = expectedUid ?: app.repository.activeUid,
+            )
             null -> app.repository.toggleTaskCompletedWithResult(taskId)
         }
         TodoWidgetUpdater.updateAllBounded(context)

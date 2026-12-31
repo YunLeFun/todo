@@ -149,6 +149,13 @@ struct SharedTaskDetailSheet: View {
 
                                 Button("覆盖保存我的修改") {
                                     if let serverTask = activeConflict.serverTask {
+                                        if !didEditStatus, let serverVal = serverTask.value {
+                                            originalStatus = serverVal.status
+                                            isCompleted = serverVal.isCompleted
+                                        }
+                                        if !didEditDueDate {
+                                            originalDueDateTime = serverTask.value?.dueDateTime
+                                        }
                                         draftBaseVersion = serverTask.version
                                     }
                                     store.clearConflict()

@@ -2443,4 +2443,141 @@ describe('shared project list UI components', () => {
     expect(mutateTask.mock.calls[1]![1].expectedVersion).toBe(1)
     expect(mutateTask.mock.calls[1]![1].value?.title).toBe('Local Draft At V1')
   })
+
+  it('SharedListPane linger quick-undo restores waitingOnOthers even when tapped mid-flight', async () => {
+    const listId = '11111111-1111-4111-8111-111111111111'
+    const taskId = '22222222-2222-4222-8222-222222222222'
+    const initialTask: SharedTaskRecord = {
+      id: taskId,
+      version: 1,
+      value: { title: '等待验收任务', status: 'waitingOnOthers' },
+      createdByUid: 'u-owner',
+      updatedByUid: 'u-owner',
+      completedByUid: null,
+      completedAt: null,
+      createdAt: '2026-12-30T00:00:00.000Z',
+      updatedAt: '2026-12-30T00:00:00.000Z',
+      deletedAt: null,
+    }
+    const snapshot: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'AI 协作',
+        ownerUid: 'u-owner',
+        role: 'owner',
+        membershipInstanceId: 'm-owner',
+        listRevision: '1',
+        allowCollaboratorDelete: false,
+        updatedAt: '2026-12-30T00:00:00.000Z',
+      },
+      members: [
+        {
+          uid: 'u-owner',
+          displayName: 'Owner',
+          role: 'owner',
+          active: true,
+          joinedAt: '2026-12-30T00:00:00.000Z',
+        },
+      ],
+      tasks: [initialTask],
+    }
+
+    let resolveFirst!: (val: { task: SharedTaskRecord, listRevision: string }) => void
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>()
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveFirst = resolve
+      }))
+      .mockResolvedValueOnce({
+        task: {
+          ...initialTask,
+          version: 3,
+          value: { title: '等待验收任务', status: 'waitingOnOthers' },
+        },
+        listRevision: '3',
+      })
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn().mockResolvedValue([
+        {
+          ...snapshot.list,
+          activeTaskCount: 1,
+          completedTaskCount: 0,
+          memberCount: 1,
+          membersPreview: [],
+        },
+      ]),
+      createSharedList: vi.fn(),
+      updateSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn().mockResolvedValue({ status: 'ok' as const, snapshot }),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const todoStore = useTodoStore()
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: 'u-owner',
+        sessionId: 'sess-owner',
+        profile: null,
+        profileScopeGranted: true,
+      }),
+      getDeploymentId: () => 'dep-linger-undo',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    todoStore.activeNav = { type: 'shared', listId }
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedListPane)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    // Tap complete -> first mutation is in-flight, task enters lingering state.
+    const row = el.querySelector(`[data-shared-task-id="${taskId}"]`)!
+    const completeBtn = row.querySelector<HTMLButtonElement>('button[aria-label="将 等待验收任务 标记为已完成"]')!
+    completeBtn.click()
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+    expect(mutateTask.mock.calls[0]![1].value?.status).toBe('completed')
+
+    // Tap again while lingering AND while first request is still in-flight -> queues undo of waitingOnOthers.
+    const undoBtn = row.querySelector<HTMLButtonElement>('button[aria-label="将 等待验收任务 标记为未完成"]')!
+    undoBtn.click()
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+
+    // First completion resolves -> queued undo immediately restores waitingOnOthers (NOT notStarted).
+    resolveFirst({
+      task: {
+        ...initialTask,
+        version: 2,
+        value: { title: '等待验收任务', status: 'completed' },
+      },
+      listRevision: '2',
+    })
+    await flushUi()
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(2)
+    expect(mutateTask.mock.calls[1]![1].expectedVersion).toBe(2)
+    expect(mutateTask.mock.calls[1]![1].value?.status).toBe('waitingOnOthers')
+  })
 })

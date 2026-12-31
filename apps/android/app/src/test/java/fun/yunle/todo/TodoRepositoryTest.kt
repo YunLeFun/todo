@@ -479,6 +479,54 @@ class TodoRepositoryTest {
         assertFalse(repo.getTask(task.id)!!.value.isCompleted)
         assertNotNull(repo.getTask(child2.id))
         assertTrue(repo.getTask(child2.id)!!.value.isCompleted)
+
+        // If parent moved to waitingOnOthers after completion, stale undo must NOT clobber it.
+        val task3 = repo.createTask(
+            title = "每日检查状态",
+            dueDateKey = todayKey,
+            recurrence = rec,
+        )!!
+        val res3 = repo.toggleTaskCompletedWithResult(task3.id, today = today)!!
+        val child3 = res3.spawnedSuccessor!!
+        repo.setTaskStatus(task3.id, TodoStatus.WAITING_ON_OTHERS)
+        assertFalse(
+            repo.undoTaskCompletion(
+                task3.id,
+                res3.previousStatus,
+                child3.id,
+                expectedUid = repo.snapshot.value.activeUid,
+                expectedCurrentVersion = res3.updatedParent.version,
+                expectedCurrentUpdatedAt = res3.updatedParent.updatedAt,
+                expectedChildVersion = child3.version,
+                expectedChildUpdatedAt = child3.updatedAt,
+            ),
+        )
+        assertEquals(TodoStatus.WAITING_ON_OTHERS, repo.getTask(task3.id)!!.value.status)
+        assertNotNull(repo.getTask(child3.id))
+
+        // If spawned child has moved to IN_PROGRESS, undoing parent keeps the child intact.
+        val task4 = repo.createTask(
+            title = "每日子任务保护",
+            dueDateKey = todayKey,
+            recurrence = rec,
+        )!!
+        val res4 = repo.toggleTaskCompletedWithResult(task4.id, today = today)!!
+        val child4 = res4.spawnedSuccessor!!
+        repo.setTaskStatus(child4.id, TodoStatus.IN_PROGRESS)
+        assertTrue(
+            repo.undoTaskCompletion(
+                task4.id,
+                res4.previousStatus,
+                child4.id,
+                expectedUid = repo.snapshot.value.activeUid,
+                expectedCurrentVersion = res4.updatedParent.version,
+                expectedCurrentUpdatedAt = res4.updatedParent.updatedAt,
+                expectedChildVersion = child4.version,
+                expectedChildUpdatedAt = child4.updatedAt,
+            ),
+        )
+        assertEquals(TodoStatus.NOT_STARTED, repo.getTask(task4.id)!!.value.status)
+        assertEquals(TodoStatus.IN_PROGRESS, repo.getTask(child4.id)!!.value.status)
     }
 
     @Test
@@ -493,6 +541,15 @@ class TodoRepositoryTest {
         // Explicit completion is idempotent, does not toggle back to incomplete.
         assertFalse(repo.completeTaskFromWidget(task.id, expectedUid = repo.snapshot.value.activeUid))
         assertTrue(repo.getTask(task.id)!!.value.isCompleted)
+
+        // Widget reopen verifies expectedUid and refuses to overwrite waitingOnOthers.
+        assertFalse(repo.reopenTaskFromWidget(task.id, expectedUid = "other-uid"))
+        assertTrue(repo.getTask(task.id)!!.value.isCompleted)
+        assertTrue(repo.reopenTaskFromWidget(task.id, expectedUid = repo.snapshot.value.activeUid))
+        assertEquals(TodoStatus.NOT_STARTED, repo.getTask(task.id)!!.value.status)
+        repo.setTaskStatus(task.id, TodoStatus.WAITING_ON_OTHERS)
+        assertFalse(repo.reopenTaskFromWidget(task.id, expectedUid = repo.snapshot.value.activeUid))
+        assertEquals(TodoStatus.WAITING_ON_OTHERS, repo.getTask(task.id)!!.value.status)
     }
 
     @Test

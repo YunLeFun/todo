@@ -88,6 +88,7 @@ import `fun`.yunle.todo.ui.SwipeToDeleteContainer
 import `fun`.yunle.todo.ui.TaskCardShell
 import `fun`.yunle.todo.ui.TaskTagChip
 import `fun`.yunle.todo.ui.theme.ImportantAmber
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -141,7 +142,10 @@ fun SharedListPane(
     var showManageDialog by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf(false) }
     var showGroupTagsDialog by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf(false) }
     var optimisticCompletedIds by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<Set<String>>(emptySet()) }
-    var lingeringCompletedIds by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<Set<String>>(emptySet()) }
+    var lingeringPreviousStatus by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var inFlightCompleteIds by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingUndoPreviousStatus by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    val lingerJobs = remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableMapOf<String, Job>() }
 
     val selectedTag = tagFilter.selectedTagString
 
@@ -152,7 +156,11 @@ fun SharedListPane(
         groupQuickAddTitle = ""
         pendingDeleteTask = null
         optimisticCompletedIds = emptySet()
-        lingeringCompletedIds = emptySet()
+        lingerJobs.values.forEach { it.cancel() }
+        lingerJobs.clear()
+        lingeringPreviousStatus = emptyMap()
+        inFlightCompleteIds = emptySet()
+        pendingUndoPreviousStatus = emptyMap()
         repository.refreshSnapshot(listId)
     }
 
@@ -201,17 +209,17 @@ fun SharedListPane(
             }
         }
     }
-    val activeTasks = remember(filteredTasks, optimisticCompletedIds, lingeringCompletedIds, taskView.sort, taskView.ignoreOrganizing) {
+    val activeTasks = remember(filteredTasks, optimisticCompletedIds, lingeringPreviousStatus, taskView.sort, taskView.ignoreOrganizing) {
         val active = filteredTasks.filter { task ->
             val completed = task.value?.isCompleted == true || task.id in optimisticCompletedIds
-            !completed || task.id in lingeringCompletedIds
+            !completed || task.id in lingeringPreviousStatus
         }
         sortSharedTasks(active, taskView.sort, taskView.ignoreOrganizing)
     }
-    val completedTasks = remember(filteredTasks, optimisticCompletedIds, lingeringCompletedIds) {
+    val completedTasks = remember(filteredTasks, optimisticCompletedIds, lingeringPreviousStatus) {
         filteredTasks.filter { task ->
             val completed = task.value?.isCompleted == true || task.id in optimisticCompletedIds
-            completed && task.id !in lingeringCompletedIds
+            completed && task.id !in lingeringPreviousStatus
         }
     }
     val groupedTagBuckets = remember(viewMode, activeTasks, currentGroupTags, tagFilter) {
@@ -224,6 +232,88 @@ fun SharedListPane(
                 groupTags = currentGroupTags,
                 tagFilter = tagFilter,
             )
+        }
+    }
+
+    fun handleActiveToggleComplete(task: SharedTaskRecord) {
+        val valNow = task.value ?: return
+        val lingeringPrev = lingeringPreviousStatus[task.id]
+        if (lingeringPrev != null) {
+            val restoreStatus = lingeringPrev.takeIf { it != "completed" } ?: "notStarted"
+            lingerJobs.remove(task.id)?.cancel()
+            lingeringPreviousStatus = lingeringPreviousStatus - task.id
+            optimisticCompletedIds = optimisticCompletedIds - task.id
+            if (task.id in inFlightCompleteIds) {
+                pendingUndoPreviousStatus = pendingUndoPreviousStatus + (task.id to restoreStatus)
+                return
+            }
+            val latestTask = snapshot?.tasks?.firstOrNull { it.id == task.id } ?: task
+            val latestValue = latestTask.value ?: return
+            if (!latestValue.isCompleted) return
+            inFlightCompleteIds = inFlightCompleteIds + task.id
+            scope.launch {
+                try {
+                    repository.mutateTask(
+                        listId = listId,
+                        taskId = latestTask.id,
+                        expectedVersion = latestTask.version,
+                        value = latestValue.copy(status = restoreStatus),
+                        allowVersionConflictQuickRetry = true,
+                    )
+                } catch (e: Exception) {
+                    snackbarHostState.showSnackbar(e.message ?: "更新失败")
+                } finally {
+                    inFlightCompleteIds = inFlightCompleteIds - task.id
+                }
+            }
+            return
+        }
+        if (task.id in inFlightCompleteIds) return
+        val previousStatus = valNow.status
+        val toggled = valNow.copy(status = "completed")
+        optimisticCompletedIds = optimisticCompletedIds + task.id
+        inFlightCompleteIds = inFlightCompleteIds + task.id
+        lingeringPreviousStatus = lingeringPreviousStatus + (task.id to previousStatus)
+        lingerJobs.remove(task.id)?.cancel()
+        lingerJobs[task.id] = scope.launch {
+            delay(340)
+            lingerJobs.remove(task.id)
+            lingeringPreviousStatus = lingeringPreviousStatus - task.id
+        }
+        scope.launch {
+            try {
+                val outcome = repository.mutateTask(
+                    listId = listId,
+                    taskId = task.id,
+                    expectedVersion = task.version,
+                    value = toggled,
+                    allowVersionConflictQuickRetry = true,
+                )
+                optimisticCompletedIds = optimisticCompletedIds - task.id
+                val queuedUndo = pendingUndoPreviousStatus[task.id]
+                if (queuedUndo != null) {
+                    pendingUndoPreviousStatus = pendingUndoPreviousStatus - task.id
+                    val completedTask = outcome.task
+                    val completedValue = completedTask?.value
+                    if (completedTask != null && completedValue?.isCompleted == true) {
+                        repository.mutateTask(
+                            listId = listId,
+                            taskId = completedTask.id,
+                            expectedVersion = completedTask.version,
+                            value = completedValue.copy(status = queuedUndo),
+                            allowVersionConflictQuickRetry = true,
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                lingerJobs.remove(task.id)?.cancel()
+                pendingUndoPreviousStatus = pendingUndoPreviousStatus - task.id
+                optimisticCompletedIds = optimisticCompletedIds - task.id
+                lingeringPreviousStatus = lingeringPreviousStatus - task.id
+                snackbarHostState.showSnackbar(e.message ?: "更新失败")
+            } finally {
+                inFlightCompleteIds = inFlightCompleteIds - task.id
+            }
         }
     }
 
@@ -902,7 +992,7 @@ fun SharedListPane(
                                         val canDelete = snapshot.list.canDeleteTask(task, sharedState.activeUid)
                                         val isVisuallyCompleted = (task.value?.isCompleted == true) ||
                                             (task.id in optimisticCompletedIds) ||
-                                            (task.id in lingeringCompletedIds)
+                                            (task.id in lingeringPreviousStatus)
                                         SwipeToDeleteContainer(
                                             enabled = canDelete && !isDeletingTask,
                                             onRequestDelete = { pendingDeleteTask = task },
@@ -912,37 +1002,7 @@ fun SharedListPane(
                                                 task = task,
                                                 membersByUid = membersByUid,
                                                 completedOverride = isVisuallyCompleted,
-                                                onToggleComplete = {
-                                                    val valNow = task.value ?: return@SharedTaskCard
-                                                    if (task.id in lingeringCompletedIds) {
-                                                        lingeringCompletedIds = lingeringCompletedIds - task.id
-                                                        optimisticCompletedIds = optimisticCompletedIds - task.id
-                                                        return@SharedTaskCard
-                                                    }
-                                                    val toggled = valNow.copy(status = "completed")
-                                                    optimisticCompletedIds = optimisticCompletedIds + task.id
-                                                    lingeringCompletedIds = lingeringCompletedIds + task.id
-                                                    scope.launch {
-                                                        launch {
-                                                            delay(340)
-                                                            lingeringCompletedIds = lingeringCompletedIds - task.id
-                                                        }
-                                                        try {
-                                                            repository.mutateTask(
-                                                                listId = listId,
-                                                                taskId = task.id,
-                                                                expectedVersion = task.version,
-                                                                value = toggled,
-                                                                allowVersionConflictQuickRetry = true,
-                                                            )
-                                                            optimisticCompletedIds = optimisticCompletedIds - task.id
-                                                        } catch (e: Exception) {
-                                                            optimisticCompletedIds = optimisticCompletedIds - task.id
-                                                            lingeringCompletedIds = lingeringCompletedIds - task.id
-                                                            snackbarHostState.showSnackbar(e.message ?: "更新失败")
-                                                        }
-                                                    }
-                                                },
+                                                onToggleComplete = { handleActiveToggleComplete(task) },
                                                 onToggleImportant = {
                                                     val valNow = task.value ?: return@SharedTaskCard
                                                     val toggled = valNow.copy(importance = if (valNow.isImportant) "normal" else "high")
@@ -975,7 +1035,7 @@ fun SharedListPane(
                             val canDelete = snapshot.list.canDeleteTask(task, sharedState.activeUid)
                             val isVisuallyCompleted = (task.value?.isCompleted == true) ||
                                 (task.id in optimisticCompletedIds) ||
-                                (task.id in lingeringCompletedIds)
+                                (task.id in lingeringPreviousStatus)
                             SwipeToDeleteContainer(
                                 enabled = canDelete && !isDeletingTask,
                                 onRequestDelete = { pendingDeleteTask = task },
@@ -985,37 +1045,7 @@ fun SharedListPane(
                                     task = task,
                                     membersByUid = membersByUid,
                                     completedOverride = isVisuallyCompleted,
-                                    onToggleComplete = {
-                                        val valNow = task.value ?: return@SharedTaskCard
-                                        if (task.id in lingeringCompletedIds) {
-                                            lingeringCompletedIds = lingeringCompletedIds - task.id
-                                            optimisticCompletedIds = optimisticCompletedIds - task.id
-                                            return@SharedTaskCard
-                                        }
-                                        val toggled = valNow.copy(status = "completed")
-                                        optimisticCompletedIds = optimisticCompletedIds + task.id
-                                        lingeringCompletedIds = lingeringCompletedIds + task.id
-                                        scope.launch {
-                                            launch {
-                                                delay(340)
-                                                lingeringCompletedIds = lingeringCompletedIds - task.id
-                                            }
-                                            try {
-                                                repository.mutateTask(
-                                                    listId = listId,
-                                                    taskId = task.id,
-                                                    expectedVersion = task.version,
-                                                    value = toggled,
-                                                    allowVersionConflictQuickRetry = true,
-                                                )
-                                                optimisticCompletedIds = optimisticCompletedIds - task.id
-                                            } catch (e: Exception) {
-                                                optimisticCompletedIds = optimisticCompletedIds - task.id
-                                                lingeringCompletedIds = lingeringCompletedIds - task.id
-                                                snackbarHostState.showSnackbar(e.message ?: "更新失败")
-                                            }
-                                        }
-                                    },
+                                    onToggleComplete = { handleActiveToggleComplete(task) },
                                     onToggleImportant = {
                                         val valNow = task.value ?: return@SharedTaskCard
                                         val toggled = valNow.copy(importance = if (valNow.isImportant) "normal" else "high")

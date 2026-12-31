@@ -271,7 +271,15 @@ nonisolated struct UndoBannerPayload: Equatable, Identifiable, Sendable {
     let restoreAction: UndoKind
 
     enum UndoKind: Equatable, Sendable {
-        case status(taskId: String, previousStatus: TodoStatus, spawnedChildId: String?)
+        case status(
+            taskId: String,
+            previousStatus: TodoStatus,
+            spawnedChildId: String?,
+            expectedParentVersion: Int? = nil,
+            expectedParentUpdatedAt: String? = nil,
+            expectedChildVersion: Int? = nil,
+            expectedChildUpdatedAt: String? = nil
+        )
         case deletedTask(TodoTaskItem)
         case movedList(taskId: String, previousListId: String?)
         case dueDates([TaskDueDateUndoItem])

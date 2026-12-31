@@ -1310,7 +1310,11 @@ struct MacTodoTaskListView: View {
                 restoreAction: .status(
                     taskId: task.id,
                     previousStatus: task.value.status,
-                    spawnedChildId: outcome.spawnedNextId
+                    spawnedChildId: outcome.spawnedNextId,
+                    expectedParentVersion: outcome.task.version,
+                    expectedParentUpdatedAt: outcome.task.updatedAt,
+                    expectedChildVersion: outcome.spawnedNextVersion,
+                    expectedChildUpdatedAt: outcome.spawnedNextUpdatedAt
                 )
             ))
         }

@@ -242,7 +242,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
 
     public async Task<RecurringCompletionOutcome?> CompleteTaskAtomicallyAsync(
         string taskId,
-        TodoStatus targetStatus,
+        TodoStatus? targetStatus,
         bool localOnly,
         DateOnly today,
         string uid,
@@ -272,6 +272,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             }
 
             var wasCompleted = parsed.IsCompleted;
+            var resolvedTarget = targetStatus ?? (wasCompleted ? TodoStatus.NotStarted : TodoStatus.Completed);
             var outcome = await CompleteTaskLockedAsync(
                 conn,
                 tx,
@@ -279,7 +280,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                 existing,
                 parsed,
                 wasCompleted,
-                targetStatus,
+                resolvedTarget,
                 localOnly,
                 today,
                 uid,

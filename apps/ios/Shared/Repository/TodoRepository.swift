@@ -53,6 +53,8 @@ nonisolated struct SyncUiState: Equatable, Sendable {
 nonisolated struct TaskCompletionOutcome: Equatable, Sendable {
     var task: TodoTaskItem
     var spawnedNextId: String?
+    var spawnedNextVersion: Int? = nil
+    var spawnedNextUpdatedAt: String? = nil
 }
 
 nonisolated struct GuestMigrationOutcome: Equatable, Sendable {
@@ -560,7 +562,9 @@ final class TodoRepository {
             if result.newlyCompleted { onTaskCompleted() }
             return TaskCompletionOutcome(
                 task: parentTask,
-                spawnedNextId: result.spawnedSuccessor?.id
+                spawnedNextId: result.spawnedSuccessor?.id,
+                spawnedNextVersion: result.spawnedSuccessor?.version,
+                spawnedNextUpdatedAt: result.spawnedSuccessor?.updatedAt
             )
         } catch {
             lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -997,19 +1001,76 @@ final class TodoRepository {
     func undoStatusTransition(
         taskId: String,
         previousStatus: TodoStatus,
-        spawnedChildId: String?
+        spawnedChildId: String?,
+        expectedCurrentVersion: Int? = nil,
+        expectedCurrentUpdatedAt: String? = nil,
+        expectedChildVersion: Int? = nil,
+        expectedChildUpdatedAt: String? = nil
     ) -> Bool {
-        guard let restored = setTaskStatus(taskId: taskId, status: previousStatus, isUndo: true) else {
+        do {
+            let restoredRecord = try syncEngine.enqueuePatch(
+                uid: activeUid,
+                id: taskId,
+                kind: .task,
+                localOnly: isLocalOnly
+            ) { persisted in
+                guard let persisted, persisted.deletedAt == nil,
+                      let rawJson = persisted.valueJson,
+                      let parsed = TodoJson.parseTaskValue(rawJson)
+                else {
+                    return .abort
+                }
+                if previousStatus != .completed {
+                    guard parsed.status == .completed else { return .abort }
+                } else {
+                    guard parsed.status != .completed else { return .abort }
+                }
+                if let expectedCurrentVersion, persisted.version != expectedCurrentVersion {
+                    return .abort
+                }
+                if let expectedCurrentUpdatedAt, persisted.updatedAt != expectedCurrentUpdatedAt {
+                    return .abort
+                }
+                let nextJson = TodoJson.updateTaskJson(existingRawJson: rawJson, status: previousStatus)
+                guard TodoJson.fitsMutationPayloadLimit(nextJson) else {
+                    return .abort
+                }
+                return .apply(valueJson: nextJson)
+            }
+            guard let restoredRecord, let restored = toTaskItem(restoredRecord) else {
+                return false
+            }
+            if let spawnedChildId, previousStatus != .completed {
+                _ = try? syncEngine.enqueuePatch(
+                    uid: activeUid,
+                    id: spawnedChildId,
+                    kind: .task,
+                    localOnly: isLocalOnly
+                ) { persisted in
+                    guard let persisted, persisted.deletedAt == nil,
+                          let rawJson = persisted.valueJson,
+                          let parsed = TodoJson.parseTaskValue(rawJson),
+                          parsed.status == .notStarted
+                    else {
+                        return .abort
+                    }
+                    if let expectedChildVersion, persisted.version != expectedChildVersion {
+                        return .abort
+                    }
+                    if let expectedChildUpdatedAt, persisted.updatedAt != expectedChildUpdatedAt {
+                        return .abort
+                    }
+                    return .apply(valueJson: nil)
+                }
+            }
+            lastActionError = nil
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+            return restored.value.status == previousStatus
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             return false
         }
-        if let spawnedChildId,
-           previousStatus != .completed,
-           let child = getTask(taskId: spawnedChildId),
-           !child.value.isCompleted
-        {
-            _ = deleteTask(taskId: child.id)
-        }
-        return restored.value.status == previousStatus
     }
 
     /// Restore a previously deleted task (used for undo delete).

@@ -1184,6 +1184,131 @@ nonisolated final class SharedListsTests: XCTestCase {
         )
         XCTAssertNil(store.recoverableDraft(listId: "list-1", taskId: "task-1"))
     }
+
+    @MainActor
+    func testQuickRetryConflictPreservesWaitingOnOthersAndDeduplicatesCompleted() async throws {
+        let api = MockSharedListApiClient()
+        let initialTask = SharedTaskRecord(
+            id: "task-1",
+            version: 1,
+            value: SharedTaskValue(title: "旧任务", status: "notStarted"),
+            createdByUid: "u1",
+            updatedByUid: "u1",
+            completedByUid: nil,
+            completedAt: nil,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-30T00:00:00Z",
+            deletedAt: nil
+        )
+        let summary = SharedListSummary(
+            id: "list-1",
+            title: "团队",
+            ownerUid: "u1",
+            role: .owner,
+            membershipInstanceId: "m-1",
+            listRevision: "1",
+            activeTaskCount: 1,
+            completedTaskCount: 0,
+            memberCount: 1,
+            membersPreview: [],
+            updatedAt: "2026-12-30T00:00:00Z"
+        )
+        api.listsToReturn = [summary]
+        api.snapshotHandler = { _, _ in
+            .updated(
+                snapshot: SharedListSnapshot(
+                    list: SharedListHeader(
+                        id: "list-1",
+                        title: "团队",
+                        ownerUid: "u1",
+                        role: .owner,
+                        membershipInstanceId: "m-1",
+                        listRevision: "1",
+                        updatedAt: "2026-12-30T00:00:00Z"
+                    ),
+                    members: [],
+                    tasks: [initialTask]
+                ),
+                etag: "1"
+            )
+        }
+        var plays = 0
+        let store = SharedListsStore(apiClient: api)
+        store.onTaskCompleted = { plays += 1 }
+        store.setSession(uid: "u1", sessionId: "s1", displayName: "Owner")
+        await store.refreshInventory()
+        await store.refreshSnapshot(listId: "list-1", force: true)
+
+        var mutateCalls = 0
+        let waitingServerTask = SharedTaskRecord(
+            id: "task-1",
+            version: 2,
+            value: SharedTaskValue(title: "等待他人", status: "waitingOnOthers"),
+            createdByUid: "u1",
+            updatedByUid: "u1",
+            completedByUid: nil,
+            completedAt: nil,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-30T00:01:00Z",
+            deletedAt: nil
+        )
+        api.mutateHandler = { _, _, _, _, _, _ in
+            mutateCalls += 1
+            throw SharedApiError(
+                status: 409,
+                code: "version_conflict",
+                message: "conflict",
+                conflictTask: waitingServerTask,
+                listRevision: "2"
+            )
+        }
+        let reopenOutcome = try await store.mutateTask(
+            listId: "list-1",
+            taskId: "task-1",
+            expectedVersion: 1,
+            value: SharedTaskValue(title: "旧任务", status: "notStarted"),
+            allowVersionConflictQuickRetry: true
+        )
+        XCTAssertEqual(mutateCalls, 1)
+        XCTAssertEqual(reopenOutcome.task?.value?.status, "waitingOnOthers")
+        XCTAssertNil(store.conflictState)
+        XCTAssertEqual(plays, 0)
+
+        let completedServerTask = SharedTaskRecord(
+            id: "task-1",
+            version: 3,
+            value: SharedTaskValue(title: "已完成", status: "completed"),
+            createdByUid: "u1",
+            updatedByUid: "u1",
+            completedByUid: "u1",
+            completedAt: "2026-12-30T00:02:00Z",
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-30T00:02:00Z",
+            deletedAt: nil
+        )
+        mutateCalls = 0
+        api.mutateHandler = { _, _, _, _, _, _ in
+            mutateCalls += 1
+            throw SharedApiError(
+                status: 409,
+                code: "version_conflict",
+                message: "conflict",
+                conflictTask: completedServerTask,
+                listRevision: "3"
+            )
+        }
+        let completeOutcome = try await store.mutateTask(
+            listId: "list-1",
+            taskId: "task-1",
+            expectedVersion: 2,
+            value: SharedTaskValue(title: "等待他人", status: "completed"),
+            allowVersionConflictQuickRetry: true
+        )
+        XCTAssertEqual(mutateCalls, 1)
+        XCTAssertEqual(completeOutcome.task?.value?.status, "completed")
+        XCTAssertNil(store.conflictState)
+        XCTAssertEqual(plays, 0)
+    }
 }
 
 nonisolated private final class StubURLProtocol: URLProtocol, @unchecked Sendable {

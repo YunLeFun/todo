@@ -320,6 +320,65 @@ class SharedListsTest {
     }
 
     @Test
+    fun quickRetryConflictPreservesWaitingOnOthersAndDeduplicatesCompleted() = runTest {
+        var plays = 0
+        val (client, repo, task) = loadedSharedList { plays++ }
+        var mutateCalls = 0
+        val waitingServerTask = task.copy(
+            version = 2,
+            value = SharedTaskValue(title = "等待他人", status = "waitingOnOthers"),
+        )
+        client.mutateHandler = { _, _, _, _, _, _ ->
+            mutateCalls++
+            throw SharedApiException(
+                status = 409,
+                code = "version_conflict",
+                message = "conflict",
+                conflictTask = waitingServerTask,
+                listRevision = "11",
+            )
+        }
+        val reopenOutcome = repo.mutateTask(
+            listId = "list-1",
+            taskId = task.id,
+            expectedVersion = 1,
+            value = task.value!!.copy(status = "notStarted"),
+            allowVersionConflictQuickRetry = true,
+        )
+        assertEquals(1, mutateCalls)
+        assertEquals("waitingOnOthers", reopenOutcome.task?.value?.status)
+        assertEquals(null, repo.state.value.conflictState)
+        assertEquals(0, plays)
+
+        val completedServerTask = task.copy(
+            version = 3,
+            value = SharedTaskValue(title = "已完成", status = "completed"),
+        )
+        mutateCalls = 0
+        client.mutateHandler = { _, _, _, _, _, _ ->
+            mutateCalls++
+            throw SharedApiException(
+                status = 409,
+                code = "version_conflict",
+                message = "conflict",
+                conflictTask = completedServerTask,
+                listRevision = "12",
+            )
+        }
+        val completeOutcome = repo.mutateTask(
+            listId = "list-1",
+            taskId = task.id,
+            expectedVersion = 2,
+            value = waitingServerTask.value!!.copy(status = "completed"),
+            allowVersionConflictQuickRetry = true,
+        )
+        assertEquals(1, mutateCalls)
+        assertEquals("completed", completeOutcome.task?.value?.status)
+        assertEquals(null, repo.state.value.conflictState)
+        assertEquals(0, plays)
+    }
+
+    @Test
     fun sharedStepChimesOnlyOnConfirmedCheck() = runTest {
         var plays = 0
         val (client, repo, task) = loadedSharedList { plays++ }

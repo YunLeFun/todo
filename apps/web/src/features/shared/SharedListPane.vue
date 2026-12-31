@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { SharedTaskRecord } from './types'
-import type { TagGroupBucket } from '@/features/sync'
+import type { TagGroupBucket, TodoStatus } from '@/features/sync'
 import { useOnline } from '@vueuse/core'
 import {
   DialogClose,
@@ -57,6 +57,7 @@ const isOnline = useOnline()
 
 interface LingeringSharedEntry {
   task: SharedTaskRecord
+  previousStatus: TodoStatus
   insertAfterId: string | null
   seq: number
 }
@@ -67,6 +68,7 @@ const showCompleted = shallowRef(true)
 const mutatingIds = shallowRef<Set<string>>(new Set())
 const lingeringEntries = ref<Map<string, LingeringSharedEntry>>(new Map())
 const lingerTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const pendingLingerUndoStatus = new Map<string, TodoStatus>()
 let lingerSeq = 0
 const pendingDeleteTask = shallowRef<SharedTaskRecord | null>(null)
 const deletingTask = shallowRef(false)
@@ -104,6 +106,7 @@ function clearAllLingerTimers() {
   for (const timer of lingerTimers.values())
     clearTimeout(timer)
   lingerTimers.clear()
+  pendingLingerUndoStatus.clear()
   if (lingeringEntries.value.size > 0)
     lingeringEntries.value = new Map()
 }
@@ -566,19 +569,30 @@ async function handleGroupQuickAdd(group: TagGroupBucket<SharedTaskRecord>) {
 async function handleToggleComplete(taskId: string) {
   const listId = sharedStore.activeSharedListId
   const task = sharedStore.activeSnapshot?.tasks.find(t => t.id === taskId)
-  if (!listId || !task || !task.value || mutatingIds.value.has(taskId))
+  if (!listId || !task || !task.value)
     return
 
-  if (lingeringEntries.value.has(taskId)) {
+  const lingerEntry = lingeringEntries.value.get(taskId)
+  if (lingerEntry) {
+    const restoreStatus: TodoStatus = lingerEntry.previousStatus !== 'completed'
+      ? lingerEntry.previousStatus
+      : 'notStarted'
     clearLingerEntry(taskId)
+    if (mutatingIds.value.has(taskId)) {
+      pendingLingerUndoStatus.set(taskId, restoreStatus)
+      return
+    }
+    const latestTask = sharedStore.activeSnapshot?.tasks.find(t => t.id === taskId) ?? task
+    if (latestTask.value?.status !== 'completed')
+      return
     setTaskBusy(taskId, true)
     try {
       await sharedStore.mutateTask(listId, {
-        taskId: task.id,
-        expectedVersion: task.version,
+        taskId: latestTask.id,
+        expectedVersion: latestTask.version,
         value: {
-          ...task.value,
-          status: 'notStarted',
+          ...latestTask.value,
+          status: restoreStatus,
         },
         isQuickCompleteToggle: true,
       })
@@ -597,7 +611,11 @@ async function handleToggleComplete(taskId: string) {
     return
   }
 
-  const isCompleting = task.value.status !== 'completed'
+  if (mutatingIds.value.has(taskId))
+    return
+
+  const previousStatus = task.value.status
+  const isCompleting = previousStatus !== 'completed'
   if (isCompleting) {
     const idx = displayedActiveTasks.value.findIndex(t => t.id === taskId)
     const insertAfterId = idx > 0
@@ -606,6 +624,7 @@ async function handleToggleComplete(taskId: string) {
     const nextMap = new Map(lingeringEntries.value)
     nextMap.set(taskId, {
       task,
+      previousStatus,
       insertAfterId,
       seq: lingerSeq++,
     })
@@ -631,10 +650,27 @@ async function handleToggleComplete(taskId: string) {
       },
       isQuickCompleteToggle: true,
     })
+    const queuedUndoStatus = pendingLingerUndoStatus.get(taskId)
+    if (queuedUndoStatus !== undefined) {
+      pendingLingerUndoStatus.delete(taskId)
+      if (updated?.value?.status === 'completed') {
+        await sharedStore.mutateTask(listId, {
+          taskId: updated.id,
+          expectedVersion: updated.version,
+          value: {
+            ...updated.value,
+            status: queuedUndoStatus,
+          },
+          isQuickCompleteToggle: true,
+        })
+      }
+      return
+    }
     if (!updated && isCompleting)
       clearLingerEntry(taskId)
   }
   catch (error) {
+    pendingLingerUndoStatus.delete(taskId)
     if (isCompleting)
       clearLingerEntry(taskId)
     showToast({

@@ -665,11 +665,23 @@ struct MacTodoRootView: View {
         undoPayload = nil
         guard container.repository.activeUid == payload.originatingUid else { return }
         switch payload.restoreAction {
-        case .status(let taskId, let previousStatus, let spawnedChildId):
+        case .status(
+            let taskId,
+            let previousStatus,
+            let spawnedChildId,
+            let expectedParentVersion,
+            let expectedParentUpdatedAt,
+            let expectedChildVersion,
+            let expectedChildUpdatedAt
+        ):
             _ = container.repository.undoStatusTransition(
                 taskId: taskId,
                 previousStatus: previousStatus,
-                spawnedChildId: spawnedChildId
+                spawnedChildId: spawnedChildId,
+                expectedCurrentVersion: expectedParentVersion,
+                expectedCurrentUpdatedAt: expectedParentUpdatedAt,
+                expectedChildVersion: expectedChildVersion,
+                expectedChildUpdatedAt: expectedChildUpdatedAt
             )
         case .deletedTask(let task):
             if let restored = container.repository.restoreDeletedTask(task) {

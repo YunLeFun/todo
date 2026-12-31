@@ -160,6 +160,32 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ToggleTaskCompletedTransitionsWaitingOnOthersAtomically()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(TodoPartitionKey.Guest());
+        var id = await repo.CreateTaskAsync("等待他人任务");
+        await repo.ApplyServerRecordAsync(new SyncRecord
+        {
+            Id = id,
+            Kind = TodoRecordKind.Task,
+            Version = 2,
+            UpdatedAt = "2026-12-30T00:00:00Z",
+            Value = JsonDocument.Parse("""{"title":"等待他人任务","status":"waitingOnOthers"}""").RootElement.Clone(),
+        });
+
+        var completed = await repo.ToggleTaskCompletedAsync(id, DateOnly.FromDateTime(DateTime.Now));
+        Assert.NotNull(completed);
+        var afterComplete = TodoJson.ParseTaskValue(completed!.UpdatedParent.ValueJson);
+        Assert.Equal(TodoStatus.Completed, afterComplete?.Status);
+
+        var reopened = await repo.ToggleTaskCompletedAsync(id, DateOnly.FromDateTime(DateTime.Now));
+        Assert.NotNull(reopened);
+        var afterReopen = TodoJson.ParseTaskValue(reopened!.UpdatedParent.ValueJson);
+        Assert.Equal(TodoStatus.NotStarted, afterReopen?.Status);
+    }
+
+    [Fact]
     public async Task OfflineCrudDeleteListMovesToInboxAndRenamePreservesGroup()
     {
         var today = new DateOnly(2026, 12, 14);

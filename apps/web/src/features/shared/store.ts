@@ -1074,7 +1074,9 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
           }
 
           if (input.isQuickCompleteToggle && input.value && serverTask?.value && !input._retried) {
-            if (serverTask.value.status === input.value.status) {
+            const desiredCompleted = input.value.status === 'completed'
+            const serverCompleted = serverTask.value.status === 'completed'
+            if (desiredCompleted === serverCompleted) {
               await refreshSnapshot(listId, { force: true }).catch(() => null)
               return serverTask
             }

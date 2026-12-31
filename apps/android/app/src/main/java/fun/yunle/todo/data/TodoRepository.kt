@@ -759,12 +759,17 @@ class TodoRepository(
         previousStatus: TodoStatus,
         spawnedSuccessorId: String? = null,
         expectedUid: String? = null,
-    ) {
+        expectedCurrentVersion: Int? = null,
+        expectedCurrentUpdatedAt: String? = null,
+        expectedChildVersion: Int? = null,
+        expectedChildUpdatedAt: String? = null,
+    ): Boolean {
+        var parentRestored = false
         var didMutate = false
         synchronized(lock) {
             val uid = activeUid
             if (expectedUid != null && expectedUid != uid) {
-                return
+                return false
             }
             val restoreMutationId = UUID.randomUUID().toString()
             val restored = syncEngine.enqueuePatch(
@@ -776,6 +781,18 @@ class TodoRepository(
             ) { persisted ->
                 val rawJson = persisted?.valueJson ?: return@enqueuePatch MutationDraft.Abort
                 if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
+                val parsed = TodoJson.parseTaskValue(rawJson)
+                if (previousStatus != TodoStatus.COMPLETED) {
+                    if (parsed.status != TodoStatus.COMPLETED) return@enqueuePatch MutationDraft.Abort
+                } else {
+                    if (parsed.status == TodoStatus.COMPLETED) return@enqueuePatch MutationDraft.Abort
+                }
+                if (expectedCurrentVersion != null && persisted.version != expectedCurrentVersion) {
+                    return@enqueuePatch MutationDraft.Abort
+                }
+                if (expectedCurrentUpdatedAt != null && persisted.updatedAt != expectedCurrentUpdatedAt) {
+                    return@enqueuePatch MutationDraft.Abort
+                }
                 val nextJson = TodoJson.updateTaskJson(existingRawJson = rawJson, status = previousStatus)
                 if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
                     return@enqueuePatch MutationDraft.Abort
@@ -783,9 +800,10 @@ class TodoRepository(
                 MutationDraft.Apply(nextJson)
             }
             if (restored != null) {
+                parentRestored = true
                 didMutate = true
             }
-            if (restored != null && !spawnedSuccessorId.isNullOrBlank()) {
+            if (restored != null && previousStatus != TodoStatus.COMPLETED && !spawnedSuccessorId.isNullOrBlank()) {
                 val deletedChild = syncEngine.enqueuePatch(
                     uid = uid,
                     id = spawnedSuccessorId,
@@ -796,7 +814,14 @@ class TodoRepository(
                     val parsed = persisted?.valueJson?.let { raw ->
                         runCatching { TodoJson.parseTaskValue(raw) }.getOrNull()
                     }
-                    if (persisted == null || persisted.deletedAt != null || parsed == null || parsed.isCompleted) {
+                    if (
+                        persisted == null ||
+                        persisted.deletedAt != null ||
+                        parsed == null ||
+                        parsed.status != TodoStatus.NOT_STARTED ||
+                        (expectedChildVersion != null && persisted.version != expectedChildVersion) ||
+                        (expectedChildUpdatedAt != null && persisted.updatedAt != expectedChildUpdatedAt)
+                    ) {
                         MutationDraft.Abort
                     } else {
                         MutationDraft.Apply(null)
@@ -813,6 +838,42 @@ class TodoRepository(
         if (didMutate) {
             notifyMutated()
         }
+        return parentRestored
+    }
+
+    fun reopenTaskFromWidget(
+        taskId: String,
+        expectedUid: String,
+    ): Boolean {
+        var didMutate = false
+        synchronized(lock) {
+            val uid = activeUid
+            if (uid != expectedUid) return false
+            val updated = syncEngine.enqueuePatch(
+                uid = uid,
+                id = taskId,
+                kind = TodoRecordKind.TASK,
+                localOnly = isLocalOnly,
+            ) { persisted ->
+                val rawJson = persisted?.valueJson ?: return@enqueuePatch MutationDraft.Abort
+                if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
+                val parsed = TodoJson.parseTaskValue(rawJson)
+                if (parsed.status != TodoStatus.COMPLETED) return@enqueuePatch MutationDraft.Abort
+                val nextJson = TodoJson.updateTaskJson(existingRawJson = rawJson, status = TodoStatus.NOT_STARTED)
+                if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
+                    return@enqueuePatch MutationDraft.Abort
+                }
+                MutationDraft.Apply(nextJson)
+            }
+            if (updated != null) {
+                _snapshot.value = buildSnapshot(uid)
+                didMutate = true
+            }
+        }
+        if (didMutate) {
+            notifyMutated()
+        }
+        return didMutate
     }
 
     fun completeTaskFromWidget(

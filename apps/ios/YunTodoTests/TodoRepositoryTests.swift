@@ -586,6 +586,56 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
         XCTAssertEqual(repo.getTask(taskId: parent.id)?.value.isCompleted, false)
         XCTAssertNil(repo.getTask(taskId: childId))
 
+        // Guard: if parent changed to waitingOnOthers after completion, stale undo must NOT overwrite it.
+        let waitingParent = try XCTUnwrap(
+            repo.createTask(
+                title: "每天检查状态",
+                dueDateKey: "2026-12-01",
+                recurrence: recurrence
+            )
+        )
+        let waitingOutcome = try XCTUnwrap(repo.toggleTaskCompletedWithOutcome(taskId: waitingParent.id))
+        let waitingChildId = try XCTUnwrap(waitingOutcome.spawnedNextId)
+        _ = repo.setTaskStatus(taskId: waitingParent.id, status: .waitingOnOthers)
+        XCTAssertFalse(
+            repo.undoStatusTransition(
+                taskId: waitingParent.id,
+                previousStatus: .notStarted,
+                spawnedChildId: waitingChildId,
+                expectedCurrentVersion: waitingOutcome.task.version,
+                expectedCurrentUpdatedAt: waitingOutcome.task.updatedAt,
+                expectedChildVersion: waitingOutcome.spawnedNextVersion,
+                expectedChildUpdatedAt: waitingOutcome.spawnedNextUpdatedAt
+            )
+        )
+        XCTAssertEqual(repo.getTask(taskId: waitingParent.id)?.value.status, .waitingOnOthers)
+        XCTAssertNotNil(repo.getTask(taskId: waitingChildId))
+
+        // Guard: if spawned successor was started (inProgress), undoing parent restores parent without deleting child.
+        let startedParent = try XCTUnwrap(
+            repo.createTask(
+                title: "每天子任务保护",
+                dueDateKey: "2026-12-01",
+                recurrence: recurrence
+            )
+        )
+        let startedOutcome = try XCTUnwrap(repo.toggleTaskCompletedWithOutcome(taskId: startedParent.id))
+        let startedChildId = try XCTUnwrap(startedOutcome.spawnedNextId)
+        _ = repo.setTaskStatus(taskId: startedChildId, status: .inProgress)
+        XCTAssertTrue(
+            repo.undoStatusTransition(
+                taskId: startedParent.id,
+                previousStatus: .notStarted,
+                spawnedChildId: startedChildId,
+                expectedCurrentVersion: startedOutcome.task.version,
+                expectedCurrentUpdatedAt: startedOutcome.task.updatedAt,
+                expectedChildVersion: startedOutcome.spawnedNextVersion,
+                expectedChildUpdatedAt: startedOutcome.spawnedNextUpdatedAt
+            )
+        )
+        XCTAssertEqual(repo.getTask(taskId: startedParent.id)?.value.status, .notStarted)
+        XCTAssertEqual(repo.getTask(taskId: startedChildId)?.value.status, .inProgress)
+
         XCTAssertFalse(repo.deleteTask(taskId: "non-existent-task-id"))
     }
 

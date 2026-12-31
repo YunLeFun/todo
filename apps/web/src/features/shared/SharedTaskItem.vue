@@ -121,6 +121,7 @@ const checkAriaLabel = computed(() => {
     :selected="selected"
     :lingering-completed="lingeringCompleted"
     :disabled="submitting"
+    :allow-check-while-disabled="lingeringCompleted"
     :can-delete="canDelete"
     :check-aria-label="checkAriaLabel"
     :tags="tags"

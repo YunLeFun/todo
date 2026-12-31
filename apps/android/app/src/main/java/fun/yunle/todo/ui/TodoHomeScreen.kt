@@ -881,6 +881,10 @@ fun TodoHomeScreen(
                         previousStatus = completionResult.previousStatus,
                         spawnedSuccessorId = completionResult.spawnedSuccessor?.id,
                         expectedUid = originatingUid,
+                        expectedCurrentVersion = completionResult.updatedParent.version,
+                        expectedCurrentUpdatedAt = completionResult.updatedParent.updatedAt,
+                        expectedChildVersion = completionResult.spawnedSuccessor?.version,
+                        expectedChildUpdatedAt = completionResult.spawnedSuccessor?.updatedAt,
                     )
                 }
             }

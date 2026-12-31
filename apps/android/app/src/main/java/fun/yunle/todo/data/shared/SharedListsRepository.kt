@@ -515,6 +515,14 @@ class SharedListsRepository(
                             value != null
                     }
                     if (canQuickRetry && serverTask?.value != null && value != null) {
+                        if (value.isCompleted == serverTask.value.isCompleted) {
+                            return SharedMutationOutcome(
+                                task = serverTask,
+                                listRevision = e.listRevision
+                                    ?: _state.value.snapshotsByListId[listId]?.list?.listRevision
+                                    ?: "",
+                            )
+                        }
                         val retryInitiatedCompletion = !serverTask.value.isCompleted && value.isCompleted
                         val retryValue = serverTask.value.copy(status = value.status)
                         val retryOutcome = apiClient.mutateTask(

@@ -900,26 +900,18 @@ public sealed class TodoRepository : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         var (store, partition, _, localOnly) = SnapshotPartitionState();
-        return Task.Run(async () =>
-        {
-            var existing = await store.GetRecordAsync(taskId, cancellationToken).ConfigureAwait(false);
-            var parsed = existing is not null ? TodoJson.ParseTaskValue(existing.ValueJson) : null;
-            if (parsed is null)
-                return null;
-
-            var targetStatus = parsed.IsCompleted ? TodoStatus.NotStarted : TodoStatus.Completed;
-            var (createdAtMs, nowIso) = AllocateStamp(reserve: 2);
-
-            return await store.CompleteTaskAtomicallyAsync(
+        var (createdAtMs, nowIso) = AllocateStamp(reserve: 2);
+        return Task.Run(
+            () => store.CompleteTaskAtomicallyAsync(
                 taskId,
-                targetStatus,
+                targetStatus: null,
                 localOnly,
                 today,
                 partition.Subject,
                 createdAtMs,
                 nowIso,
-                cancellationToken).ConfigureAwait(false);
-        }, cancellationToken);
+                cancellationToken),
+            cancellationToken);
     }
 
     public Task<bool> MarkTaskCompletedAsync(

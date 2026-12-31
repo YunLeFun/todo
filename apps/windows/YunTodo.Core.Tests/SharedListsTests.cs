@@ -523,13 +523,23 @@ public sealed class SharedListsTests : IAsyncLifetime
                 UpdatedAt: "2026-12-24T00:00:00Z"),
             new(
                 Id: "t-2",
+                Value: new TodoTaskValue { Title = "等待他人", Status = TodoStatus.WaitingOnOthers },
+                Version: 1,
+                UpdatedAt: "2026-12-24T00:00:00Z"),
+            new(
+                Id: "t-3",
+                Value: new TodoTaskValue { Title = "已推迟", Status = TodoStatus.Deferred },
+                Version: 1,
+                UpdatedAt: "2026-12-24T00:00:00Z"),
+            new(
+                Id: "t-4",
                 Value: new TodoTaskValue { Title = "已完成", Status = TodoStatus.Completed },
                 Version: 1,
                 UpdatedAt: "2026-12-24T00:00:00Z"),
         };
 
         var result = SharedCopyProjection.ProjectPersonalTasks(tasks, includeCompleted: false);
-        Assert.Single(result.Included);
+        Assert.Equal(3, result.Included.Count);
         Assert.Equal(1, result.CompletedSkippedCount);
         Assert.Equal(1, result.DroppedAttachmentsCount);
         Assert.Equal(1, result.DroppedRecurrenceCount);
@@ -540,6 +550,8 @@ public sealed class SharedListsTests : IAsyncLifetime
 
         var projected = result.Included[0].Value;
         Assert.Equal(TodoStatus.InProgress, projected.Status);
+        Assert.Equal(TodoStatus.WaitingOnOthers, result.Included[1].Value.Status);
+        Assert.Equal(TodoStatus.Deferred, result.Included[2].Value.Status);
         Assert.Equal("2026-12-25T14:30:00", projected.DueDateTime?.DateTime);
         Assert.Equal("Asia/Shanghai", projected.DueDateTime?.TimeZone);
         Assert.Equal(20_000, SharedCopyProjection.CountCodePoints(projected.Body?.Content ?? ""));

@@ -533,13 +533,25 @@ struct TodoRootView: View {
                             withAnimation { self.undoPayload = nil }
                             guard undoPayload.originatingUid == repo.activeUid else { return }
                             switch undoPayload.restoreAction {
-                            case .status(let taskId, let previousStatus, let spawnedChildId):
+                            case .status(
+                                let taskId,
+                                let previousStatus,
+                                let spawnedChildId,
+                                let expectedParentVersion,
+                                let expectedParentUpdatedAt,
+                                let expectedChildVersion,
+                                let expectedChildUpdatedAt
+                            ):
                                 TodoFeedbackEngine.shared.playTaskUncompleted()
                                 withAnimation(.default) {
                                     _ = repo.undoStatusTransition(
                                         taskId: taskId,
                                         previousStatus: previousStatus,
-                                        spawnedChildId: spawnedChildId
+                                        spawnedChildId: spawnedChildId,
+                                        expectedCurrentVersion: expectedParentVersion,
+                                        expectedCurrentUpdatedAt: expectedParentUpdatedAt,
+                                        expectedChildVersion: expectedChildVersion,
+                                        expectedChildUpdatedAt: expectedChildUpdatedAt
                                     )
                                 }
                             case .deletedTask(let deleted):
@@ -931,7 +943,11 @@ struct TodoRootView: View {
                 restoreAction: .status(
                     taskId: task.id,
                     previousStatus: prevStatus,
-                    spawnedChildId: outcome.spawnedNextId
+                    spawnedChildId: outcome.spawnedNextId,
+                    expectedParentVersion: outcome.task.version,
+                    expectedParentUpdatedAt: outcome.task.updatedAt,
+                    expectedChildVersion: outcome.spawnedNextVersion,
+                    expectedChildUpdatedAt: outcome.spawnedNextUpdatedAt
                 )
             )
         )
@@ -944,7 +960,7 @@ struct TodoRootView: View {
         spawnedChildId: String?
     ) {
         TodoFeedbackEngine.shared.playTaskUncompleted()
-        if case .status(let pendingTaskId, _, _) = undoPayload?.restoreAction,
+        if case .status(let pendingTaskId, _, _, _, _, _, _) = undoPayload?.restoreAction,
            pendingTaskId == taskId
         {
             undoDismissTask?.cancel()

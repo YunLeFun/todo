@@ -23,6 +23,8 @@ struct MacSharedListView: View {
     @State private var localActionError: String?
     @State private var completionCoordinator = TaskCompletionCoordinator()
     @State private var optimisticCompletedIds: Set<String> = []
+    @State private var mutatingCompleteTaskIds: Set<String> = []
+    @State private var pendingLingerUndoStatus: [String: TodoStatus] = [:]
     @State private var externalCelebrationTriggers: [String: Int] = [:]
     @FocusState private var isTaskListFocused: Bool
     @FocusState private var isQuickAddFocused: Bool
@@ -508,6 +510,8 @@ struct MacSharedListView: View {
             pendingCreateDraft = nil
             taskPendingDelete = nil
             optimisticCompletedIds.removeAll()
+            mutatingCompleteTaskIds.removeAll()
+            pendingLingerUndoStatus.removeAll()
             externalCelebrationTriggers.removeAll()
             completionCoordinator.clearAll()
             await store.refreshSnapshot(listId: listId, force: false)
@@ -519,6 +523,8 @@ struct MacSharedListView: View {
             pendingCreateDraft = nil
             taskPendingDelete = nil
             optimisticCompletedIds.removeAll()
+            mutatingCompleteTaskIds.removeAll()
+            pendingLingerUndoStatus.removeAll()
             externalCelebrationTriggers.removeAll()
             completionCoordinator.clearAll()
         }
@@ -529,6 +535,8 @@ struct MacSharedListView: View {
             pendingCreateDraft = nil
             taskPendingDelete = nil
             optimisticCompletedIds.removeAll()
+            mutatingCompleteTaskIds.removeAll()
+            pendingLingerUndoStatus.removeAll()
             externalCelebrationTriggers.removeAll()
             completionCoordinator.clearAll()
         }
@@ -825,18 +833,26 @@ struct MacSharedListView: View {
     ) async {
         guard var value = task.value else { return }
 
-        if completionCoordinator.lingerStore.contains(task.id) {
+        if let lingerEntry = completionCoordinator.lingerStore.entry(for: task.id) {
+            let restoreStatus: TodoStatus = lingerEntry.previousStatus == .completed ? .notStarted : lingerEntry.previousStatus
             completionCoordinator.cancelExternalLinger(taskId: task.id)
             optimisticCompletedIds.remove(task.id)
             TodoFeedbackEngine.shared.playTaskUncompleted()
-            if value.isCompleted {
-                value.status = "notStarted"
+            if mutatingCompleteTaskIds.contains(task.id) {
+                pendingLingerUndoStatus[task.id] = restoreStatus
+                return
+            }
+            let latestTask = store.snapshotsByListId[listId]?.tasks.first(where: { $0.id == task.id }) ?? task
+            if var latestValue = latestTask.value, latestValue.isCompleted {
+                mutatingCompleteTaskIds.insert(task.id)
+                defer { mutatingCompleteTaskIds.remove(task.id) }
+                latestValue.status = restoreStatus.rawValue
                 do {
                     _ = try await store.mutateTask(
                         listId: listId,
-                        taskId: task.id,
-                        expectedVersion: task.version,
-                        value: value,
+                        taskId: latestTask.id,
+                        expectedVersion: latestTask.version,
+                        value: latestValue,
                         allowVersionConflictQuickRetry: true
                     )
                 } catch {
@@ -846,13 +862,22 @@ struct MacSharedListView: View {
             return
         }
 
+        guard !mutatingCompleteTaskIds.contains(task.id) else { return }
+        mutatingCompleteTaskIds.insert(task.id)
+        defer { mutatingCompleteTaskIds.remove(task.id) }
+
+        let previousStatus = TodoStatus.fromWire(value.status)
         let nextCompleted = !value.isCompleted
         value.status = nextCompleted ? "completed" : "notStarted"
         if nextCompleted {
             let idx = displayedActiveSlice.firstIndex { $0.id == task.id }
             let insertAfterId: String? = if let idx, idx > 0 { displayedActiveSlice[idx - 1].id } else { nil }
             optimisticCompletedIds.insert(task.id)
-            completionCoordinator.beginExternalLinger(taskId: task.id, insertAfterId: insertAfterId)
+            completionCoordinator.beginExternalLinger(
+                taskId: task.id,
+                insertAfterId: insertAfterId,
+                previousStatus: previousStatus
+            )
             if triggerExternalCelebration {
                 externalCelebrationTriggers[task.id, default: 0] += 1
             }
@@ -862,7 +887,7 @@ struct MacSharedListView: View {
         }
 
         do {
-            _ = try await store.mutateTask(
+            let outcome = try await store.mutateTask(
                 listId: listId,
                 taskId: task.id,
                 expectedVersion: task.version,
@@ -870,7 +895,22 @@ struct MacSharedListView: View {
                 allowVersionConflictQuickRetry: true
             )
             optimisticCompletedIds.remove(task.id)
+            if let queuedRestore = pendingLingerUndoStatus.removeValue(forKey: task.id),
+               let completedTask = outcome.task,
+               var completedValue = completedTask.value,
+               completedValue.isCompleted
+            {
+                completedValue.status = queuedRestore.rawValue
+                _ = try await store.mutateTask(
+                    listId: listId,
+                    taskId: completedTask.id,
+                    expectedVersion: completedTask.version,
+                    value: completedValue,
+                    allowVersionConflictQuickRetry: true
+                )
+            }
         } catch {
+            pendingLingerUndoStatus.removeValue(forKey: task.id)
             optimisticCompletedIds.remove(task.id)
             if nextCompleted {
                 completionCoordinator.cancelExternalLinger(taskId: task.id)
@@ -887,8 +927,7 @@ struct MacSharedListView: View {
                 listId: listId,
                 taskId: task.id,
                 expectedVersion: task.version,
-                value: value,
-                allowVersionConflictQuickRetry: true
+                value: value
             )
             TodoFeedbackEngine.shared.playLightTap()
         } catch {
@@ -1062,6 +1101,13 @@ struct MacSharedTaskInspectorView: View {
                             if let serverTask = conflict.serverTask, serverTask.deletedAt == nil {
                                 Button("覆盖保存我的修改") {
                                     store.clearConflict()
+                                    if !didEditStatus, let serverVal = serverTask.value {
+                                        originalStatus = serverVal.status
+                                        isCompletedDraft = serverVal.isCompleted
+                                    }
+                                    if !didEditDueDate {
+                                        originalDueDateTime = serverTask.value?.dueDateTime
+                                    }
                                     draftBaseVersion = serverTask.version
                                     scheduleAutoSave(immediate: true, expectedVersionOverride: serverTask.version)
                                 }
