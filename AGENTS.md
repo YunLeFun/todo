@@ -46,7 +46,7 @@
 
 ## 提交与更新日志规范
 
-- **Git 提交与 PR 标题**：统一使用**英文 Conventional Commits**（如 `feat(web): ...`、`fix(android): ...`），避免中英混杂。
+- **Git 提交与 PR 标题**：统一使用**英文 Conventional Commits**（如 `feat(web): ...`、`fix(android): ...`），避免中英混杂。若改动关联了云待办任务且不走 PR 分支直接提交 `main`，在 commit body 中附 `Todo: <8位ID>`（完整 UUID 前 8 位，如 `Todo: fd086585`；多个关联任务每条独占一行），便于发版时追溯关联任务。
 - **`CHANGELOG.md`**：作为中文 C 端产品，根目录单一 `CHANGELOG.md` 维护面向用户的**简体中文**更新说明。正式发版前必须在 `CHANGELOG.md` 中补齐对应版本区块，CI 会启用 `missing-changelog: error` 严格校验，不在 CI 中调用 LLM 翻译或回退倾倒原始 commit 标题。
 - **发版前预检**：本地确认 `../ylf` 与 workflow 固定的 `release-notes` SHA 一致，按三步完成准备：
   1. `node ../ylf/.github/actions/release-notes/prepare-release.mjs --platform <web|android|windows> --version <X.Y.Z> --dry-run --json` 检视提交范围（Apple 使用 `--platform apple [--prev-ref <ref>] --dry-run --json`）；
@@ -57,6 +57,12 @@
      - iOS：`--platform ios --version <marketingVersion> --build <build>`（`resolve` 不接受 `--platform apple`）
      - macOS：`--platform macos --tag macos-v<tagVersion> --version <marketingVersion> --build <build>`
 - **各端触发方式**：Android（`v*`）、Windows（`windows-v*`）、Web（`web-v*`，须确保后端与 PG 迁移先就绪）通过推送 tag 触发；iOS / macOS 从 `main` 手动触发 `release-apple.yml`（**macOS 请勿预先创建 tag**，由工作流在发布时创建）。
+- **合入与发版待办收口**：发版或合入 `main` 后，**以本轮 commit body 的 `Todo:` trailer 与 PR 描述关联的 ID 为主**，辅以 `ylf-todo tasks --all-scopes --status inProgress,waitingOnOthers --compact --json` 或 `ylf-todo brief --limit 20 --json` 核对（注意检查 `counts`、`truncated` 与 `sharedUnavailable`，勿把截断结果视为全部收口）。跨范围查询后的写命令必须显式指定目标范围（共享：`--list <sharedListId>`；个人：`--personal --list <personalListId>`；收件箱：`--inbox`），切勿省略范围误写当前目录绑定清单。严格区分三阶段回写：
+  - 已合入 `main` 但尚未发版 → 备注「已合入 main，待发布」；
+  - 仅部分客户端已发版 → 列明实际已发平台与版本号；
+  - 已发版但仍需实机/用户复测 → 保留 `waitingOnOthers`，备注「已发对应版本，待复测」；
+  - 已满足交付条件 → 执行 `ylf-todo done <id>` 附 commit/PR 或发版链接。
+  待办回写遵循瘦身模板（见 `packages/cli/skills/ylf-todo/SKILL.md`）：单次追加通常 2–5 行、建议 ≤200 字（复杂情况上限 500 字），禁止粘贴 `file://` 本机路径；长方案、设计讨论与评审报告优先放在已有 GitHub PR 描述或关联 Issue 中并通过 `--link` 挂载（无合适 PR/Issue 时再放仓库 `docs/` 或有权限的云文档），不要为同步任务状态重复创建 Issue，也不要公开私有待办内容。
 
 ## 交付前验证命令
 

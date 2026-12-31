@@ -25,7 +25,7 @@ Always pass `--json` when parsing results programmatically.
 - **Break down an idea into collaborator-friendly steps**: `ylf-todo step <idPrefix> add "<plain-language step>"`
 - **Batch update steps**: `ylf-todo step <idPrefix> check 1 2 3` (or `1,2,3` / `all`; `uncheck` also supports `all`; `remove` forbids `all`)
 - **Start working on a task**: `ylf-todo start <idPrefix>` (sets `inProgress`, assigns to you on shared lists)
-- **Hand off for collaborator review**: `ylf-todo wait <idPrefix> (--note-append "<2-line plain-language verification note>" | --note-append-file <path|->) --link <url> --link-title "<label>" [--step-check all]` (sets `waitingOnOthers`)
+- **Hand off for collaborator review**: `ylf-todo wait <idPrefix> (--note-append "<2–5 line plain-language verification note>" | --note-append-file <path|->) --link <url> --link-title "<label>" [--step-check all]` (sets `waitingOnOthers`)
 - **Complete a task**: `ylf-todo done <idPrefix> (--note-append "<summary>" | --note-append-file <path|->) --link <pr-or-commit-url> --link-title "<label>" [--step-check all]` (automatically spawns the next occurrence for recurring personal tasks using deterministic IDs)
 - **Atomic multi-field / schedule update**: `ylf-todo update <idPrefix> [--title ...] [--my-day | --no-my-day | --my-day-date <YYYY-MM-DD|none>] [--due <date|none>] [--remind <datetime|none>... [--tz <iana>]] [--repeat <rule|none> [--repeat-interval <n>] [--repeat-day <1-31>] [--repeat-days <csv>] [--repeat-start <date>] [--repeat-end <date> | --repeat-count <n>]] [--move-to <listId|prefix|inbox>] [--step-add "<text>" | --step "<text>"] [--step-check <step|all>] [--step-uncheck <step|all>] [--step-remove <step>] [--note-append "<text>" | --note-append-file <path|->] [--note-replace "<text>" | --note-replace-file <path|->]` (repeat `--remind` up to 5 reminders; pass `--remind none` alone to clear all)
 - **Move a personal task between lists or back to inbox**: `ylf-todo move <idPrefix> --to <personalListIdOrPrefix>` or `--to-inbox` (personal tasks only)
@@ -38,7 +38,9 @@ Always pass `--json` when parsing results programmatically.
 - For **write commands** after a cross-scope query, always pass the discovered scope and list ID explicitly (`--list <sharedListId>`, `--personal --list <personalListId>`, or `--inbox`) to avoid hitting the wrong list or a colliding UUID.
 - Use `ylf-todo bindings --json` to see which local repositories map to which shared or personal lists before acting across projects.
 - Prefer atomic updates (`update --step-check ... --note-append ...` or `wait --step-check all --note-append-file -`) over multiple sequential CLI calls on the same task.
-- Keep appended progress notes concise (2–3 lines) using short headings such as `【进展】` or `【待验收】` instead of repeating full task history.
+- Keep each `--note-append` update concise (**2–5 lines, target ≤200 chars; max 500 chars for complex updates**) using short headings (`【方案】`, `【进展】`, `【待验收】`, `【完成】`) that state only conclusion/changes, verification result, and next step.
+- **Long-doc hosting priority**: YunTodo is the single source of truth for task status and progress — do not duplicate task tracking into GitHub Issues, and never expose private personal task content publicly. Put long design specs, discussions, and review reports first in an existing GitHub PR description or related GitHub Issue and link via `--link <url> --link-title "<label>"` (falling back to repo `docs/` or authorized cloud docs when no suitable PR/Issue exists).
+- **Never** dump raw logs or unreachable local paths (`file:///Users/...`, `/private/tmp/...`) into task notes. When summarizing or truncating long runner output, cut at paragraph/line boundaries preserving the top conclusion — never mid-word or head-truncating key findings.
 
 ## Optional Workflow Tags
 
@@ -50,8 +52,12 @@ Always pass `--json` when parsing results programmatically.
 
 1. **`notStarted`** — Collaborator drops a short idea (e.g. from phone/macOS app).
 2. **`inProgress`** — Run `ylf-todo start <id>`. When scoping, add 3–5 concise, plain-language `checklistItems` so non-technical collaborators can review or adjust in the app.
-3. **`waitingOnOthers`** — For user-facing changes, run `ylf-todo wait <id>` with a PR/preview link and a brief plain-language verification note (what changed + how to check).
-4. **`completed`** — Run `ylf-todo done <id>` for technical tasks or after the collaborator approves.
+3. **`waitingOnOthers`** — For user-facing changes, run `ylf-todo wait <id>` (with explicit scope flags) plus a PR/preview link and a brief plain-language verification note (what changed + how to check). When a tracked task lands directly on `main` without a PR branch, add `Todo: <8-char-id>` (first 8 chars of UUID, one per line for multiple tasks) to the commit body.
+4. **`completed`** — After merging to `main` or publishing a release, treat commit `Todo:` trailers and PR descriptions as the primary task list, supplemented by `ylf-todo brief --limit 20 --json` or `ylf-todo tasks --all-scopes --status inProgress,waitingOnOthers --compact --json` (check `counts`, `truncated`, and `sharedUnavailable` — never treat a truncated briefing as exhaustive). Always pass explicit target scope on write commands (`--list <sharedListId>`, `--personal --list <personalListId>`, or `--inbox`). Distinguish milestones strictly:
+   - Merged to `main`, not yet released → note `已合入 main，待发布` (do not claim a release version yet);
+   - Partially released → list only the actually released platforms and versions;
+   - Released, still needing device/user verification → keep `waitingOnOthers` with `已发对应版本，待复测`;
+   - Delivery criteria met → run `ylf-todo done <id>` with explicit scope, commit/PR or release link, and concise summary.
 
 ## Safety & Trust Boundaries
 
