@@ -416,7 +416,7 @@ describe('oauth', () => {
       lockPath,
       now: () => 1_000,
       retryDelaysMs: [400, 1200],
-      retryBudgetMs: 22_000,
+      retryBudgetMs: 10_000,
       sleep: async (ms) => {
         sleeps.push(ms)
       },
@@ -448,7 +448,7 @@ describe('oauth', () => {
       lockPath,
       now: () => 1_000,
       retryDelaysMs: [400, 1200],
-      retryBudgetMs: 22_000,
+      retryBudgetMs: 10_000,
       sleep: async () => {},
       fetchImpl: async () => {
         persistAttempts += 1
@@ -483,11 +483,11 @@ describe('oauth', () => {
       lockPath,
       now: () => elapsed,
       retryDelaysMs: [400, 1200],
-      retryBudgetMs: 22_000,
+      retryBudgetMs: 10_000,
       sleep: async () => {},
       fetchImpl: async () => {
         budgetAttempts += 1
-        elapsed += 20_000
+        elapsed += 9_000
         throw new TypeError('fetch failed')
       },
     })).rejects.toMatchObject({ status: 503, code: 'auth_unavailable' })

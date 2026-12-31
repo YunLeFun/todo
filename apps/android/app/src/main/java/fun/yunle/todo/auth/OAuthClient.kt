@@ -47,7 +47,7 @@ class OAuthClient(
 ) {
     companion object {
         val DEFAULT_REFRESH_RETRY_DELAYS_MS: List<Long> = listOf(300L, 800L)
-        const val DEFAULT_REFRESH_RETRY_BUDGET_MS: Long = 22_000L
+        const val DEFAULT_REFRESH_RETRY_BUDGET_MS: Long = 10_000L
     }
     private val normalizedAuthOrigin = authOrigin.trimEnd('/')
     private val normalizedApiOrigin = apiOrigin.trimEnd('/')

@@ -450,7 +450,7 @@ export interface RefreshOptions {
 }
 
 const DEFAULT_REFRESH_RETRY_DELAYS_MS: readonly number[] = [400, 1200]
-const DEFAULT_REFRESH_RETRY_BUDGET_MS = 22_000
+const DEFAULT_REFRESH_RETRY_BUDGET_MS = 10_000
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))

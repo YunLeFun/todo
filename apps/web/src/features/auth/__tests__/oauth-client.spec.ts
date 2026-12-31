@@ -153,7 +153,7 @@ describe('oauthClient', () => {
       })
     }, {
       delaysMs: [400, 1200],
-      maxElapsedMs: 22_000,
+      maxElapsedMs: 10_000,
       now: () => 0,
       sleep: async (ms) => {
         sleeps.push(ms)
@@ -208,11 +208,11 @@ describe('oauthClient', () => {
     let budgetAttempts = 0
     await expect(refreshAccessToken(config, 'rt-budget', async () => {
       budgetAttempts += 1
-      elapsed += 20_000
+      elapsed += 9_000
       throw new TypeError('Failed to fetch')
     }, {
       delaysMs: [400, 1200],
-      maxElapsedMs: 22_000,
+      maxElapsedMs: 10_000,
       now: () => elapsed,
       sleep: async () => {},
     })).rejects.toMatchObject({ status: 503, code: 'token_request_failed' })

@@ -1254,7 +1254,7 @@ class TodoAuthManagerTest {
                 }
             },
             retryDelaysMs = listOf(300L, 800L),
-            refreshRetryBudgetMs = 22_000L,
+            refreshRetryBudgetMs = 10_000L,
             nowMs = { 0L },
             retryDelay = {},
         )
@@ -1302,12 +1302,12 @@ class TodoAuthManagerTest {
             connectionFactory = { url ->
                 FakeThrowingHttpConnection(url) {
                     attemptsBudget += 1
-                    elapsedMs += 20_000L
+                    elapsedMs += 9_000L
                     throw java.io.IOException("connection reset")
                 }
             },
             retryDelaysMs = listOf(300L, 800L),
-            refreshRetryBudgetMs = 22_000L,
+            refreshRetryBudgetMs = 10_000L,
             nowMs = { elapsedMs },
             retryDelay = {},
         )

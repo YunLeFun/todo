@@ -91,7 +91,7 @@ nonisolated final class OAuthClient: Sendable {
     let scopes: String
     let callbackScheme: String
     let callbackPath: String
-    static let defaultRefreshRetryBudgetNanoseconds: UInt64 = 22_000_000_000
+    static let defaultRefreshRetryBudgetNanoseconds: UInt64 = 10_000_000_000
 
     private let transport: HttpTransport
     private let retryDelaysNanoseconds: [UInt64]

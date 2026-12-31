@@ -1302,7 +1302,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
                 return (Data(#"{"access_token":"acc-2","refresh_token":"rt-2","token_type":"Bearer","expires_in":300}"#.utf8), resp)
             },
             retryDelaysNanoseconds: [300_000_000, 800_000_000],
-            refreshRetryBudgetNanoseconds: 22_000_000_000,
+            refreshRetryBudgetNanoseconds: 10_000_000_000,
             nowNanoseconds: { 0 },
             retrySleep: { _ in }
         )
@@ -1371,11 +1371,11 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         let budgetClient = OAuthClient(
             transport: { _ in
                 await attemptsBudget.set(await attemptsBudget.get() + 1)
-                budgetClock.set(budgetClock.get() + 20_000_000_000)
+                budgetClock.set(budgetClock.get() + 9_000_000_000)
                 throw URLError(.timedOut)
             },
             retryDelaysNanoseconds: [300_000_000, 800_000_000],
-            refreshRetryBudgetNanoseconds: 22_000_000_000,
+            refreshRetryBudgetNanoseconds: 10_000_000_000,
             nowNanoseconds: { UInt64(max(0, budgetClock.get())) },
             retrySleep: { _ in }
         )

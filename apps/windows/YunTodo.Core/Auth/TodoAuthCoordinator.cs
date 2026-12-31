@@ -32,7 +32,7 @@ public sealed class TodoAuthCoordinator : IDisposable
         TimeSpan.FromMilliseconds(1200),
     ];
 
-    private static readonly TimeSpan DefaultRefreshRetryBudget = TimeSpan.FromSeconds(22);
+    private static readonly TimeSpan DefaultRefreshRetryBudget = TimeSpan.FromSeconds(10);
 
     private static readonly ConditionalWeakTable<YunleAuthClient, AuthSessionTracker> SessionTrackers = new();
 

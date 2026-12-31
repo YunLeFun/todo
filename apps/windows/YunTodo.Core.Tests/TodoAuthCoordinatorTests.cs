@@ -528,7 +528,7 @@ public sealed class TodoAuthCoordinatorTests
         using var coord1 = new TodoAuthCoordinator(
             TodoDeploymentConfig.Official, storage1, http1, () => now,
             refreshRetryDelays: [TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(1200)],
-            refreshRetryBudget: TimeSpan.FromSeconds(22),
+            refreshRetryBudget: TimeSpan.FromSeconds(10),
             refreshRetryDelayAsync: _ => Task.CompletedTask);
         await coord1.AuthClient.InitializeAsync();
         var token1 = await TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(coord1.AuthClient, "uid-1", forceRefresh: true);
@@ -615,13 +615,13 @@ public sealed class TodoAuthCoordinatorTests
         using var httpBudget = new HttpClient(new GatedHttpMessageHandler((_, _) =>
         {
             budgetAttempts++;
-            clockMs += 20_000L;
+            clockMs += 9_000L;
             throw new HttpRequestException("connection reset");
         }));
         using var coordBudget = new TodoAuthCoordinator(
             TodoDeploymentConfig.Official, storage5, httpBudget, () => clockMs,
             refreshRetryDelays: [TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(1200)],
-            refreshRetryBudget: TimeSpan.FromSeconds(22),
+            refreshRetryBudget: TimeSpan.FromSeconds(10),
             refreshRetryDelayAsync: _ => Task.CompletedTask);
         await coordBudget.AuthClient.InitializeAsync();
         await Assert.ThrowsAsync<YunleAuthException>(() =>

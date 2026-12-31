@@ -269,7 +269,7 @@ export interface RefreshRetryOptions {
 }
 
 const DEFAULT_REFRESH_RETRY_DELAYS_MS: readonly number[] = [400, 1200]
-const DEFAULT_REFRESH_RETRY_BUDGET_MS = 22_000
+const DEFAULT_REFRESH_RETRY_BUDGET_MS = 10_000
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -277,7 +277,7 @@ function defaultSleep(ms: number): Promise<void> {
 
 /**
  * Rotate a refresh token to obtain a fresh short-lived access token via `@yunlefun/auth`.
- * Retries only uncertain transport failures within the server's 30s reuse window.
+ * Retries only uncertain transport failures within the server's 15s reuse window.
  */
 export async function refreshAccessToken(
   config: AuthConfig,
