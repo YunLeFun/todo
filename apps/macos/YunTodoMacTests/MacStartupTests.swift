@@ -6,6 +6,42 @@ import struct YunleAuth.YunleSharedAccountHint
 @testable import YunTodo
 
 nonisolated final class MacStartupTests: XCTestCase {
+    func testOnlyOneCopyCanOwnTheSessionUntilExit() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        do {
+            let first = try XCTUnwrap(MacSessionOwner(file: file))
+            defer { withExtendedLifetime(first) {} }
+            XCTAssertNil(try MacSessionOwner(file: file))
+        }
+        XCTAssertNotNil(try MacSessionOwner(file: file))
+    }
+
+    func testDelayedRefreshCannotInvalidateOrReplaceRotatedKeychainSession() async throws {
+        for status in [400, 200] {
+            let storage = InMemoryAuthStorage(nowMs: { 1_000 })
+            try storage.writeSession(PersistedAuthSession(uid: "u", sessionId: "s", refreshToken: "old", updatedAt: 1_000))
+            let client = OAuthClient(transport: { request in
+                // A second copy saved the rotation while this request was in flight.
+                try storage.writeSession(PersistedAuthSession(uid: "u", sessionId: "s", refreshToken: "new", updatedAt: 2_000))
+                let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+                let body = status == 400
+                    ? #"{"error":"invalid_grant","error_description":"session not found"}"#
+                    : #"{"access_token":"late","refresh_token":"late","token_type":"Bearer","expires_in":300}"#
+                return (Data(body.utf8), response)
+            })
+            let manager = TodoAuthManager(storage: storage, oauthClient: client, nowMs: { 3_000 })
+            do {
+                _ = try await manager.getAccessToken()
+                XCTFail("Accepted a stale refresh result")
+            } catch is SessionSwitchedError {}
+            catch { XCTFail("Unexpected error: \(error)") }
+            let current = try XCTUnwrap(storage.readSession())
+            XCTAssertEqual(current.refreshToken, "new")
+            XCTAssertFalse(current.reauthRequired)
+        }
+    }
+
     private func task(
         _ id: String,
         updated: String,

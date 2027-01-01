@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 nonisolated enum AuthShutdownDrainOutcome: Equatable, Sendable {
     case idle
@@ -73,7 +74,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
     private var activeSessionCache: PersistedAuthSession?
     private var pendingDurableSession: PersistedAuthSession?
     private var memoryAccessToken: MemoryAccessToken?
-    private var inFlightRefresh: (generation: Int64, task: Task<(token: String, profileScopeGranted: Bool?), Error>)?
+    private var inFlightRefresh: (generation: Int64, refreshToken: String, task: Task<(token: String, profileScopeGranted: Bool?), Error>)?
     private var inFlightProfileRefresh: (generation: Int64, fetchesProfile: Bool, task: Task<Void, Never>)?
     private let language: AuthErrorLanguage?
     private var _snapshot: AuthSnapshot
@@ -492,7 +493,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
     ) async throws -> (token: String, profileScopeGranted: Bool?) {
         enum AccessLookup {
             case cached(token: String, profileScopeGranted: Bool?)
-            case refresh(task: Task<(token: String, profileScopeGranted: Bool?), Error>, uid: String, sessionId: String, generation: Int64)
+            case refresh(task: Task<(token: String, profileScopeGranted: Bool?), Error>, uid: String, sessionId: String, generation: Int64, refreshToken: String)
         }
 
         let lookup: AccessLookup = try withLock {
@@ -527,7 +528,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                     throw CancellationError()
                 }
                 if let existing = inFlightRefresh, existing.generation == generation {
-                    return .refresh(task: existing.task, uid: uid, sessionId: sessionId, generation: generation)
+                    return .refresh(task: existing.task, uid: uid, sessionId: sessionId, generation: generation, refreshToken: existing.refreshToken)
                 }
                 let task = Task<(token: String, profileScopeGranted: Bool?), Error> { [self] in
                     try await performRefresh(
@@ -537,24 +538,26 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                         generation: generation
                     )
                 }
-                inFlightRefresh = (generation: generation, task: task)
-                return .refresh(task: task, uid: uid, sessionId: sessionId, generation: generation)
+                inFlightRefresh = (generation: generation, refreshToken: refreshToken, task: task)
+                return .refresh(task: task, uid: uid, sessionId: sessionId, generation: generation, refreshToken: refreshToken)
             }
         }
 
         switch lookup {
         case .cached(let token, let profileScopeGranted):
             return (token: token, profileScopeGranted: profileScopeGranted)
-        case .refresh(let task, let uid, let sessionId, let generation):
+        case .refresh(let task, let uid, let sessionId, let generation, let refreshToken):
             do {
                 return try await task.value
             } catch let tokenError as OAuthTokenError {
                 let mappedError: Error = withLock {
                     let currentAfter = try? readMatchingSessionLocked(allowFallbackToCache: true)
+                    // Rotation preserves the session ID. A delayed denial must not invalidate its successor.
                     guard sessionGeneration == generation,
                           let currentAfter,
                           currentAfter.uid == uid,
-                          currentAfter.sessionId == sessionId
+                          currentAfter.sessionId == sessionId,
+                          currentAfter.refreshToken == refreshToken
                     else {
                         return SessionSwitchedError()
                     }
@@ -613,7 +616,8 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 guard sessionGeneration == generation,
                       let currentAfter,
                       currentAfter.uid == uid,
-                      currentAfter.sessionId == sessionId
+                      currentAfter.sessionId == sessionId,
+                      currentAfter.refreshToken == refreshToken
                 else {
                     throw SessionSwitchedError()
                 }
@@ -663,6 +667,19 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 return (token: refreshed.accessToken, profileScopeGranted: nextProfileScopeGranted)
             }
         } catch let tokenError as OAuthTokenError {
+            // Only emit fixed categories. OAuth descriptions can contain untrusted data.
+            let category: String
+            switch (tokenError.code, tokenError.rawMessage.lowercased()) {
+            case ("invalid_grant", "session not found"): category = "session_not_found"
+            case ("invalid_grant", "invalid refresh token"): category = "invalid_refresh_token"
+            case ("invalid_grant", _): category = "invalid_grant"
+            case ("invalid_request", _): category = "invalid_request"
+            case ("invalid_target", _): category = "invalid_target"
+            case ("transport_error", _): category = "transport_error"
+            default: category = "other"
+            }
+            Logger(subsystem: "fun.yunle.todo", category: "auth-refresh")
+                .error("Refresh failed status=\(tokenError.status, privacy: .public) reason=\(category, privacy: .public)")
             let sessionValid = withLock {
                 let currentAfter = try? readMatchingSessionLocked(allowFallbackToCache: true)
                 return sessionGeneration == generation

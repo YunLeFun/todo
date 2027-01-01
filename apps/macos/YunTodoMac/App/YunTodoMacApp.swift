@@ -1,7 +1,5 @@
 import AppKit
-import SwiftUI
-
-import AppKit
+import Darwin
 import OSLog
 import SwiftUI
 
@@ -17,7 +15,7 @@ final class MacTerminationCoordinator {
     private var hasReplied = false
 
     init(
-        timeout: Duration = .seconds(4),
+        timeout: Duration = .seconds(12),
         prepare: @escaping @MainActor () -> Void,
         beginTermination: @escaping @Sendable () -> TerminationRefreshCapture,
         drain: @escaping @Sendable (TerminationRefreshCapture, Duration) async -> AuthShutdownDrainOutcome
@@ -116,11 +114,50 @@ extension FocusedValues {
     @Entry var macSelectFilter: ((TodoFilter) -> Void)?
 }
 
+// Both installation directories share one sandbox and one rotating Keychain session.
+// Keep the descriptor open for the lifetime of the process, including termination drain.
+nonisolated final class MacSessionOwner {
+    private let descriptor: Int32
+
+    init?(file: URL) throws {
+        let fd = open(file.path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            let code = errno
+            if code == EWOULDBLOCK { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        descriptor = fd
+    }
+
+    deinit { close(descriptor) }
+}
+
 @main
 struct YunTodoMacApp: App {
     @NSApplicationDelegateAdaptor(YunTodoMacAppDelegate.self) private var appDelegate
     @State private var settingsNavigation = MacSettingsNavigation()
     @Environment(\.openWindow) private var openWindow
+
+    private static let sessionOwner: MacSessionOwner? = {
+        guard !TodoConfig.isRunningUnderXCTest, let id = Bundle.main.bundleIdentifier else { return nil }
+        do {
+            let directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            if let owner = try MacSessionOwner(file: directory.appendingPathComponent(id + ".lock")) {
+                return owner
+            }
+            let other = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+                .first { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+            other?.activate(options: [.activateAllWindows])
+            exit(EXIT_SUCCESS)
+        } catch {
+            macTerminationLogger.error("Unable to acquire the session lock")
+            return nil
+        }
+    }()
+
+    init() {
+        _ = Self.sessionOwner
+    }
 
     var body: some Scene {
         let container = appDelegate.container

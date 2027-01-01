@@ -222,11 +222,19 @@ case "$ACTION" in
 
     while read -r pid; do
       if [ -n "$pid" ]; then
-        kill -TERM "$pid" 2>/dev/null || true
+        # Ask AppKit to quit so applicationShouldTerminate can finish token rotation.
+        # Never force-quit if the app is still saving its session.
+        /usr/bin/osascript -l JavaScript - "$pid" <<'JXA'
+ObjC.import("AppKit")
+function run(args) {
+  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(args[0]))
+  if (app && !app.isTerminated) app.terminate
+}
+JXA
       fi
     done < <(running_pids)
 
-    for _ in {1..50}; do
+    for _ in {1..150}; do
       if [ -z "$(running_pids)" ]; then
         break
       fi
